@@ -33,8 +33,10 @@ import {
   triageCrash,
   getCrashDetail,
 } from '@/api/fuzzing'
+import { getBinaryHardening } from '@/api/analysis'
 import { createFinding } from '@/api/findings'
 import type {
+  BinaryHardeningRecord,
   FuzzingCampaign,
   FuzzingCrash,
   FuzzingStatus,
@@ -75,6 +77,13 @@ export default function FuzzingPage() {
   const [analysis, setAnalysis] = useState<FuzzingTargetAnalysis | null>(null)
   const [analyzing, setAnalyzing] = useState(false)
   const [triagingId, setTriagingId] = useState<string | null>(null)
+
+  // Binary picker dropdown
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [binaries, setBinaries] = useState<BinaryHardeningRecord[]>([])
+  const [binariesLoading, setBinariesLoading] = useState(false)
+  const [binariesLoaded, setBinariesLoaded] = useState(false)
+  const [pickerFilter, setPickerFilter] = useState('')
 
   // Selected campaign
   const [selectedId, setSelectedId] = useState<string | null>(null)
@@ -140,13 +149,14 @@ export default function FuzzingPage() {
       .finally(() => setCrashesLoading(false))
   }, [projectId, selectedId])
 
-  const handleAnalyze = async () => {
-    if (!projectId || !binaryPath.trim()) return
+  const handleAnalyze = async (pathOverride?: string) => {
+    const targetPath = (pathOverride ?? binaryPath).trim()
+    if (!projectId || !targetPath) return
     setAnalyzing(true)
     setError(null)
     setAnalysis(null)
     try {
-      const result = await analyzeTarget(projectId, binaryPath.trim())
+      const result = await analyzeTarget(projectId, targetPath)
       setAnalysis(result)
       if (result.recommended_strategy === 'network') {
         setDesock(true)
@@ -165,6 +175,38 @@ export default function FuzzingPage() {
       setAnalyzing(false)
     }
   }
+
+  const handleTogglePicker = async () => {
+    const nextOpen = !pickerOpen
+    setPickerOpen(nextOpen)
+    if (nextOpen && !binariesLoaded && projectId) {
+      setBinariesLoading(true)
+      try {
+        const res = await getBinaryHardening(projectId)
+        const execs = res.binaries
+          .filter((b) => b.binary_type === 'executable')
+          .sort((a, b) => a.path.localeCompare(b.path))
+        setBinaries(execs)
+        setBinariesLoaded(true)
+      } catch {
+        setError('Could not load firmware executables. Make sure firmware is unpacked.')
+      } finally {
+        setBinariesLoading(false)
+      }
+    }
+  }
+
+  const handlePickBinary = (path: string) => {
+    setBinaryPath(path)
+    setPickerOpen(false)
+    setPickerFilter('')
+    void handleAnalyze(path)
+  }
+
+  const filteredBinaries = binaries.filter((b) => {
+    const q = pickerFilter.trim().toLowerCase()
+    return !q || b.path.toLowerCase().includes(q) || b.filename.toLowerCase().includes(q)
+  })
 
   const handleCreate = async () => {
     if (!projectId || !binaryPath.trim()) return
@@ -270,31 +312,91 @@ export default function FuzzingPage() {
               New Campaign
             </h2>
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                Binary Path *
-              </label>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <label className="block text-xs font-medium text-muted-foreground">
+                  Binary Path *
+                </label>
+                {binaryPath.trim() && (
+                  <button
+                    type="button"
+                    onClick={() => handleAnalyze()}
+                    disabled={analyzing}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-50"
+                  >
+                    {analyzing ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Target className="h-3 w-3" />
+                    )}
+                    {analyzing ? 'Analyzing...' : 'Analyze Target'}
+                  </button>
+                )}
+              </div>
               <div className="flex gap-2">
                 <input
                   type="text"
                   value={binaryPath}
                   onChange={(e) => setBinaryPath(e.target.value)}
                   placeholder="/usr/sbin/httpd"
-                  className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
+                  className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono focus:border-primary focus:outline-none"
                 />
                 <Button
+                  type="button"
                   variant="outline"
                   size="sm"
-                  onClick={handleAnalyze}
-                  disabled={analyzing || !binaryPath.trim()}
+                  onClick={handleTogglePicker}
+                  title="Browse unpacked ELF executables"
+                  aria-label="Browse unpacked ELF executables"
                 >
-                  {analyzing ? (
+                  {binariesLoading ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   ) : (
                     <Search className="h-3.5 w-3.5" />
                   )}
                 </Button>
               </div>
+
+              {pickerOpen && (
+                <div className="rounded-md border border-border bg-card p-2 space-y-2">
+                  <input
+                    type="text"
+                    value={pickerFilter}
+                    onChange={(e) => setPickerFilter(e.target.value)}
+                    placeholder="Filter executables (e.g. httpd, busybox)..."
+                    autoFocus
+                    className="w-full rounded border border-border bg-background px-2.5 py-1 text-xs font-mono focus:border-primary focus:outline-none"
+                  />
+                  {binariesLoading ? (
+                    <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Scanning firmware executables...
+                    </div>
+                  ) : filteredBinaries.length === 0 ? (
+                    <div className="py-3 text-center text-xs text-muted-foreground">
+                      No matching ELF executables found
+                    </div>
+                  ) : (
+                    <div className="max-h-48 overflow-y-auto divide-y divide-border/50">
+                      {filteredBinaries.map((b) => (
+                        <button
+                          key={b.path}
+                          type="button"
+                          onClick={() => handlePickBinary(b.path)}
+                          className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left hover:bg-secondary/60 transition-colors"
+                        >
+                          <span className="truncate font-mono text-xs text-foreground">
+                            {b.path}
+                          </span>
+                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                            {b.architecture}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Analysis result */}
