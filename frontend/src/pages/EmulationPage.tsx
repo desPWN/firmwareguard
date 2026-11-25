@@ -16,6 +16,7 @@ import {
   ChevronUp,
   Save,
   BookOpen,
+  Search,
 } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -34,8 +35,10 @@ import {
   deletePreset,
 } from '@/api/emulation'
 import { listFirmware } from '@/api/firmware'
+import { getBinaryHardening } from '@/api/analysis'
 import KernelManager from '@/components/emulation/KernelManager'
 import type {
+  BinaryHardeningRecord,
   EmulationSession,
   EmulationMode,
   EmulationStatus,
@@ -86,6 +89,44 @@ export default function EmulationPage() {
   // Active session + terminal
   const [activeSession, setActiveSession] = useState<EmulationSession | null>(null)
   const [showTerminal, setShowTerminal] = useState(false)
+
+  // Binary picker dropdown (user mode)
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [binaries, setBinaries] = useState<BinaryHardeningRecord[]>([])
+  const [binariesLoading, setBinariesLoading] = useState(false)
+  const [binariesLoaded, setBinariesLoaded] = useState(false)
+  const [pickerFilter, setPickerFilter] = useState('')
+
+  const handleTogglePicker = async () => {
+    const nextOpen = !pickerOpen
+    setPickerOpen(nextOpen)
+    if (nextOpen && !binariesLoaded && projectId) {
+      setBinariesLoading(true)
+      try {
+        const res = await getBinaryHardening(projectId)
+        const execs = res.binaries
+          .filter((b) => b.binary_type === 'executable')
+          .sort((a, b) => a.path.localeCompare(b.path))
+        setBinaries(execs)
+        setBinariesLoaded(true)
+      } catch {
+        setError('Could not load firmware executables. Make sure firmware is unpacked.')
+      } finally {
+        setBinariesLoading(false)
+      }
+    }
+  }
+
+  const handlePickBinary = (path: string) => {
+    setBinaryPath(path)
+    setPickerOpen(false)
+    setPickerFilter('')
+  }
+
+  const filteredBinaries = binaries.filter((b) => {
+    const q = pickerFilter.trim().toLowerCase()
+    return !q || b.path.toLowerCase().includes(q) || b.filename.toLowerCase().includes(q)
+  })
 
   const loadSessions = useCallback(async () => {
     if (!projectId) return
@@ -408,17 +449,74 @@ export default function EmulationPage() {
             {/* User mode fields */}
             {mode === 'user' && (
               <>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                <div className="space-y-2">
+                  <label className="block text-xs font-medium text-muted-foreground">
                     Binary Path *
                   </label>
-                  <input
-                    type="text"
-                    value={binaryPath}
-                    onChange={(e) => setBinaryPath(e.target.value)}
-                    placeholder="/usr/sbin/httpd"
-                    className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
-                  />
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={binaryPath}
+                      onChange={(e) => setBinaryPath(e.target.value)}
+                      placeholder="/usr/sbin/httpd"
+                      className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono focus:border-primary focus:outline-none"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleTogglePicker}
+                      title="Browse unpacked ELF executables"
+                      aria-label="Browse unpacked ELF executables"
+                    >
+                      {binariesLoading ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Search className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  </div>
+
+                  {pickerOpen && (
+                    <div className="rounded-md border border-border bg-card p-2 space-y-2">
+                      <input
+                        type="text"
+                        value={pickerFilter}
+                        onChange={(e) => setPickerFilter(e.target.value)}
+                        placeholder="Filter executables (e.g. busybox, httpd)..."
+                        autoFocus
+                        className="w-full rounded border border-border bg-background px-2.5 py-1 text-xs font-mono focus:border-primary focus:outline-none"
+                      />
+                      {binariesLoading ? (
+                        <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Scanning firmware executables...
+                        </div>
+                      ) : filteredBinaries.length === 0 ? (
+                        <div className="py-3 text-center text-xs text-muted-foreground">
+                          No matching ELF executables found
+                        </div>
+                      ) : (
+                        <div className="max-h-48 overflow-y-auto divide-y divide-border/50">
+                          {filteredBinaries.map((b) => (
+                            <button
+                              key={b.path}
+                              type="button"
+                              onClick={() => handlePickBinary(b.path)}
+                              className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left hover:bg-secondary/60 transition-colors"
+                            >
+                              <span className="truncate font-mono text-xs text-foreground">
+                                {b.path}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                                {b.architecture}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-muted-foreground">
