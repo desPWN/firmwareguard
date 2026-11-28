@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     uart_bridge_host: str = "host.docker.internal"
     uart_bridge_port: int = 9999
     uart_command_timeout: int = 30
+    flash_bridge_host: str = "host.docker.internal"
+    flash_bridge_port: int = 9998
+    flash_bridge_token: str = ""
     auth_password: str = ""
     enable_host_terminal: bool = False
     cleanup_interval_seconds: int = 300

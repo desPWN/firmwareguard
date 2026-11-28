@@ -73,6 +73,86 @@ export interface FirmwareDecryptResponse {
   message: string
 }
 
+// ── Hardware Flash Programmer types ──
+
+export interface ProgrammerOptionSpec {
+  key: string
+  label: string
+  placeholder: string
+  default: string
+  type: 'text' | 'number' | 'boolean'
+}
+
+export interface ProgrammerPreset {
+  id: string
+  name: string
+  vendor_group: string
+  backend: string
+  interfaces: string[]
+  chip_required: boolean
+  voltage_note: string
+  pinout_hint: string
+  setup_hint: string
+  options: ProgrammerOptionSpec[]
+}
+
+export interface UsbDeviceInfo {
+  name: string
+  hint: string
+  status: string
+  instance_id: string
+}
+
+export interface BridgeToolsInfo {
+  flashrom: string | null
+  minipro: string | null
+  ch341_dll: string | null
+  pyusb: boolean
+}
+
+export interface HardwareBridgeStatus {
+  online: boolean
+  bridge_url: string
+  version: string | null
+  os: string | null
+  arch: string | null
+  hostname: string | null
+  tools: BridgeToolsInfo
+  usb_devices: UsbDeviceInfo[]
+  error: string | null
+  programmers: ProgrammerPreset[]
+}
+
+export interface ChipProbeResponse {
+  detected: boolean
+  chip_name: string | null
+  manufacturer: string | null
+  jedec_id: string | null
+  size_bytes: number
+  backend_used: string
+  candidates: string[]
+  raw_output: string
+}
+
+export interface FlashDumpJob {
+  job_id: string
+  programmer: string
+  chip: string
+  backend: string
+  status: 'running' | 'verifying' | 'completed' | 'error' | 'cancelled'
+  phase: string
+  percent: number
+  bytes_read: number
+  total_bytes: number
+  output_size: number
+  sha256: string | null
+  verified_match: boolean | null
+  error: string | null
+  logs: string
+  imported_firmware_id: string | null
+  unpack_started: boolean
+}
+
 export interface FileEntry {
   name: string
   type: 'file' | 'directory' | 'symlink' | 'other'

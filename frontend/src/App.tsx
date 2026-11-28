@@ -14,6 +14,7 @@ const SbomPage = lazy(() => import('@/pages/SbomPage'))
 const EmulationPage = lazy(() => import('@/pages/EmulationPage'))
 const FuzzingPage = lazy(() => import('@/pages/FuzzingPage'))
 const ComparisonPage = lazy(() => import('@/pages/ComparisonPage'))
+const HardwareFlashPage = lazy(() => import('@/pages/HardwareFlashPage'))
 const HelpPage = lazy(() => import('@/pages/HelpPage'))
 const NotFoundPage = lazy(() => import('@/pages/NotFoundPage'))
 
@@ -35,6 +36,7 @@ export default function App() {
             <Route path="/projects/:projectId/emulation" element={<EmulationPage />} />
             <Route path="/projects/:projectId/fuzzing" element={<FuzzingPage />} />
             <Route path="/projects/:projectId/compare" element={<ComparisonPage />} />
+            <Route path="/projects/:projectId/hardware" element={<HardwareFlashPage />} />
             <Route path="/help" element={<HelpPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Route>

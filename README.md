@@ -61,6 +61,7 @@ Once the containers come up:
 | **QEMU Firmware Emulation** | Runs single binaries (user-mode) or boots full rootfs images (system-mode) for ARM, MIPS, MIPSel, and AArch64 inside isolated, read-only-staged containers with GDB support. |
 | **AFL++ Cross-Arch Fuzzing** | Fuzzes embedded binaries in QEMU mode with automatic seed corpus/dictionary generation, custom `desock` network preloading, and crash triage. |
 | **Firmware Comparison** | Diffs filesystem trees, ELF binaries, and decompiled functions across two firmware versions of the same device. |
+| **Hardware Flash Extractor** | Extracts firmware directly from SPI/NOR/EEPROM chips using CH341B, CH341A, XGecu T48/TL866, Raspberry Pi GPIO SPI, FTDI/Tigard, Bus Pirate, CH347, ST-Link, Dediprog, or Serprog via a lightweight host bridge (`scripts/firmwareguard-flash-bridge.py`) with double-read SHA-256 verification and one-click project import. |
 | **Live Device UART** | Connects to physical hardware serial ports over a host-side TCP bridge (`scripts/firmwareguard-uart-bridge.py`). |
 | **Enriched Reports** | Exports security assessments to Markdown or PDF — automatically bundling executive findings, hardening metrics, secrets summaries, and top CVEs. |
 

@@ -15,6 +15,7 @@ import {
   PlayCircle,
   Bug,
   GitCompareArrows,
+  Cpu,
   HelpCircle,
 } from 'lucide-react'
 import firmwareguardIcon from '@/assets/firmwareguard_logo.png'
@@ -37,6 +38,7 @@ const projectSubPages = [
   { suffix: '/emulation', label: 'Emulation', icon: PlayCircle, experimental: false },
   { suffix: '/fuzzing', label: 'Fuzzing', icon: Bug, experimental: true },
   { suffix: '/compare', label: 'Compare', icon: GitCompareArrows, experimental: false },
+  { suffix: '/hardware', label: 'Hardware Flash', icon: Cpu, experimental: false },
 ]
 
 function projectStatusTone(status: string): SignalTone {

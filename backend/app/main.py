@@ -22,6 +22,7 @@ from app.routers import (
     findings,
     firmware,
     fuzzing,
+    hardware,
     kernels,
     projects,
     sbom,
@@ -119,6 +120,7 @@ app.include_router(sbom.router)
 app.include_router(terminal.router)
 app.include_router(emulation.router)
 app.include_router(fuzzing.router)
+app.include_router(hardware.router)
 app.include_router(kernels.router)
 app.include_router(comparison.router)
 app.include_router(export_import.router)

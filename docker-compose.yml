@@ -57,6 +57,8 @@ services:
       FUZZING_IMAGE: firmwareguard-fuzzing
       UART_BRIDGE_HOST: host.docker.internal
       UART_BRIDGE_PORT: "9999"
+      FLASH_BRIDGE_HOST: host.docker.internal
+      FLASH_BRIDGE_PORT: "9998"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
