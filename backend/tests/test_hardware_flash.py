@@ -67,9 +67,17 @@ def test_bridge_jedec_decoding_and_flashrom_args():
     assert winbond["manufacturer"] == "Winbond"
     assert winbond["chip_name"] == "W25Q128"
     assert winbond["size_bytes"] == 16 * 1024 * 1024
+    assert "W25Q128JV" in winbond["candidates"]
+
+    spansion = _bridge_mod.decode_jedec_id(bytes([0x01, 0x02, 0x15]))
+    assert spansion["manufacturer"] == "Spansion / Infineon"
+    assert spansion["chip_name"] == "S25FL032P"
+    assert spansion["size_bytes"] == 4 * 1024 * 1024
+    assert spansion["candidates"] == ["S25FL032P", "S25FL032A"]
 
     generic = _bridge_mod.decode_jedec_id(bytes([0x99, 0x11, 0x17]))
     assert generic["size_bytes"] == 8 * 1024 * 1024
+    assert generic["candidates"] == [generic["chip_name"]]
 
     with pytest.raises(RuntimeError, match="No SPI flash chip responded"):
         _bridge_mod.decode_jedec_id(bytes([0xFF, 0xFF, 0xFF]))

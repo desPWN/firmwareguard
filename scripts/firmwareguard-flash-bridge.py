@@ -42,7 +42,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -102,10 +102,17 @@ JEDEC_KNOWN_CHIPS: dict[tuple[int, int, int], tuple[str, int]] = {
     (0xC8, 0x40, 0x19): ("GD25Q256", 32 * 1024 * 1024),
     (0xC8, 0x60, 0x17): ("GD25LQ64 (1.8V)", 8 * 1024 * 1024),
     (0xC8, 0x60, 0x18): ("GD25LQ128 (1.8V)", 16 * 1024 * 1024),
-    # Spansion / Infineon
+    # Spansion / Infineon (note: S25FL0xx uses 0x15=4MB, 0x16=8MB)
+    (0x01, 0x02, 0x12): ("S25FL004A", 512 * 1024),
+    (0x01, 0x02, 0x13): ("S25FL008A", 1 * 1024 * 1024),
+    (0x01, 0x02, 0x14): ("S25FL016A", 2 * 1024 * 1024),
+    (0x01, 0x02, 0x15): ("S25FL032P", 4 * 1024 * 1024),
     (0x01, 0x02, 0x16): ("S25FL064P", 8 * 1024 * 1024),
     (0x01, 0x20, 0x18): ("S25FL128S", 16 * 1024 * 1024),
     (0x01, 0x02, 0x19): ("S25FL256S", 32 * 1024 * 1024),
+    (0x01, 0x40, 0x15): ("S25FL216K", 2 * 1024 * 1024),
+    (0x01, 0x40, 0x16): ("S25FL132K", 4 * 1024 * 1024),
+    (0x01, 0x40, 0x17): ("S25FL164K", 8 * 1024 * 1024),
     # Micron / XMC
     (0x20, 0xBA, 0x17): ("N25Q064A", 8 * 1024 * 1024),
     (0x20, 0xBA, 0x18): ("N25Q128A", 16 * 1024 * 1024),
@@ -122,6 +129,18 @@ JEDEC_KNOWN_CHIPS: dict[tuple[int, int, int], tuple[str, int]] = {
     (0x68, 0x40, 0x18): ("BY25Q128", 16 * 1024 * 1024),
     (0x5E, 0x40, 0x17): ("ZB25VQ64", 8 * 1024 * 1024),
     (0x5E, 0x40, 0x18): ("ZB25VQ128", 16 * 1024 * 1024),
+}
+
+# Compatible chip variants sharing the same 3-byte JEDEC ID (shown as clickable choices in UI)
+JEDEC_CANDIDATES: dict[tuple[int, int, int], list[str]] = {
+    (0x01, 0x02, 0x15): ["S25FL032P", "S25FL032A"],
+    (0x01, 0x02, 0x16): ["S25FL064P", "S25FL064A"],
+    (0x01, 0x20, 0x18): ["S25FL128S", "S25FL128P"],
+    (0xEF, 0x40, 0x16): ["W25Q32JV", "W25Q32FV", "W25Q32BV"],
+    (0xEF, 0x40, 0x17): ["W25Q64JV", "W25Q64FV", "W25Q64BV"],
+    (0xEF, 0x40, 0x18): ["W25Q128JV", "W25Q128FV", "W25Q128BV"],
+    (0xC8, 0x40, 0x17): ["GD25Q64C", "GD25Q64B"],
+    (0xC8, 0x40, 0x18): ["GD25Q128C", "GD25Q128B"],
 }
 
 # Bit-reversal lookup table required for CH341 SPI hardware (LSB-first USB shift register)
@@ -148,11 +167,13 @@ def decode_jedec_id(jedec: bytes) -> dict[str, Any]:
         size_mb = f"{size_bytes // (1024 * 1024)}MB" if size_bytes >= 1024 * 1024 else f"{size_bytes // 1024}KB"
         chip_name = f"{manufacturer} SPI-NOR ({size_mb}, 0x{mfr:02X}{mem_type:02X}{cap:02X})"
 
+    candidates = JEDEC_CANDIDATES.get((mfr, mem_type, cap), [chip_name])
     return {
         "jedec_id": f"0x{mfr:02X}{mem_type:02X}{cap:02X}",
         "manufacturer": manufacturer,
         "chip_name": chip_name,
         "size_bytes": size_bytes,
+        "candidates": candidates,
     }
 
 
@@ -219,11 +240,27 @@ class CH341NativeDriver:
         if dll_path:
             try:
                 dll = ctypes.WinDLL(dll_path)
+                dll.CH341OpenDevice.argtypes = [ctypes.c_ulong]
+                dll.CH341OpenDevice.restype = ctypes.c_void_p
+                dll.CH341CloseDevice.argtypes = [ctypes.c_ulong]
+                dll.CH341SetStream.argtypes = [ctypes.c_ulong, ctypes.c_ulong]
+                dll.CH341SetStream.restype = ctypes.c_bool
+                dll.CH341StreamSPI4.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
+                dll.CH341StreamSPI4.restype = ctypes.c_bool
+
                 handle = dll.CH341OpenDevice(0)
-                if handle not in (0, -1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
-                    # Mode 0x81: MSB-first (bit 7), single-bit SPI4 (bits 1-0 = 01), I2C/SPI clock
+                if handle and handle not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+                    # Mode 0x81: MSB-first (bit 7), single-bit SPI4, standard 100kHz clock
                     dll.CH341SetStream(0, 0x81)
                     self._dll = dll
+                    # Prime CS0/SCK idle state & release chip from Deep Power-Down (0xAB).
+                    # Without a priming transaction, the very first CH341StreamSPI4 call after
+                    # CH341SetStream can return shifted zero bytes on WCH CH341DLLA64.DLL.
+                    try:
+                        prime = ctypes.create_string_buffer(bytes([0xAB, 0x00, 0x00, 0x00, 0x00]), 5)
+                        dll.CH341StreamSPI4(self._dev_index, 0x80, 5, prime)
+                    except Exception:
+                        pass
                     self._mode = f"ch341_dll ({Path(dll_path).name})"
                     return self._mode
             except Exception as exc:
@@ -299,6 +336,12 @@ class CH341NativeDriver:
     def spi_transfer(self, tx: bytes) -> bytes:
         """Perform full-duplex SPI transfer with CS0 asserted for the entire buffer."""
         if self._dll is not None:
+            # On WCH CH341DLLA64.DLL + in-circuit SOIC-8 clips, even a ~1ms idle gap
+            # (file I/O, OS scheduling, pass switch) can cause the next CH341StreamSPI4
+            # call to clock out zeros. A 2-byte read-only RDSR (0x05) pulse immediately
+            # before each transfer settles CS0/SCK with negligible (<0.2ms) overhead.
+            wake = ctypes.create_string_buffer(bytes([0x05, 0x00]), 2)
+            self._dll.CH341StreamSPI4(self._dev_index, 0x80, 2, wake)
             buf = ctypes.create_string_buffer(tx, len(tx))
             ok = self._dll.CH341StreamSPI4(self._dev_index, 0x80, len(tx), buf)
             if not ok:
@@ -329,7 +372,17 @@ class CH341NativeDriver:
         except Exception:
             pass
         resp = self.spi_transfer(bytes([0x9F, 0x00, 0x00, 0x00]))
-        return decode_jedec_id(resp[1:4])
+        jedec = resp[1:4]
+        # If WCH DLL returned all-zeros or all-FF at 100kHz (noisy clip), retry once at 20kHz
+        if self._dll is not None and jedec in (b"\x00\x00\x00", b"\xff\xff\xff"):
+            try:
+                self._dll.CH341SetStream(self._dev_index, 0x80)
+                self.spi_transfer(bytes([0xAB, 0x00, 0x00, 0x00, 0x00]))
+                resp = self.spi_transfer(bytes([0x9F, 0x00, 0x00, 0x00]))
+                jedec = resp[1:4]
+            except Exception:
+                pass
+        return decode_jedec_id(jedec)
 
     def read_flash(
         self,
@@ -340,7 +393,8 @@ class CH341NativeDriver:
     ) -> str:
         """Read entire SPI NOR chip to out_path and return SHA-256 hex digest."""
         use_4byte = total_bytes > 16 * 1024 * 1024
-        chunk_size = 4096 if self._dll is not None else 2048
+        # Keep total SPI transfer (cmd header + chunk) well under WCH CH341StreamSPI4 4096-byte buffer cap
+        chunk_size = 2048
         hasher = hashlib.sha256()
         read_so_far = 0
 
@@ -394,6 +448,27 @@ def detect_usb_programmers() -> list[dict[str, str]]:
     devices: list[dict[str, str]] = []
     system = platform.system()
 
+    # Fast path (<10ms): probe WCH CH341DLL directly if installed on Windows
+    if system == "Windows":
+        dll_path = _find_ch341_dll()
+        if dll_path:
+            try:
+                dll = ctypes.WinDLL(dll_path)
+                dll.CH341OpenDevice.argtypes = [ctypes.c_ulong]
+                dll.CH341OpenDevice.restype = ctypes.c_void_p
+                dll.CH341CloseDevice.argtypes = [ctypes.c_ulong]
+                h = dll.CH341OpenDevice(0)
+                if h and h not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+                    dll.CH341CloseDevice(0)
+                    devices.append({
+                        "name": "CH341A / CH341B",
+                        "hint": "CH341A / CH341B (WCH CH341PAR Driver — SPI Mode)",
+                        "status": "OK",
+                        "instance_id": "USB\\VID_1A86&PID_5512",
+                    })
+            except Exception:
+                pass
+
     # Fast path (<10ms): use pyusb directly when available instead of spawning PowerShell
     if system == "Windows" and _pyusb_available():
         try:
@@ -418,6 +493,8 @@ def detect_usb_programmers() -> list[dict[str, str]]:
                 0x0403: {None: ("FTDI USB", "FTDI (FT2232H / FT232H / Tigard / Bus Pirate)")},
                 0x0483: {None: ("STMicroelectronics", "ST-Link / STM32 Programmer")},
             }
+            # Deduplicate with any WCH DLL detection above
+            seen_ids = {d["instance_id"] for d in devices}
             for dev in usb.core.find(find_all=True, backend=backend) or []:
                 vid = int(dev.idVendor)
                 pid = int(dev.idProduct)
@@ -426,13 +503,17 @@ def detect_usb_programmers() -> list[dict[str, str]]:
                 entry = known_vids[vid].get(pid) or known_vids[vid].get(None)
                 if not entry:
                     continue
+                inst_id = f"USB\\VID_{vid:04X}&PID_{pid:04X}"
+                if inst_id in seen_ids:
+                    continue
                 name, hint = entry
                 devices.append({
                     "name": name,
                     "hint": hint,
                     "status": "OK",
-                    "instance_id": f"USB\\VID_{vid:04X}&PID_{pid:04X}",
+                    "instance_id": inst_id,
                 })
+                seen_ids.add(inst_id)
             return devices
         except Exception as exc:
             logger.debug("Fast pyusb scan failed, falling back to PowerShell: %s", exc)
@@ -683,13 +764,16 @@ class FlashBridgeManager:
                     "raw_output": combined,
                 }
 
-            # CH341A / CH341B: prefer flashrom if available unless native forced, fallback to ch341_native
+            # CH341A / CH341B: auto-select ch341_native when WCH CH341DLL is installed (since flashrom requires WinUSB),
+            # or when prefer_native is checked, or when flashrom isn't installed.
             prefer_native = bool(opts.get("prefer_native", False))
-            if programmer in ("ch341b", "ch341a_spi") and (prefer_native or not tools["flashrom"]):
+            use_native_first = bool(tools["ch341_dll"]) or prefer_native or not tools["flashrom"]
+            if programmer in ("ch341b", "ch341a_spi") and use_native_first:
                 driver = CH341NativeDriver()
                 mode = driver.open()
                 try:
                     info = driver.read_jedec_id()
+                    candidates = info.get("candidates") or [info["chip_name"]]
                     return {
                         "detected": True,
                         "chip_name": info["chip_name"],
@@ -697,11 +781,12 @@ class FlashBridgeManager:
                         "jedec_id": info["jedec_id"],
                         "size_bytes": info["size_bytes"],
                         "backend_used": mode,
-                        "candidates": [info["chip_name"]],
+                        "candidates": candidates,
                         "raw_output": (
                             f"[{mode}] JEDEC RDID: {info['jedec_id']}\n"
                             f"Manufacturer: {info['manufacturer']}\n"
                             f"Chip:         {info['chip_name']}\n"
+                            f"Compatible:   {', '.join(candidates)}\n"
                             f"Capacity:     {info['size_bytes']:,} bytes"
                         ),
                     }
@@ -744,7 +829,9 @@ class FlashBridgeManager:
                 raise RuntimeError("minipro CLI not found on PATH.")
             if not chip:
                 raise ValueError("Specify exact chip model for XGecu / minipro (e.g. W25Q64BV@SOIC8)")
-        elif programmer in ("ch341b", "ch341a_spi") and (bool(opts.get("prefer_native", False)) or not tools["flashrom"]):
+        elif programmer in ("ch341b", "ch341a_spi") and (
+            bool(tools["ch341_dll"]) or bool(opts.get("prefer_native", False)) or not tools["flashrom"]
+        ):
             backend = "ch341_native"
         else:
             backend = "flashrom"
@@ -1170,6 +1257,20 @@ def _is_port_in_use(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
+class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
+    """Prevent duplicate bridge listeners stacking on the same port on Windows."""
+
+    allow_reuse_address = platform.system() != "Windows"
+
+    def server_bind(self) -> None:
+        if platform.system() == "Windows" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="FirmwareGuard Hardware Flash Bridge (CH341A/B, XGecu T48/TL866, Raspberry Pi SPI, FTDI, Bus Pirate, flashrom/minipro)"
@@ -1215,7 +1316,7 @@ def main() -> None:
         if server_holder:
             server_holder[0].shutdown()
 
-    server = ThreadingHTTPServer((args.bind, args.port), make_handler(manager, args.token, shutdown_cb=_shutdown))
+    server = _ExclusiveThreadingHTTPServer((args.bind, args.port), make_handler(manager, args.token, shutdown_cb=_shutdown))
     server_holder.append(server)
     try:
         server.serve_forever()
