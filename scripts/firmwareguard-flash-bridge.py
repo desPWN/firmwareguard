@@ -387,6 +387,49 @@ def detect_usb_programmers() -> list[dict[str, str]]:
     devices: list[dict[str, str]] = []
     system = platform.system()
 
+    # Fast path (<10ms): use pyusb directly when available instead of spawning PowerShell
+    if system == "Windows" and _pyusb_available():
+        try:
+            import usb.core
+
+            backend = None
+            try:
+                import libusb_package
+                backend = libusb_package.get_libusb1_backend()
+            except ImportError:
+                backend = None
+
+            known_vids = {
+                0x1A86: {
+                    0x5512: ("CH341A / CH341B", "CH341A / CH341B (SPI Programmer Mode)"),
+                    0x5523: ("CH341 UART", "CH341 in UART/Serial Mode (move jumper to SPI/Programmer mode!)"),
+                    0x7523: ("CH340/341 UART", "CH341 in UART/Serial Mode (move jumper to SPI/Programmer mode!)"),
+                    0x55DB: ("CH347 SPI", "CH347 High-Speed SPI Programmer"),
+                    0x55DD: ("CH347 SPI", "CH347 High-Speed SPI Programmer"),
+                },
+                0xA466: {None: ("XGecu Programmer", "XGecu (T48 / TL866II+ / T56)")},
+                0x0403: {None: ("FTDI USB", "FTDI (FT2232H / FT232H / Tigard / Bus Pirate)")},
+                0x0483: {None: ("STMicroelectronics", "ST-Link / STM32 Programmer")},
+            }
+            for dev in usb.core.find(find_all=True, backend=backend) or []:
+                vid = int(dev.idVendor)
+                pid = int(dev.idProduct)
+                if vid not in known_vids:
+                    continue
+                entry = known_vids[vid].get(pid) or known_vids[vid].get(None)
+                if not entry:
+                    continue
+                name, hint = entry
+                devices.append({
+                    "name": name,
+                    "hint": hint,
+                    "status": "OK",
+                    "instance_id": f"USB\\VID_{vid:04X}&PID_{pid:04X}",
+                })
+            return devices
+        except Exception as exc:
+            logger.debug("Fast pyusb scan failed, falling back to PowerShell: %s", exc)
+
     if system == "Windows":
         try:
             ps = (

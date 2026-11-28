@@ -135,8 +135,11 @@ export default function HardwareFlashPage() {
 
   const handleApplyBridgeUrl = () => {
     const cleaned = bridgeUrlInput.trim() || undefined
-    setActiveBridgeUrl(cleaned)
-    void refreshStatus(cleaned)
+    if (cleaned !== activeBridgeUrl) {
+      setActiveBridgeUrl(cleaned)
+    } else {
+      void refreshStatus(cleaned)
+    }
   }
 
   const handleProbe = async () => {

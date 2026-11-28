@@ -294,7 +294,7 @@ class HardwareFlashService:
     async def get_status(self, bridge_url: str | None = None) -> HardwareBridgeStatusResponse:
         url = resolve_bridge_url(bridge_url)
         try:
-            async with httpx.AsyncClient(timeout=4.0) as client:
+            async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(f"{url}/health", headers=_bridge_headers())
                 resp.raise_for_status()
                 data = resp.json()
