@@ -57,6 +57,23 @@ async def hardware_bridge_status(
         raise HTTPException(400, str(exc))
 
 
+@router.post("/stop")
+async def hardware_stop_bridge(
+    project_id: uuid.UUID,
+    bridge_url: str | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Gracefully stop the running Hardware Flash Bridge server."""
+    await _ensure_project(project_id, db)
+    svc = HardwareFlashService(db)
+    try:
+        return await svc.stop_bridge(bridge_url=bridge_url)
+    except ConnectionError as exc:
+        raise HTTPException(503, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
 @router.post("/probe", response_model=ChipProbeResponse)
 async def hardware_probe_chip(
     project_id: uuid.UUID,

@@ -16,6 +16,18 @@ export async function getHardwareStatus(
   return data
 }
 
+export async function stopHardwareBridge(
+  projectId: string,
+  bridgeUrl?: string,
+): Promise<{ stopping: boolean }> {
+  const { data } = await apiClient.post<{ stopping: boolean }>(
+    `/projects/${projectId}/hardware/stop`,
+    undefined,
+    { params: bridgeUrl ? { bridge_url: bridgeUrl } : undefined },
+  )
+  return data
+}
+
 export async function probeFlashChip(
   projectId: string,
   payload: {

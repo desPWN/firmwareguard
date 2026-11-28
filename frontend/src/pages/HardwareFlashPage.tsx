@@ -12,6 +12,8 @@ import {
   HardDrive,
   Loader2,
   Plug,
+  Power,
+  PowerOff,
   Radio,
   RefreshCw,
   Search,
@@ -27,6 +29,7 @@ import {
   importFlashDumpJob,
   probeFlashChip,
   startFlashDump,
+  stopHardwareBridge,
 } from '@/api/hardware'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -70,6 +73,8 @@ export default function HardwareFlashPage() {
   const [startingDump, setStartingDump] = useState(false)
   const [activeJob, setActiveJob] = useState<FlashDumpJob | null>(null)
   const [importing, setImporting] = useState(false)
+  const [startingBridge, setStartingBridge] = useState(false)
+  const [stoppingBridge, setStoppingBridge] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null)
 
@@ -139,6 +144,59 @@ export default function HardwareFlashPage() {
       setActiveBridgeUrl(cleaned)
     } else {
       void refreshStatus(cleaned)
+    }
+  }
+
+  const handleStartBridge = () => {
+    if (!projectId) return
+    setStartingBridge(true)
+    setError(null)
+
+    // Invoke registered Windows custom URL protocol without navigating away from SPA
+    const link = document.createElement('a')
+    link.href = 'firmwareguard-bridge://start'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+
+    // Poll until bridge comes online (up to ~10 seconds)
+    let attempts = 0
+    const poll = setInterval(async () => {
+      attempts += 1
+      try {
+        const res = await getHardwareStatus(projectId, activeBridgeUrl)
+        setStatus(res)
+        if (res.online) {
+          clearInterval(poll)
+          setStartingBridge(false)
+          return
+        }
+      } catch {
+        // continue polling
+      }
+      if (attempts >= 12) {
+        clearInterval(poll)
+        setStartingBridge(false)
+        setError(
+          'Bridge did not respond within 10s. If this is your first time, run scripts\\register-bridge-protocol.ps1 once on Windows (or start scripts\\start-flash-bridge.bat).',
+        )
+      }
+    }, 850)
+  }
+
+  const handleStopBridge = async () => {
+    if (!projectId) return
+    setStoppingBridge(true)
+    setError(null)
+    try {
+      await stopHardwareBridge(projectId, activeBridgeUrl)
+      setTimeout(() => {
+        void refreshStatus(activeBridgeUrl)
+        setStoppingBridge(false)
+      }, 600)
+    } catch (err) {
+      setError(extractApiError(err, 'Failed to stop Hardware Flash Bridge'))
+      setStoppingBridge(false)
     }
   }
 
@@ -254,15 +312,45 @@ export default function HardwareFlashPage() {
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <Input
               value={bridgeUrlInput}
               onChange={(e) => setBridgeUrlInput(e.target.value)}
               onKeyDown={(e) => e.key === 'Enter' && handleApplyBridgeUrl()}
               placeholder="http://host.docker.internal:9998 or Raspberry Pi IP"
-              className="h-8 w-72 font-mono text-xs"
+              className="h-8 w-64 font-mono text-xs"
               aria-label="Hardware Flash Bridge URL"
             />
+            {status?.online ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleStopBridge}
+                disabled={stoppingBridge || isRunning}
+              >
+                {stoppingBridge ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <PowerOff className="h-3.5 w-3.5" />
+                )}
+                Stop Bridge
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                size="sm"
+                onClick={handleStartBridge}
+                disabled={startingBridge}
+              >
+                {startingBridge ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Power className="h-3.5 w-3.5" />
+                )}
+                {startingBridge ? 'Starting...' : 'Start Bridge'}
+              </Button>
+            )}
             <Button
               type="button"
               variant="outline"
@@ -541,16 +629,31 @@ export default function HardwareFlashPage() {
           {/* Bridge Offline Setup Guide */}
           {status && !status.online && (
             <div className="rounded-lg border border-amber-500/35 bg-card p-5 space-y-4">
-              <div className="flex items-start gap-3">
-                <Plug className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
-                <div>
-                  <h2 className="text-sm font-semibold text-foreground">
-                    Start the Hardware Flash Bridge on the machine holding your programmer
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-                    Docker containers can&apos;t read Windows USB programmers directly. Run the lightweight bridge script on your PC (for CH341B, CH341A, XGecu T48, FTDI) or directly on a Raspberry Pi, then click <strong>Check Bridge</strong>.
-                  </p>
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <Plug className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+                  <div>
+                    <h2 className="text-sm font-semibold text-foreground">
+                      Start the Hardware Flash Bridge on the machine holding your programmer
+                    </h2>
+                    <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                      Click <strong>Start Bridge</strong> to launch it silently on this Windows PC, or run the command below on another PC / Raspberry Pi.
+                    </p>
+                  </div>
                 </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={handleStartBridge}
+                  disabled={startingBridge}
+                >
+                  {startingBridge ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Power className="h-3.5 w-3.5" />
+                  )}
+                  {startingBridge ? 'Starting Bridge...' : 'Start Bridge'}
+                </Button>
               </div>
 
               <div className="space-y-3">

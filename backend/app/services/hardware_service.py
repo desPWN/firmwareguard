@@ -331,6 +331,17 @@ class HardwareFlashService:
                 programmers=PROGRAMMER_PRESETS,
             )
 
+    async def stop_bridge(self, bridge_url: str | None = None) -> dict[str, bool]:
+        url = resolve_bridge_url(bridge_url)
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(f"{url}/shutdown", json={}, headers=_bridge_headers())
+        except httpx.RequestError as exc:
+            raise ConnectionError(f"Hardware Flash Bridge unreachable at {url}: {exc}") from exc
+        if resp.status_code >= 400:
+            raise ValueError(self._extract_error(resp))
+        return {"stopping": True}
+
     async def probe_chip(
         self,
         programmer: str,

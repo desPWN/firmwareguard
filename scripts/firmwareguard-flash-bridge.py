@@ -280,7 +280,9 @@ class CH341NativeDriver:
             self._usb_dev = None
 
     def _init_usb_pins(self) -> None:
-        # Configure D0(CS0), D3(CLK), D5(MOSI) as outputs; CS0 high (idle)
+        # Configure CH341 I2C/SPI stream speed (0xAA, 0x60 | 0x01 = 100kHz, 0x00)
+        self._usb_dev.write(self.EP_OUT, bytes([0xAA, 0x61, 0x00]), timeout=2000)
+        # Configure D0..D5 as outputs (CS0..2 high, DCK low, MOSI high)
         pkt = bytes([
             self.CMD_UIO_STREAM,
             self.CMD_UIO_STM_OUT | 0x37,
@@ -321,6 +323,11 @@ class CH341NativeDriver:
         raise RuntimeError("CH341 device is not open")
 
     def read_jedec_id(self) -> dict[str, Any]:
+        # Release from Deep Power-Down (0xAB) before querying JEDEC RDID (0x9F)
+        try:
+            self.spi_transfer(bytes([0xAB, 0x00, 0x00, 0x00, 0x00]))
+        except Exception:
+            pass
         resp = self.spi_transfer(bytes([0x9F, 0x00, 0x00, 0x00]))
         return decode_jedec_id(resp[1:4])
 
@@ -990,7 +997,7 @@ class FlashBridgeManager:
 
 # ── HTTP Server ──────────────────────────────────────────────────────────────
 
-def make_handler(manager: FlashBridgeManager, token: str):
+def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = None):
     class FlashBridgeHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.info("%s - %s", self.address_string(), fmt % args)
@@ -1075,6 +1082,12 @@ def make_handler(manager: FlashBridgeManager, token: str):
                 self._send_json({"detail": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
                 return
 
+            if path == "/shutdown":
+                self._send_json({"stopping": True})
+                if shutdown_cb is not None:
+                    threading.Thread(target=shutdown_cb, daemon=True).start()
+                return
+
             if path == "/probe":
                 try:
                     result = manager.probe(
@@ -1131,6 +1144,32 @@ def make_handler(manager: FlashBridgeManager, token: str):
     return FlashBridgeHandler
 
 
+def _handle_stop_remote(port: int, token: str) -> None:
+    """Send POST /shutdown to a running local bridge instance."""
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/shutdown",
+        data=b"{}",
+        headers={
+            "Content-Type": "application/json",
+            **({"X-Bridge-Token": token} if token else {}),
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3):
+            logger.info("Sent shutdown signal to bridge on port %d.", port)
+    except Exception:
+        logger.info("No active bridge found on port %d.", port)
+
+
+def _is_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="FirmwareGuard Hardware Flash Bridge (CH341A/B, XGecu T48/TL866, Raspberry Pi SPI, FTDI, Bus Pirate, flashrom/minipro)"
@@ -1139,7 +1178,24 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=9998, help="HTTP port (default: 9998)")
     parser.add_argument("--token", default=os.environ.get("FLASH_BRIDGE_TOKEN", ""), help="Optional shared secret header X-Bridge-Token")
     parser.add_argument("--work-dir", default=os.path.join(tempfile.gettempdir(), "firmwareguard_flash_dumps"), help="Temporary directory for flash dumps")
+    parser.add_argument("--uri", default="", help="Optional custom protocol URI (firmwareguard-bridge://start or stop)")
+    parser.add_argument("--log-file", default="", help="Optional log file path (used when launched silently via pythonw)")
     args = parser.parse_args()
+
+    if args.log_file or (sys.stdout is None):
+        log_path = args.log_file or os.path.join(tempfile.gettempdir(), "firmwareguard_flash_bridge.log")
+        fh = logging.FileHandler(log_path, encoding="utf-8")
+        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logging.getLogger().addHandler(fh)
+
+    uri_action = args.uri.strip().lower().removeprefix("firmwareguard-bridge://").strip("/")
+    if uri_action == "stop":
+        _handle_stop_remote(args.port, args.token)
+        return
+
+    if _is_port_in_use(args.port):
+        logger.info("Hardware Flash Bridge is already listening on port %d — reusing existing instance.", args.port)
+        return
 
     tools = detect_host_tools()
     logger.info("FirmwareGuard Hardware Flash Bridge v%s starting on http://%s:%d", VERSION, args.bind, args.port)
@@ -1152,11 +1208,20 @@ def main() -> None:
     )
 
     manager = FlashBridgeManager(Path(args.work_dir))
-    server = ThreadingHTTPServer((args.bind, args.port), make_handler(manager, args.token))
+    server_holder: list[ThreadingHTTPServer] = []
+
+    def _shutdown() -> None:
+        logger.info("Received /shutdown request — stopping Hardware Flash Bridge.")
+        if server_holder:
+            server_holder[0].shutdown()
+
+    server = ThreadingHTTPServer((args.bind, args.port), make_handler(manager, args.token, shutdown_cb=_shutdown))
+    server_holder.append(server)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         logger.info("Shutting down Hardware Flash Bridge.")
+    finally:
         server.server_close()
 
 
