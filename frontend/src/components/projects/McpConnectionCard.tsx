@@ -1,7 +1,6 @@
 import { useState } from 'react'
-import { Copy, Check, Terminal, ChevronDown, ChevronRight, Usb } from 'lucide-react'
+import { Copy, Check, Terminal, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { BoardSectionHeader, SignalLamp } from '@/components/ui/split-flap'
 
 interface McpConnectionCardProps {
   projectId: string
@@ -9,7 +8,7 @@ interface McpConnectionCardProps {
 
 export default function McpConnectionCard({ projectId }: McpConnectionCardProps) {
   const [copied, setCopied] = useState<string | null>(null)
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [expanded, setExpanded] = useState(false)
 
   const containerName = 'firmwareguard-backend-1'
   const claudeCodeCmd = `claude mcp add firmwareguard -- docker exec -i ${containerName} uv run firmwareguard-mcp --project-id ${projectId}`
@@ -31,101 +30,86 @@ export default function McpConnectionCard({ projectId }: McpConnectionCardProps)
   const handleCopy = async (text: string, key: string) => {
     await navigator.clipboard.writeText(text)
     setCopied(key)
-    setTimeout(() => setCopied(null), 2000)
+    setTimeout(() => setCopied(null), 1800)
   }
 
   return (
-    <div className="board-surface overflow-hidden rounded-md">
-      <BoardSectionHeader
-        title={
-          <>
-            <Terminal className="h-4 w-4 text-primary" />
-            AI Analysis via MCP
-          </>
-        }
-        right={
-          <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[#4ADE80]">
-            <SignalLamp tone="green" className="h-1.5 w-1.5" />
-            60+ TOOLS
-          </span>
-        }
-      />
-
-      <div className="p-4 space-y-3">
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-[11px] text-muted-foreground">CLAUDE CODE CLI</span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => handleCopy(claudeCodeCmd, 'claude-code')}
-            >
-              {copied === 'claude-code' ? (
-                <Check className="h-3 w-3 text-[#4ADE80]" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              {copied === 'claude-code' ? 'Copied' : 'Copy'}
-            </Button>
-          </div>
-          <pre className="rounded-[4px] border border-border bg-background p-2.5 font-mono text-[11px] text-foreground/90 overflow-x-auto whitespace-pre-wrap break-all">
-            {claudeCodeCmd}
-          </pre>
-        </div>
-
+    <section className="rounded-xl border border-border bg-card overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-5 py-3.5">
         <button
           type="button"
-          onClick={() => setShowAdvanced((v) => !v)}
-          className="flex w-full items-center justify-between border-t border-border pt-2.5 font-mono text-[11px] text-muted-foreground hover:text-foreground transition-colors"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
         >
-          <span className="inline-flex items-center gap-1.5">
-            {showAdvanced ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            Desktop JSON &amp; UART Bridge
-          </span>
-          <Usb className="h-3.5 w-3.5" />
+          <ChevronRight
+            className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform duration-150 ${
+              expanded ? 'rotate-90 text-foreground' : ''
+            }`}
+          />
+          <Terminal className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <span className="truncate text-sm font-semibold text-foreground">AI via MCP</span>
         </button>
-
-        {showAdvanced && (
-          <div className="space-y-3 pt-1">
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] text-muted-foreground">MCP JSON CONFIG</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => handleCopy(claudeDesktopConfig, 'desktop')}
-                >
-                  {copied === 'desktop' ? <Check className="h-3 w-3 text-[#4ADE80]" /> : <Copy className="h-3 w-3" />}
-                  Copy
-                </Button>
-              </div>
-              <pre className="rounded-[4px] border border-border bg-background p-2.5 font-mono text-[11px] text-muted-foreground overflow-x-auto">
-                {claudeDesktopConfig}
-              </pre>
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <span className="font-mono text-[11px] text-muted-foreground">HOST UART BRIDGE</span>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => handleCopy(uartBridgeCmd, 'uart')}
-                >
-                  {copied === 'uart' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                  Copy
-                </Button>
-              </div>
-              <pre className="rounded-[4px] border border-border bg-background p-2.5 font-mono text-[11px] text-muted-foreground overflow-x-auto whitespace-pre-wrap break-all">
-                {uartBridgeCmd}
-              </pre>
-            </div>
-          </div>
-        )}
+        <Button
+          type="button"
+          variant="ghost"
+          size="xs"
+          onClick={() => handleCopy(claudeCodeCmd, 'claude-code')}
+        >
+          {copied === 'claude-code' ? (
+            <Check className="h-3 w-3 text-emerald-400" />
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
+          {copied === 'claude-code' ? 'Copied' : 'Copy CLI'}
+        </Button>
       </div>
-    </div>
+
+      {expanded && (
+        <div className="border-t border-border px-5 py-4 space-y-3.5">
+          <div className="space-y-1.5">
+            <span className="text-xs font-medium text-muted-foreground">Claude Code CLI</span>
+            <pre className="rounded-lg border border-border bg-background p-2.5 font-mono text-[11px] text-muted-foreground overflow-x-auto whitespace-pre-wrap break-all">
+              {claudeCodeCmd}
+            </pre>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-muted-foreground">Desktop JSON</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => handleCopy(claudeDesktopConfig, 'desktop')}
+              >
+                {copied === 'desktop' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                Copy
+              </Button>
+            </div>
+            <pre className="rounded-lg border border-border bg-background p-2.5 font-mono text-[11px] text-muted-foreground overflow-x-auto">
+              {claudeDesktopConfig}
+            </pre>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-medium text-muted-foreground">UART bridge</span>
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={() => handleCopy(uartBridgeCmd, 'uart')}
+              >
+                {copied === 'uart' ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+                Copy
+              </Button>
+            </div>
+            <pre className="rounded-lg border border-border bg-background p-2.5 font-mono text-[11px] text-muted-foreground overflow-x-auto whitespace-pre-wrap break-all">
+              {uartBridgeCmd}
+            </pre>
+          </div>
+        </div>
+      )}
+    </section>
   )
 }

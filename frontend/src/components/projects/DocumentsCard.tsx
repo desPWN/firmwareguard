@@ -1,17 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import {
-  FileText,
-  Upload,
-  Trash2,
-  Download,
-  Loader2,
-  AlertCircle,
-} from 'lucide-react'
+import { Upload, Trash2, Download, AlertCircle } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Progress } from '@/components/ui/progress'
-import { BoardSectionHeader } from '@/components/ui/split-flap'
+import { PixelLoader } from '@/components/ui/coderabbit-loader'
 import {
   listDocuments,
   uploadDocument,
@@ -22,7 +15,8 @@ import { formatFileSize, formatDate } from '@/utils/format'
 import type { ProjectDocument } from '@/types'
 
 const MAX_DOCUMENTS = 20
-const ALLOWED_EXTENSIONS = '.txt,.md,.pdf,.doc,.docx,.csv,.json,.xml,.html,.py,.sh,.bash,.js,.ts,.c,.h,.cpp,.rs,.go,.java,.yaml,.yml,.toml,.ini,.cfg,.rb,.pl,.lua'
+const ALLOWED_EXTENSIONS =
+  '.txt,.md,.pdf,.doc,.docx,.csv,.json,.xml,.html,.py,.sh,.bash,.js,.ts,.c,.h,.cpp,.rs,.go,.java,.yaml,.yml,.toml,.ini,.cfg,.rb,.pl,.lua'
 
 interface DocumentsCardProps {
   projectId: string
@@ -43,7 +37,7 @@ export default function DocumentsCard({ projectId }: DocumentsCardProps) {
       const docs = await listDocuments(projectId)
       setDocuments(docs)
     } catch {
-      // silently handle — documents are supplementary
+      // supplementary
     } finally {
       setLoading(false)
     }
@@ -94,121 +88,99 @@ export default function DocumentsCard({ projectId }: DocumentsCardProps) {
   }
 
   return (
-    <div className="board-surface overflow-hidden rounded-md">
-      <BoardSectionHeader
-        title={
-          <>
-            <FileText className="h-4 w-4 text-primary" />
-            Project Documents
-            <span className="font-mono text-[11px] font-normal text-muted-foreground">
-              ({documents.length}/{MAX_DOCUMENTS})
-            </span>
-          </>
-        }
-        right={
-          documents.length < MAX_DOCUMENTS ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-7 text-xs"
-              onClick={() => setShowUploadForm(!showUploadForm)}
-              disabled={uploading}
-            >
-              <Upload className="h-3 w-3" />
-              Upload
-            </Button>
-          ) : undefined
-        }
-      />
-      <div className="p-4 space-y-3">
-        {error && (
-          <div className="flex items-center gap-2 text-sm text-destructive">
-            <AlertCircle className="h-4 w-4 shrink-0" />
-            {error}
-          </div>
-        )}
-
-        {showUploadForm && (
-          <div className="space-y-2 rounded-md border p-3">
-            <Textarea
-              placeholder="Description (optional) — e.g., scope document, prior pentest report..."
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-              rows={2}
-              className="text-sm"
-            />
-            <div className="flex items-center gap-2">
-              <Input
-                ref={fileInputRef}
-                type="file"
-                accept={ALLOWED_EXTENSIONS}
-                onChange={handleFileSelect}
-                disabled={uploading}
-                className="text-sm"
-              />
-            </div>
-            {uploading && (
-              <div className="space-y-1">
-                <Progress value={uploadProgress} className="h-2" />
-                <p className="text-xs text-muted-foreground text-center">{uploadProgress}%</p>
-              </div>
-            )}
-          </div>
-        )}
-
-        {loading ? (
-          <div className="flex items-center justify-center py-4 text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin mr-2" />
-            <span className="text-sm">Loading documents...</span>
-          </div>
-        ) : documents.length === 0 ? (
-          <p className="text-sm text-muted-foreground py-2">
-            No documents uploaded. Upload scope documents, reports, or other reference materials for the AI assistant to use.
-          </p>
-        ) : (
-          <div className="space-y-1.5">
-            {documents.map((doc) => (
-              <div
-                key={doc.id}
-                className="flex items-center justify-between gap-2 rounded-md border px-3 py-2 text-sm"
-              >
-                <div className="flex-1 min-w-0">
-                  <div className="font-medium truncate">{doc.original_filename}</div>
-                  {doc.description && (
-                    <div className="text-xs text-muted-foreground truncate">
-                      {doc.description}
-                    </div>
-                  )}
-                  <div className="text-xs text-muted-foreground">
-                    {formatFileSize(doc.file_size)} &middot; {formatDate(doc.created_at)}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <Button variant="ghost" size="icon" className="h-7 w-7" asChild>
-                    <a
-                      href={getDocumentDownloadUrl(projectId, doc.id)}
-                      download
-                      title="Download"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                    </a>
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="h-7 w-7 text-destructive hover:text-destructive"
-                    onClick={() => handleDelete(doc.id, doc.original_filename)}
-                    title="Delete"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
+    <section className="rounded-xl border border-border bg-card overflow-hidden">
+      <div className="flex items-center justify-between gap-2 px-5 py-4">
+        <h2 className="text-sm font-semibold text-foreground">
+          Documents <span className="font-normal text-muted-foreground">({documents.length})</span>
+        </h2>
+        {documents.length < MAX_DOCUMENTS && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="xs"
+            onClick={() => setShowUploadForm(!showUploadForm)}
+            disabled={uploading}
+          >
+            <Upload className="h-3 w-3" />
+            Upload
+          </Button>
         )}
       </div>
-    </div>
+
+      {error && (
+        <div className="mx-5 mb-3 flex items-center gap-2 text-xs text-red-400">
+          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+          {error}
+        </div>
+      )}
+
+      {showUploadForm && (
+        <div className="mx-5 mb-4 space-y-2 rounded-lg border border-border bg-[var(--cui-base-0)] p-3">
+          <Textarea
+            placeholder="Optional note..."
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            rows={2}
+            className="text-xs"
+          />
+          <Input
+            ref={fileInputRef}
+            type="file"
+            accept={ALLOWED_EXTENSIONS}
+            onChange={handleFileSelect}
+            disabled={uploading}
+            className="text-xs"
+          />
+          {uploading && (
+            <div className="space-y-1">
+              <Progress value={uploadProgress} />
+              <p className="text-center font-mono text-[11px] text-muted-foreground">{uploadProgress}%</p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {loading ? (
+        <div className="border-t border-border px-5 py-4">
+          <PixelLoader size="xs" label="Loading documents." className="text-xs text-muted-foreground" />
+        </div>
+      ) : documents.length === 0 ? (
+        <p className="border-t border-border px-5 py-4 text-xs text-muted-foreground">
+          No reference documents uploaded.
+        </p>
+      ) : (
+        <div className="border-t border-border divide-y divide-border/70">
+          {documents.map((doc) => (
+            <div
+              key={doc.id}
+              className="group flex items-center justify-between gap-2 px-5 py-3 text-xs transition-colors hover:bg-[var(--cui-tint)]/45"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="truncate font-medium text-foreground">{doc.original_filename}</div>
+                <div className="text-[11px] text-[var(--cui-text-tertiary)]">
+                  {formatFileSize(doc.file_size)} · {formatDate(doc.created_at)}
+                </div>
+              </div>
+              <div className="flex items-center gap-0.5 shrink-0">
+                <Button variant="ghost" size="icon-xs" asChild>
+                  <a href={getDocumentDownloadUrl(projectId, doc.id)} download title="Download">
+                    <Download className="h-3.5 w-3.5" />
+                  </a>
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-xs"
+                  className="text-[var(--cui-text-tertiary)] hover:text-red-400"
+                  onClick={() => handleDelete(doc.id, doc.original_filename)}
+                  title="Delete"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
   )
 }
