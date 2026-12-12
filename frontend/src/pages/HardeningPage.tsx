@@ -212,7 +212,7 @@ export default function HardeningPage() {
   }
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
+    <div className="w-full space-y-6">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1">
@@ -535,7 +535,7 @@ export default function HardeningPage() {
                           className="transition-colors duration-100 hover:bg-[var(--cui-tint)]/55"
                         >
                           {/* Path */}
-                          <td className="py-2.5 pl-4 pr-2 font-mono max-w-[200px] truncate" title={b.path}>
+                          <td className="py-2.5 pl-4 pr-2 font-mono max-w-[200px] xl:max-w-[360px] 2xl:max-w-[480px] truncate" title={b.path}>
                             <div className="flex items-center gap-1.5 min-w-0">
                               {b.binary_type === 'executable' ? (
                                 <Binary className="h-3.5 w-3.5 shrink-0 text-[var(--cui-text-tertiary)]" />

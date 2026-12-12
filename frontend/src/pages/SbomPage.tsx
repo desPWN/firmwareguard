@@ -323,7 +323,7 @@ export default function SbomPage() {
       : []
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
+    <div className="w-full space-y-6">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1">
@@ -1119,7 +1119,7 @@ function VulnerabilitiesTab({
                           {resMeta.label}
                         </span>
                       </td>
-                      <td className="max-w-sm truncate py-2.5 px-4 text-xs text-muted-foreground">
+                      <td className="max-w-sm xl:max-w-lg 2xl:max-w-2xl truncate py-2.5 px-4 text-xs text-muted-foreground">
                         {v.description ?? '—'}
                       </td>
                       <td

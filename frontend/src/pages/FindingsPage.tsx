@@ -154,7 +154,7 @@ export default function FindingsPage() {
   ].filter(Boolean)
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5">
+    <div className="w-full space-y-5">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1">
@@ -298,7 +298,7 @@ export default function FindingsPage() {
         <section className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="grid grid-cols-1 lg:grid-cols-12 lg:min-h-[600px]">
             {/* Left list pane */}
-            <div className="flex flex-col border-b border-border lg:col-span-5 lg:border-b-0 lg:border-r lg:max-h-[calc(100vh-14.5rem)]">
+            <div className="flex flex-col border-b border-border lg:col-span-5 xl:col-span-4 lg:border-b-0 lg:border-r lg:max-h-[calc(100vh-14.5rem)]">
               <div className="flex items-center justify-between border-b border-border bg-[var(--cui-base-0)]/55 px-4 py-2.5 text-xs text-muted-foreground">
                 <span className="font-medium text-foreground">Findings</span>
                 <span className="font-mono tabular-nums">
@@ -318,7 +318,7 @@ export default function FindingsPage() {
             </div>
 
             {/* Right detail pane */}
-            <div className="flex flex-col lg:col-span-7 lg:max-h-[calc(100vh-14.5rem)]">
+            <div className="flex flex-col lg:col-span-7 xl:col-span-8 lg:max-h-[calc(100vh-14.5rem)]">
               {selectedFinding ? (
                 <div className="flex-1 overflow-y-auto p-6">
                   <FindingDetail

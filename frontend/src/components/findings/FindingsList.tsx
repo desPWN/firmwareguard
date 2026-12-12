@@ -90,7 +90,7 @@ export default function FindingsList({
               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-[var(--cui-text-tertiary)]">
                 {f.file_path && (
                   <>
-                    <span className="max-w-[180px] truncate font-mono text-muted-foreground">
+                    <span className="max-w-[180px] xl:max-w-[280px] truncate font-mono text-muted-foreground">
                       {f.file_path}
                     </span>
                     <span>·</span>
