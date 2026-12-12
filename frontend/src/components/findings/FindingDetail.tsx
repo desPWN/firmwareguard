@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   FileText,
   ExternalLink,
@@ -45,6 +45,51 @@ const SOURCE_CONFIG: Record<FindingSource, { icon: React.ElementType; label: str
   secrets_harvester: { icon: KeyRound, label: 'Secrets harvester' },
 }
 
+interface StructuredEvidenceItem {
+  severity: Severity
+  cveId: string
+  cvss: string | null
+  summary: string
+}
+
+interface ParsedEvidence {
+  items: StructuredEvidenceItem[]
+  notes: string[]
+}
+
+const CVE_EVIDENCE_RE =
+  /^\s*-\s*\[(CRITICAL|HIGH|MEDIUM|LOW|INFO)\]\s*(CVE-\d{4}-\d+)(?:\s*\((CVSS\s*[\d.]+)\))?:\s*(.+)$/i
+
+function parseStructuredEvidence(raw: string): ParsedEvidence | null {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  if (lines.length === 0) return null
+
+  const items: StructuredEvidenceItem[] = []
+  const notes: string[] = []
+
+  for (const line of lines) {
+    const match = line.match(CVE_EVIDENCE_RE)
+    if (match) {
+      const sev = match[1].toLowerCase() as Severity
+      items.push({
+        severity: sev in SEVERITY_META ? sev : 'info',
+        cveId: match[2].toUpperCase(),
+        cvss: match[3] ?? null,
+        summary: match[4].trim(),
+      })
+    } else if (/^\.\.\.\s*and\s+\d+\s+more/i.test(line)) {
+      notes.push(line.replace(/^\.\.\.\s*/, ''))
+    } else {
+      return null
+    }
+  }
+
+  return items.length > 0 ? { items, notes } : null
+}
+
 interface FindingDetailProps {
   finding: Finding
   onUpdate: (findingId: string, updates: FindingUpdate) => Promise<void>
@@ -58,6 +103,9 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
   const [editDesc, setEditDesc] = useState(finding.description ?? '')
   const [editEvidence, setEditEvidence] = useState(finding.evidence ?? '')
   const [showAllCves, setShowAllCves] = useState(false)
+  const [showRawEvidence, setShowRawEvidence] = useState(false)
+
+  const parsedEvidence = finding.evidence ? parseStructuredEvidence(finding.evidence) : null
 
   const sevMeta = SEVERITY_META[finding.severity] ?? SEVERITY_META.info
   const srcConfig = finding.source
@@ -294,8 +342,23 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
       </div>
 
       {/* Evidence */}
-      <div className="space-y-1.5">
-        <h3 className="text-xs font-medium text-[var(--cui-text-tertiary)]">Evidence</h3>
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="text-xs font-medium text-[var(--cui-text-tertiary)]">
+            Evidence
+            {parsedEvidence && !editing ? ` (${parsedEvidence.items.length})` : ''}
+          </h3>
+          {parsedEvidence && !editing && (
+            <button
+              type="button"
+              onClick={() => setShowRawEvidence((v) => !v)}
+              className="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+            >
+              {showRawEvidence ? 'Formatted' : 'Raw text'}
+            </button>
+          )}
+        </div>
+
         {editing ? (
           <textarea
             value={editEvidence}
@@ -304,9 +367,60 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
             className="w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-3 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
         ) : finding.evidence ? (
-          <pre className="max-h-72 overflow-auto rounded-lg border border-border bg-[var(--cui-base-0)] p-3.5 font-mono text-xs leading-relaxed text-foreground/90">
-            {finding.evidence}
-          </pre>
+          parsedEvidence && !showRawEvidence ? (
+            <div className="overflow-hidden rounded-lg border border-border bg-[var(--cui-base-0)] divide-y divide-border/60">
+              {parsedEvidence.items.map((item, idx) => {
+                const itemSev = SEVERITY_META[item.severity] ?? SEVERITY_META.info
+                return (
+                  <div key={`${item.cveId}-${idx}`} className="px-3.5 py-3 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5">
+                        <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${itemSev.text}`}>
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${itemSev.dot}`} />
+                          {itemSev.label}
+                        </span>
+                        <a
+                          href={`https://nvd.nist.gov/vuln/detail/${item.cveId}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-mono text-xs font-medium text-foreground transition-colors hover:text-[var(--cui-accent)] hover:underline"
+                        >
+                          {item.cveId}
+                          <ExternalLink className="h-2.5 w-2.5 text-muted-foreground" />
+                        </a>
+                      </div>
+                      {item.cvss && (
+                        <span className="font-mono text-[11px] tabular-nums text-[var(--cui-text-tertiary)]">
+                          {item.cvss}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs leading-relaxed text-muted-foreground break-words">
+                      {item.summary}
+                    </p>
+                  </div>
+                )
+              })}
+
+              {parsedEvidence.notes.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs text-[var(--cui-text-tertiary)]">
+                  <span>{parsedEvidence.notes.join(' · ')}</span>
+                  {projectId && (
+                    <Link
+                      to={`/projects/${projectId}/sbom`}
+                      className="font-medium text-[var(--cui-accent)] hover:underline"
+                    >
+                      Open in SBOM &amp; CVEs
+                    </Link>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <pre className="max-h-80 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words rounded-lg border border-border bg-[var(--cui-base-0)] p-3.5 font-mono text-xs leading-relaxed text-foreground/90">
+              {finding.evidence}
+            </pre>
+          )
         ) : (
           <p className="text-xs text-muted-foreground">No evidence provided.</p>
         )}
