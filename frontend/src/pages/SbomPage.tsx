@@ -3,11 +3,6 @@ import { useParams } from 'react-router-dom'
 import {
   Package,
   ShieldAlert,
-  AlertTriangle,
-  AlertCircle,
-  ShieldX,
-  Info,
-  Loader2,
   RefreshCw,
   Download,
   Search,
@@ -21,10 +16,9 @@ import {
   ArrowUp,
   ArrowDown,
 } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
-import { PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
+import { DotMatrixEmpty, PageLoadingSkeleton, PixelLoader } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
-import { FlapCounter } from '@/components/ui/split-flap'
+import { Input } from '@/components/ui/input'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatDate } from '@/utils/format'
 import {
@@ -45,20 +39,20 @@ import type {
   VulnerabilityScanResult,
 } from '@/types'
 
-// ── Severity display config ──
+// ── Quiet severity & confidence display config ──
 
-const SEVERITY_CONFIG: Record<Severity, { icon: React.ElementType; className: string; bg: string }> = {
-  critical: { icon: ShieldX, className: 'text-[#FF7B7F]', bg: 'bg-[#E5484D]/15 text-[#FF7B7F] border border-[#E5484D]/50' },
-  high: { icon: ShieldAlert, className: 'text-[#F5A623]', bg: 'bg-[#F5A623]/15 text-[#F5A623] border border-[#F5A623]/50' },
-  medium: { icon: AlertTriangle, className: 'text-[#FACC15]', bg: 'bg-[#EAB308]/12 text-[#FACC15] border border-[#EAB308]/40' },
-  low: { icon: AlertCircle, className: 'text-[#7DD3FC]', bg: 'bg-[#38BDF8]/12 text-[#7DD3FC] border border-[#38BDF8]/40' },
-  info: { icon: Info, className: 'text-[#9A9FA8]', bg: 'bg-[#22262C] text-[#9A9FA8] border border-[#343942]' },
+const SEVERITY_META: Record<Severity, { dot: string; text: string; label: string }> = {
+  critical: { dot: 'bg-rose-400/90', text: 'text-rose-300/95', label: 'Critical' },
+  high: { dot: 'bg-[var(--cui-accent)]', text: 'text-orange-300/90', label: 'High' },
+  medium: { dot: 'bg-amber-400/85', text: 'text-amber-200/90', label: 'Medium' },
+  low: { dot: 'bg-sky-400/80', text: 'text-sky-300/85', label: 'Low' },
+  info: { dot: 'bg-[#52565e]', text: 'text-muted-foreground', label: 'Info' },
 }
 
-const CONFIDENCE_STYLE: Record<string, string> = {
-  high: 'border-[#22C55E]/40 text-[#4ADE80]',
-  medium: 'border-[#F5A623]/45 text-[#F5A623]',
-  low: 'border-[#E5484D]/45 text-[#FF7B7F]',
+const CONFIDENCE_DOT: Record<string, string> = {
+  high: 'bg-emerald-400/80',
+  medium: 'bg-amber-400/80',
+  low: 'bg-rose-400/80',
 }
 
 const CONFIDENCE_DESCRIPTION: Record<string, string> = {
@@ -67,20 +61,28 @@ const CONFIDENCE_DESCRIPTION: Record<string, string> = {
   low: 'Low confidence — identified from config files or heuristic matching',
 }
 
-const RESOLUTION_CONFIG: Record<VulnerabilityResolutionStatus, { label: string; className: string }> = {
-  open: { label: 'Open', className: 'bg-[#38BDF8]/12 text-[#7DD3FC] border-[#38BDF8]/40' },
-  resolved: { label: 'Resolved', className: 'bg-[#22C55E]/12 text-[#4ADE80] border-[#22C55E]/40' },
-  ignored: { label: 'Ignored', className: 'bg-[#22262C] text-[#9A9FA8] border-[#343942]' },
-  false_positive: { label: 'False Positive', className: 'bg-[#2A2D33] text-[#C7CBD3] border-[#464B54]' },
+const RESOLUTION_META: Record<VulnerabilityResolutionStatus, { label: string; tone: string }> = {
+  open: { label: 'Open', tone: 'text-foreground/90' },
+  resolved: { label: 'Resolved', tone: 'text-emerald-400/90' },
+  ignored: { label: 'Ignored', tone: 'text-muted-foreground' },
+  false_positive: { label: 'False positive', tone: 'text-muted-foreground' },
 }
 
 type ResolutionFilter = VulnerabilityResolutionStatus | 'all'
-
 type Tab = 'components' | 'vulnerabilities'
+
+function SeverityLabel({ severity }: { severity: Severity }) {
+  const meta = SEVERITY_META[severity] ?? SEVERITY_META.medium
+  return (
+    <span className={`inline-flex items-center gap-2 text-xs font-medium ${meta.text}`}>
+      <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
+      {meta.label}
+    </span>
+  )
+}
 
 export default function SbomPage() {
   const { projectId } = useParams<{ projectId: string }>()
-
 
   const [tab, setTab] = useState<Tab>('components')
   const [components, setComponents] = useState<SbomComponent[]>([])
@@ -102,19 +104,18 @@ export default function SbomPage() {
   } | null>(null)
   const [justificationText, setJustificationText] = useState('')
 
-  // Load data on mount
   const loadData = useCallback(async () => {
     if (!projectId) return
     setLoading(true)
     try {
-      const [comps, summary] = await Promise.all([
+      const [comps, sbomSummary] = await Promise.all([
         getSbomComponents(projectId).catch(() => []),
         getVulnerabilitySummary(projectId).catch(() => null),
       ])
       setComponents(comps)
-      setSummary(summary)
+      setSummary(sbomSummary)
 
-      if (summary && summary.total_vulnerabilities > 0) {
+      if (sbomSummary && sbomSummary.total_vulnerabilities > 0) {
         const filters: { resolution_status?: string } = {}
         if (resolutionFilter !== 'all') {
           filters.resolution_status = resolutionFilter
@@ -131,7 +132,6 @@ export default function SbomPage() {
     loadData()
   }, [loadData])
 
-  // Reload vulns when resolution filter changes (without full reload)
   const reloadVulns = useCallback(async () => {
     if (!projectId) return
     const filters: { resolution_status?: string } = {}
@@ -144,65 +144,68 @@ export default function SbomPage() {
     setSummary(s)
   }, [projectId, resolutionFilter])
 
-  // Handle resolution status update
-  const handleResolve = useCallback(async (vulnId: string, status: VulnerabilityResolutionStatus, justification?: string) => {
-    if (!projectId) return
-    try {
-      await updateVulnerability(projectId, vulnId, {
-        resolution_status: status,
-        resolution_justification: justification,
-      })
-      await reloadVulns()
-    } catch (err) {
-      console.error('Failed to update vulnerability:', err)
-    }
-    setActionMenuId(null)
-    setJustificationDialog(null)
-    setJustificationText('')
-  }, [projectId, reloadVulns])
+  const handleResolve = useCallback(
+    async (vulnId: string, status: VulnerabilityResolutionStatus, justification?: string) => {
+      if (!projectId) return
+      try {
+        await updateVulnerability(projectId, vulnId, {
+          resolution_status: status,
+          resolution_justification: justification,
+        })
+        await reloadVulns()
+      } catch (err) {
+        console.error('Failed to update vulnerability:', err)
+      }
+      setActionMenuId(null)
+      setJustificationDialog(null)
+      setJustificationText('')
+    },
+    [projectId, reloadVulns],
+  )
 
-  // Generate SBOM
-  const handleGenerate = useCallback(async (force = false) => {
-    if (!projectId) return
-    setGenerating(true)
-    try {
-      const result = await generateSbom(projectId, force)
-      setComponents(result.components)
-      // Reload summary
-      const s = await getVulnerabilitySummary(projectId).catch(() => null)
-      setSummary(s)
-    } catch (err) {
-      console.error('SBOM generation failed:', err)
-    } finally {
-      setGenerating(false)
-    }
-  }, [projectId])
+  const handleGenerate = useCallback(
+    async (force = false) => {
+      if (!projectId) return
+      setGenerating(true)
+      try {
+        const result = await generateSbom(projectId, force)
+        setComponents(result.components)
+        const s = await getVulnerabilitySummary(projectId).catch(() => null)
+        setSummary(s)
+      } catch (err) {
+        console.error('SBOM generation failed:', err)
+      } finally {
+        setGenerating(false)
+      }
+    },
+    [projectId],
+  )
 
-  // Run vulnerability scan
-  const handleScan = useCallback(async (force = false) => {
-    if (!projectId) return
-    setScanning(true)
-    setScanResult(null)
-    try {
-      const result = await runVulnerabilityScan(projectId, force)
-      setScanResult(result)
-      // Reload data
-      const [vulns, comps, s] = await Promise.all([
-        getVulnerabilities(projectId),
-        getSbomComponents(projectId),
-        getVulnerabilitySummary(projectId),
-      ])
-      setVulnerabilities(vulns)
-      setComponents(comps)
-      setSummary(s)
-    } catch (err) {
-      console.error('Vulnerability scan failed:', err)
-    } finally {
-      setScanning(false)
-    }
-  }, [projectId])
+  const handleScan = useCallback(
+    async (force = false) => {
+      if (!projectId) return
+      setScanning(true)
+      setScanResult(null)
+      try {
+        const result = await runVulnerabilityScan(projectId, force)
+        setScanResult(result)
+        const [vulns, comps, s] = await Promise.all([
+          getVulnerabilities(projectId),
+          getSbomComponents(projectId),
+          getVulnerabilitySummary(projectId),
+        ])
+        setVulnerabilities(vulns)
+        setComponents(comps)
+        setSummary(s)
+      } catch (err) {
+        console.error('Vulnerability scan failed:', err)
+      } finally {
+        setScanning(false)
+      }
+    },
+    [projectId],
+  )
 
-  // Export SBOM
   const handleExport = useCallback(async () => {
     if (!projectId) return
     try {
@@ -218,14 +221,12 @@ export default function SbomPage() {
     }
   }, [projectId])
 
-  // Filter components
   const filteredComponents = components.filter((c) => {
     if (typeFilter && c.type !== typeFilter) return false
     if (nameSearch && !c.name.toLowerCase().includes(nameSearch.toLowerCase())) return false
     return true
   })
 
-  // Filter vulnerabilities
   const filteredVulns = vulnerabilities.filter((v) => {
     if (sevFilter && v.severity !== sevFilter) return false
     return true
@@ -237,26 +238,97 @@ export default function SbomPage() {
 
   const hasComponents = components.length > 0
   const hasVulns = vulnerabilities.length > 0
+  const critCount = summary?.vulns_by_severity['critical'] ?? 0
+  const highCount = summary?.vulns_by_severity['high'] ?? 0
+
+  const summaryCells =
+    summary && summary.total_components > 0
+      ? [
+          {
+            label: 'Components',
+            value: String(summary.total_components),
+            meta:
+              Object.entries(summary.components_by_type)
+                .map(([k, v]) => {
+                  const shortType =
+                    k === 'application'
+                      ? 'app'
+                      : k === 'library'
+                        ? 'lib'
+                        : k === 'operating-system'
+                          ? 'OS'
+                          : k
+                  return `${v} ${shortType}`
+                })
+                .join(' · ') || 'No breakdown',
+            dot: 'bg-[#52565e]',
+            active: tab === 'components',
+            onClick: () => setTab('components'),
+          },
+          {
+            label: 'Vulnerabilities',
+            value: String(summary.total_vulnerabilities),
+            meta:
+              summary.total_vulnerabilities > 0
+                ? `${summary.components_with_vulns} affected components`
+                : 'No CVEs matched',
+            dot: summary.total_vulnerabilities > 0 ? 'bg-[var(--cui-accent)]' : 'bg-emerald-400/80',
+            active: tab === 'vulnerabilities',
+            onClick: () => setTab('vulnerabilities'),
+          },
+          {
+            label: 'Critical / High',
+            value: String(critCount + highCount),
+            meta: `${critCount} critical · ${highCount} high`,
+            dot:
+              critCount > 0
+                ? 'bg-rose-400/80'
+                : highCount > 0
+                  ? 'bg-[var(--cui-accent)]'
+                  : 'bg-[#52565e]',
+            active: false,
+            onClick: () => setTab('vulnerabilities'),
+          },
+          {
+            label: 'Open triage',
+            value: String(summary.open_count),
+            meta: `${summary.open_count} open · ${summary.resolved_count} resolved`,
+            dot: summary.open_count > 0 ? 'bg-[var(--cui-accent)]' : 'bg-emerald-400/80',
+            active: false,
+            onClick: () => setTab('vulnerabilities'),
+          },
+        ]
+      : []
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5 animate-flap-settle">
+    <div className="mx-auto max-w-6xl space-y-6">
       {/* Header */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight text-foreground flex items-center gap-2">
-            <Package className="h-5 w-5 text-[var(--cui-accent)]" />
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
             Software Bill of Materials
           </h1>
-          <p className="mt-0.5 text-sm text-muted-foreground">
+          <p className="text-xs text-muted-foreground">
             {hasComponents
               ? `${components.length} components identified`
               : 'Generate an SBOM to identify firmware components'}
-            {summary?.scan_date && ` \u00b7 Last scanned ${formatDate(summary.scan_date)}`}
+            {summary?.scan_date && ` · Last scanned ${formatDate(summary.scan_date)}`}
           </p>
         </div>
-        <div className="flex items-center gap-2">
-          {hasComponents && (
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {hasComponents ? (
             <>
+              <Button
+                type="button"
+                variant={hasVulns ? 'outline' : 'default'}
+                size="sm"
+                onClick={() => handleScan(hasVulns)}
+                disabled={scanning}
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                {scanning ? 'Scanning NVD...' : hasVulns ? 'Rescan CVEs' : 'Scan for CVEs'}
+              </Button>
               <Button type="button" variant="outline" size="sm" onClick={handleExport}>
                 <Download className="h-3.5 w-3.5" />
                 Export CycloneDX
@@ -268,115 +340,100 @@ export default function SbomPage() {
                 onClick={() => handleGenerate(true)}
                 disabled={generating}
               >
-                {generating ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
+                <RefreshCw className={`h-3.5 w-3.5 ${generating ? 'animate-spin' : ''}`} />
                 Regenerate
               </Button>
             </>
-          )}
-          {!hasComponents && (
-            <Button type="button" onClick={() => handleGenerate(false)} disabled={generating}>
-              {generating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Package className="h-4 w-4" />}
-              Generate SBOM
+          ) : (
+            <Button type="button" size="sm" onClick={() => handleGenerate(false)} disabled={generating}>
+              <Package className="h-3.5 w-3.5" />
+              {generating ? 'Generating...' : 'Generate SBOM'}
             </Button>
           )}
         </div>
       </div>
 
-      {/* Split-Flap Summary Strip */}
-      {summary && summary.total_components > 0 && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <FlapCounter
-            label="Components"
-            value={String(summary.total_components).padStart(2, '0')}
-            subtext={
-              Object.entries(summary.components_by_type)
-                .map(([k, v]) => `${v} ${k}`)
-                .join(' · ') || 'No breakdown'
-            }
-            tone="neutral"
-            active={tab === 'components'}
-            onClick={() => setTab('components')}
-          />
-          <FlapCounter
-            label="Vulnerabilities"
-            value={String(summary.total_vulnerabilities).padStart(2, '0')}
-            subtext={
-              summary.total_vulnerabilities > 0
-                ? `${summary.components_with_vulns} affected components`
-                : 'No CVEs matched'
-            }
-            tone={summary.total_vulnerabilities > 0 ? 'amber' : 'muted'}
-            lamp={summary.total_vulnerabilities > 0 ? 'amber' : 'green'}
-            active={tab === 'vulnerabilities'}
-            onClick={() => setTab('vulnerabilities')}
-          />
-          <FlapCounter
-            label="Critical / High"
-            value={String(
-              (summary.vulns_by_severity['critical'] ?? 0) + (summary.vulns_by_severity['high'] ?? 0),
-            ).padStart(2, '0')}
-            subtext={`${summary.vulns_by_severity['critical'] ?? 0} crit · ${summary.vulns_by_severity['high'] ?? 0} high`}
-            tone={
-              (summary.vulns_by_severity['critical'] ?? 0) > 0
-                ? 'red'
-                : (summary.vulns_by_severity['high'] ?? 0) > 0
-                  ? 'amber'
-                  : 'muted'
-            }
-            lamp={
-              (summary.vulns_by_severity['critical'] ?? 0) > 0
-                ? 'red'
-                : (summary.vulns_by_severity['high'] ?? 0) > 0
-                  ? 'amber'
-                  : 'idle'
-            }
-            onClick={() => setTab('vulnerabilities')}
-          />
-          <FlapCounter
-            label="Open Triage"
-            value={String(summary.open_count).padStart(2, '0')}
-            subtext={`${summary.open_count} open · ${summary.resolved_count} resolved`}
-            tone={summary.open_count > 0 ? 'amber' : 'green'}
-            lamp={summary.open_count > 0 ? 'amber' : 'green'}
-            onClick={() => setTab('vulnerabilities')}
+      {/* Live Scan Status (only visible while scanning or right after scan completes) */}
+      {scanning && (
+        <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-4 py-3 text-xs text-muted-foreground">
+          <PixelLoader
+            size="xs"
+            label="Querying NVD for each component — this may take 30–60 seconds."
           />
         </div>
       )}
 
-      {/* Scan button */}
-      {hasComponents && (
-        <div className="flex items-center gap-3">
-          <Button
-            onClick={() => handleScan(hasVulns)}
-            disabled={scanning}
-            variant={hasVulns ? 'outline' : 'default'}
-            size="sm"
+      {scanResult && !scanning && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-xs text-muted-foreground"
+        >
+          <span>
+            Found <span className="font-mono text-foreground">{scanResult.total_vulnerabilities_found}</span>{' '}
+            CVEs across <span className="font-mono text-foreground">{scanResult.total_components_scanned}</span>{' '}
+            components
+            {scanResult.findings_created > 0 && ` · ${scanResult.findings_created} findings created`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setScanResult(null)}
+            className="text-muted-foreground hover:text-foreground cursor-pointer"
+            aria-label="Dismiss scan summary"
           >
-            {scanning ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <ShieldAlert className="mr-1.5 h-3.5 w-3.5" />
-            )}
-            {scanning ? 'Scanning NVD...' : hasVulns ? 'Rescan Vulnerabilities' : 'Scan for Vulnerabilities'}
-          </Button>
-          {scanning && (
-            <span className="text-xs text-muted-foreground">
-              Querying NVD for each component — this may take 30-60 seconds...
-            </span>
-          )}
-          {scanResult && !scanning && (
-            <span className="text-xs text-muted-foreground">
-              Found {scanResult.total_vulnerabilities_found} CVEs across {scanResult.total_components_scanned} components
-              {scanResult.findings_created > 0 && ` \u00b7 ${scanResult.findings_created} findings created`}
-            </span>
-          )}
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 
-      {/* Tabs */}
+      {/* Empty state when no SBOM generated yet */}
+      {!hasComponents && (
+        <div className="rounded-xl border border-border bg-card py-14">
+          <DotMatrixEmpty
+            title="No SBOM generated yet"
+            description="Scan the unpacked firmware filesystem to inventory packages, libraries, and kernel components."
+            action={
+              <Button type="button" size="sm" onClick={() => handleGenerate(false)} disabled={generating}>
+                <Package className="h-3.5 w-3.5" />
+                {generating ? 'Generating...' : 'Generate SBOM'}
+              </Button>
+            }
+          />
+        </div>
+      )}
+
+      {/* Unified Calm Summary Strip */}
+      {summaryCells.length > 0 && (
+        <div className="overflow-hidden rounded-xl border border-border bg-border">
+          <div className="grid grid-cols-2 gap-px lg:grid-cols-4">
+            {summaryCells.map((cell) => (
+              <button
+                key={cell.label}
+                type="button"
+                onClick={cell.onClick}
+                className={`flex flex-col justify-between gap-2 px-5 py-4 text-left transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cui-accent)]/50 cursor-pointer ${
+                  cell.active ? 'bg-[var(--cui-tint)]' : 'bg-card hover:bg-[var(--cui-tint)]/60'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-xs font-medium text-muted-foreground">
+                    {cell.label}
+                  </span>
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${cell.dot}`} />
+                </div>
+                <div className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
+                  {cell.value}
+                </div>
+                <div className="truncate text-xs text-[var(--cui-text-tertiary)]">{cell.meta}</div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* CodeRabbit Orange Underline Tabs */}
       {hasComponents && (
         <>
-          <div className="flex gap-1 border-b border-border">
+          <div role="tablist" aria-label="SBOM views" className="flex items-center gap-6 border-b border-border">
             <TabButton
               active={tab === 'components'}
               onClick={() => setTab('components')}
@@ -388,7 +445,6 @@ export default function SbomPage() {
               onClick={() => setTab('vulnerabilities')}
               label="Vulnerabilities"
               count={vulnerabilities.length}
-              alert={vulnerabilities.length > 0}
             />
           </div>
 
@@ -400,7 +456,7 @@ export default function SbomPage() {
               onTypeFilter={setTypeFilter}
               onNameSearch={setNameSearch}
               expandedComp={expandedComp}
-              onToggleExpand={(id) => setExpandedComp(prev => prev === id ? null : id)}
+              onToggleExpand={(id) => setExpandedComp((prev) => (prev === id ? null : id))}
               allTypes={[...new Set(components.map((c) => c.type))]}
             />
           )}
@@ -429,42 +485,49 @@ export default function SbomPage() {
 
 // ── Sub-components ──
 
-function TabButton({ active, onClick, label, count, alert }: {
+function TabButton({
+  active,
+  onClick,
+  label,
+  count,
+}: {
   active: boolean
   onClick: () => void
   label: string
   count: number
-  alert?: boolean
 }) {
   return (
     <button
       type="button"
+      role="tab"
+      aria-selected={active}
       onClick={onClick}
-      className={`inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium border-b-2 transition-colors ${
+      className={`-mb-px inline-flex items-center gap-2 border-b-2 pb-2.5 pt-1 text-[13px] font-medium transition-colors cursor-pointer focus-visible:outline-none ${
         active
-          ? 'border-primary text-primary'
+          ? 'border-[var(--cui-accent)] text-foreground'
           : 'border-transparent text-muted-foreground hover:text-foreground'
       }`}
     >
-      <span className="font-display text-sm uppercase tracking-[0.06em]">{label}</span>
-      {count > 0 && (
-        <span
-          className={`rounded-[3px] px-1.5 py-0.5 font-mono text-[11px] tabular-nums ${
-            alert
-              ? 'bg-[#E5484D]/15 text-[#FF7B7F] border border-[#E5484D]/40'
-              : 'bg-[#0B0B0D] text-muted-foreground border border-border'
-          }`}
-        >
-          {count}
-        </span>
-      )}
+      <span>{label}</span>
+      <span className="rounded-md bg-[var(--cui-tint)] px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground">
+        {count}
+      </span>
     </button>
   )
 }
 
 // ── Components Tab ──
 
-function ComponentsTab({ components, typeFilter, nameSearch, onTypeFilter, onNameSearch, expandedComp, onToggleExpand, allTypes }: {
+function ComponentsTab({
+  components,
+  typeFilter,
+  nameSearch,
+  onTypeFilter,
+  onNameSearch,
+  expandedComp,
+  onToggleExpand,
+  allTypes,
+}: {
   components: SbomComponent[]
   typeFilter: string | null
   nameSearch: string
@@ -474,117 +537,167 @@ function ComponentsTab({ components, typeFilter, nameSearch, onTypeFilter, onNam
   onToggleExpand: (id: string) => void
   allTypes: string[]
 }) {
+  const sortedTypes = useMemo(() => [...allTypes].sort(), [allTypes])
+
   return (
     <div className="space-y-4">
-      {/* Filters */}
+      {/* Calm Filters */}
       <div className="flex flex-wrap items-center gap-3">
         <div className="relative">
-          <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
             type="text"
             placeholder="Search components..."
             value={nameSearch}
             onChange={(e) => onNameSearch(e.target.value)}
-            className="h-8 rounded-md border border-input bg-background pl-8 pr-3 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 w-56 bg-card pl-8 pr-7 text-xs"
           />
+          {nameSearch && (
+            <button
+              type="button"
+              aria-label="Clear search"
+              onClick={() => onNameSearch('')}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-        <div className="flex items-center gap-1.5">
-          <span className="text-xs text-muted-foreground">Type:</span>
-          {allTypes.sort().map((t) => (
+
+        <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
+          <button
+            type="button"
+            onClick={() => onTypeFilter(null)}
+            className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+              typeFilter === null
+                ? 'bg-[var(--cui-tint)] text-foreground'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            All
+          </button>
+          {sortedTypes.map((t) => (
             <button
               key={t}
+              type="button"
               onClick={() => onTypeFilter(typeFilter === t ? null : t)}
-              className={`rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                 typeFilter === t
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:text-foreground'
+                  ? 'bg-[var(--cui-tint)] text-foreground'
+                  : 'text-muted-foreground hover:text-foreground'
               }`}
             >
               {t}
             </button>
           ))}
         </div>
-        <span className="ml-auto text-xs text-muted-foreground">{components.length} component(s)</span>
+
+        <span className="ml-auto text-xs text-muted-foreground tabular-nums">
+          {components.length} {components.length === 1 ? 'component' : 'components'}
+        </span>
       </div>
 
-      {/* Component list */}
+      {/* Unified Component List Card */}
       {components.length === 0 ? (
-        <div className="py-8 text-center text-sm text-muted-foreground">
-          No components match the current filters.
+        <div className="rounded-xl border border-border bg-card py-10">
+          <DotMatrixEmpty
+            title="No matching components"
+            description="Adjust your search query or component type filter."
+          />
         </div>
       ) : (
-        <div className="space-y-1">
+        <div className="overflow-hidden rounded-xl border border-border bg-card divide-y divide-border/70">
           {components.map((comp) => {
             const isExpanded = expandedComp === comp.id
+            const confDot = CONFIDENCE_DOT[comp.detection_confidence] ?? 'bg-[#52565e]'
             return (
-              <div key={comp.id} className="rounded-md border border-border">
+              <div key={comp.id}>
                 <button
+                  type="button"
                   onClick={() => onToggleExpand(comp.id)}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-accent/50 transition-colors"
+                  className="flex w-full items-center justify-between gap-4 px-5 py-3.5 text-left transition-colors duration-100 hover:bg-[var(--cui-tint)]/55 cursor-pointer"
                 >
-                  {isExpanded ? (
-                    <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-                  )}
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium">{comp.name}</span>
-                      {comp.version && (
-                        <span className="text-sm font-mono text-muted-foreground">{comp.version}</span>
-                      )}
-                      <Badge variant="outline" className="text-[10px]">{comp.type}</Badge>
-                      <TooltipProvider>
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <Badge
-                              variant="outline"
-                              className={`cursor-help text-[10px] ${CONFIDENCE_STYLE[comp.detection_confidence] ?? ''}`}
-                            >
-                              {comp.detection_confidence}
-                            </Badge>
-                          </TooltipTrigger>
-                          <TooltipContent side="top" className="max-w-64 text-xs">
-                            {CONFIDENCE_DESCRIPTION[comp.detection_confidence] ?? 'Detection confidence level'}
-                          </TooltipContent>
-                        </Tooltip>
-                      </TooltipProvider>
-                      {comp.vulnerability_count > 0 && (
-                        <Badge className="bg-red-500/10 text-red-500 text-[10px] border-red-500/30">
-                          {comp.vulnerability_count} CVE{comp.vulnerability_count !== 1 ? 's' : ''}
-                        </Badge>
-                      )}
+                  <div className="flex min-w-0 items-center gap-3">
+                    {isExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--cui-text-tertiary)]" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-baseline gap-2">
+                        <span className="text-[13px] font-medium text-foreground">{comp.name}</span>
+                        {comp.version && (
+                          <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                            {comp.version}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate text-xs text-[var(--cui-text-tertiary)]">
+                        {comp.type} · detected via {comp.detection_source.replace(/_/g, ' ')}
+                        {comp.cpe && ' · CPE'}
+                      </p>
                     </div>
-                    <p className="mt-0.5 text-xs text-muted-foreground">
-                      Detected via {comp.detection_source.replace(/_/g, ' ')}
-                      {comp.cpe && ' \u00b7 has CPE'}
-                    </p>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-5">
+                    <TooltipProvider>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span
+                            onClick={(e) => e.stopPropagation()}
+                            className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted-foreground cursor-help"
+                          >
+                            <span className={`h-1.5 w-1.5 rounded-full ${confDot}`} />
+                            {comp.detection_confidence}
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent side="top" className="max-w-64 text-xs">
+                          {CONFIDENCE_DESCRIPTION[comp.detection_confidence] ??
+                            'Detection confidence level'}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+
+                    <span
+                      className={`min-w-[72px] text-right font-mono text-xs tabular-nums ${
+                        comp.vulnerability_count > 0
+                          ? 'font-medium text-rose-300/95'
+                          : 'text-[var(--cui-text-tertiary)]'
+                      }`}
+                    >
+                      {comp.vulnerability_count > 0
+                        ? `${comp.vulnerability_count} CVE${comp.vulnerability_count !== 1 ? 's' : ''}`
+                        : '0 CVEs'}
+                    </span>
                   </div>
                 </button>
+
                 {isExpanded && (
-                  <div className="border-t border-border bg-muted/30 px-4 py-3 space-y-2 text-xs">
+                  <div className="space-y-2 border-t border-border/60 bg-[var(--cui-base-0)]/65 px-11 py-3.5 text-xs">
                     {comp.cpe && (
-                      <div>
-                        <span className="font-medium text-muted-foreground">CPE: </span>
-                        <span className="font-mono">{comp.cpe}</span>
+                      <div className="flex flex-wrap gap-2">
+                        <span className="w-16 shrink-0 text-[var(--cui-text-tertiary)]">CPE</span>
+                        <span className="font-mono text-foreground/90 break-all">{comp.cpe}</span>
                       </div>
                     )}
                     {comp.purl && (
-                      <div>
-                        <span className="font-medium text-muted-foreground">PURL: </span>
-                        <span className="font-mono">{comp.purl}</span>
+                      <div className="flex flex-wrap gap-2">
+                        <span className="w-16 shrink-0 text-[var(--cui-text-tertiary)]">PURL</span>
+                        <span className="font-mono text-foreground/90 break-all">{comp.purl}</span>
                       </div>
                     )}
                     {comp.supplier && (
-                      <div>
-                        <span className="font-medium text-muted-foreground">Supplier: </span>
-                        <span>{comp.supplier}</span>
+                      <div className="flex flex-wrap gap-2">
+                        <span className="w-16 shrink-0 text-[var(--cui-text-tertiary)]">Supplier</span>
+                        <span className="text-foreground/90">{comp.supplier}</span>
                       </div>
                     )}
                     {comp.file_paths && comp.file_paths.length > 0 && (
-                      <div>
-                        <span className="font-medium text-muted-foreground">Files: </span>
-                        <span className="font-mono">{comp.file_paths.join(', ')}</span>
+                      <div className="flex flex-wrap gap-2">
+                        <span className="w-16 shrink-0 text-[var(--cui-text-tertiary)]">Files</span>
+                        <span className="font-mono text-muted-foreground break-all">
+                          {comp.file_paths.join(', ')}
+                        </span>
                       </div>
                     )}
                   </div>
@@ -604,7 +717,11 @@ type SortColumn = 'cve' | 'component' | 'cvss' | 'severity'
 type SortDirection = 'asc' | 'desc'
 
 const SEVERITY_ORDER: Record<string, number> = {
-  critical: 0, high: 1, medium: 2, low: 3, info: 4,
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  info: 4,
 }
 
 function parseCveId(cveId: string): [number, number] {
@@ -614,7 +731,20 @@ function parseCveId(cveId: string): [number, number] {
 
 // ── Vulnerabilities Tab ──
 
-function VulnerabilitiesTab({ vulnerabilities, sevFilter, onSevFilter, resolutionFilter, onResolutionFilter, actionMenuId, onActionMenu, onResolve, justificationDialog, onJustificationDialog, justificationText, onJustificationText }: {
+function VulnerabilitiesTab({
+  vulnerabilities,
+  sevFilter,
+  onSevFilter,
+  resolutionFilter,
+  onResolutionFilter,
+  actionMenuId,
+  onActionMenu,
+  onResolve,
+  justificationDialog,
+  onJustificationDialog,
+  justificationText,
+  onJustificationText,
+}: {
   vulnerabilities: SbomVulnerability[]
   sevFilter: string | null
   onSevFilter: (s: string | null) => void
@@ -634,7 +764,7 @@ function VulnerabilitiesTab({ vulnerabilities, sevFilter, onSevFilter, resolutio
 
   const handleSort = (col: SortColumn) => {
     if (sortColumn === col) {
-      setSortDirection(d => d === 'asc' ? 'desc' : 'asc')
+      setSortDirection((d) => (d === 'asc' ? 'desc' : 'asc'))
     } else {
       setSortColumn(col)
       setSortDirection('asc')
@@ -694,68 +824,89 @@ function VulnerabilitiesTab({ vulnerabilities, sevFilter, onSevFilter, resolutio
   }, [vulnerabilities, sortColumn, sortDirection, componentCveCounts])
 
   const SortIcon = ({ column }: { column: SortColumn }) => {
-    if (sortColumn !== column) return <ArrowUpDown className="h-3 w-3 text-muted-foreground/30" />
-    return sortDirection === 'asc'
-      ? <ArrowUp className="h-3 w-3" />
-      : <ArrowDown className="h-3 w-3" />
+    if (sortColumn !== column) return <ArrowUpDown className="h-3 w-3 opacity-35" />
+    return sortDirection === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />
   }
 
   return (
     <div className="space-y-4">
-      {/* Resolution status filter */}
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs text-muted-foreground">Status:</span>
-        {(['open', 'resolved', 'ignored', 'false_positive', 'all'] as ResolutionFilter[]).map((f) => {
-          const active = resolutionFilter === f
-          const label = f === 'all' ? 'All' : f === 'false_positive' ? 'False Positive' : f.charAt(0).toUpperCase() + f.slice(1)
-          return (
-            <button
-              key={f}
-              onClick={() => onResolutionFilter(f)}
-              className={`rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
-                active
-                  ? 'border-primary bg-primary/10 text-primary'
-                  : 'border-border text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              {label}
-            </button>
-          )
-        })}
-      </div>
+      {/* Unified Filter Row */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
+            {(['open', 'resolved', 'ignored', 'false_positive', 'all'] as ResolutionFilter[]).map((f) => {
+              const active = resolutionFilter === f
+              const label =
+                f === 'all'
+                  ? 'All'
+                  : f === 'false_positive'
+                    ? 'False positive'
+                    : f.charAt(0).toUpperCase() + f.slice(1)
+              return (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => onResolutionFilter(f)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[var(--cui-tint)] text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {label}
+                </button>
+              )
+            })}
+          </div>
 
-      {/* Severity filter */}
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs text-muted-foreground">Severity:</span>
-        {(['critical', 'high', 'medium', 'low'] as Severity[]).map((sev) => {
-          const config = SEVERITY_CONFIG[sev]
-          const active = sevFilter === sev
-          return (
-            <button
-              key={sev}
-              onClick={() => onSevFilter(active ? null : sev)}
-              className={`rounded-full border px-2 py-0.5 text-xs font-medium transition-colors ${
-                active
-                  ? config.bg
-                  : 'border-border text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              {sev}
-            </button>
-          )
-        })}
-        <span className="ml-auto text-xs text-muted-foreground">{vulnerabilities.length} vulnerability(ies)</span>
+          <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
+            {(['critical', 'high', 'medium', 'low'] as Severity[]).map((sev) => {
+              const meta = SEVERITY_META[sev]
+              const active = sevFilter === sev
+              return (
+                <button
+                  key={sev}
+                  type="button"
+                  onClick={() => onSevFilter(active ? null : sev)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[var(--cui-tint)] text-foreground'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+                  {meta.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <span className="text-xs text-muted-foreground tabular-nums">
+          {vulnerabilities.length} {vulnerabilities.length === 1 ? 'vulnerability' : 'vulnerabilities'}
+        </span>
       </div>
 
       {/* Justification dialog */}
       {justificationDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div className="mx-4 w-full max-w-md rounded-lg border border-border bg-background p-4 shadow-lg">
-            <div className="flex items-center justify-between mb-3">
-              <h3 className="text-sm font-medium">
-                {justificationDialog.status === 'resolved' ? 'Resolve Vulnerability' : justificationDialog.status === 'ignored' ? 'Ignore Vulnerability' : 'Mark as False Positive'}
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+          <div className="mx-4 w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-lg">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-sm font-semibold text-foreground">
+                {justificationDialog.status === 'resolved'
+                  ? 'Resolve vulnerability'
+                  : justificationDialog.status === 'ignored'
+                    ? 'Ignore vulnerability'
+                    : 'Mark as false positive'}
               </h3>
-              <button onClick={() => { onJustificationDialog(null); onJustificationText('') }} className="text-muted-foreground hover:text-foreground">
+              <button
+                type="button"
+                onClick={() => {
+                  onJustificationDialog(null)
+                  onJustificationText('')
+                }}
+                className="rounded p-1 text-muted-foreground hover:text-foreground cursor-pointer"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -763,14 +914,32 @@ function VulnerabilitiesTab({ vulnerabilities, sevFilter, onSevFilter, resolutio
               value={justificationText}
               onChange={(e) => onJustificationText(e.target.value)}
               placeholder="Justification (optional)..."
-              className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+              className="w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
               rows={3}
             />
-            <div className="mt-3 flex justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={() => { onJustificationDialog(null); onJustificationText('') }}>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onJustificationDialog(null)
+                  onJustificationText('')
+                }}
+              >
                 Cancel
               </Button>
-              <Button size="sm" onClick={() => onResolve(justificationDialog.vulnId, justificationDialog.status, justificationText || undefined)}>
+              <Button
+                type="button"
+                size="sm"
+                onClick={() =>
+                  onResolve(
+                    justificationDialog.vulnId,
+                    justificationDialog.status,
+                    justificationText || undefined,
+                  )
+                }
+              >
                 Confirm
               </Button>
             </div>
@@ -778,184 +947,241 @@ function VulnerabilitiesTab({ vulnerabilities, sevFilter, onSevFilter, resolutio
         </div>
       )}
 
-      {/* Vulnerability list */}
+      {/* Calm Vulnerability Table */}
       {vulnerabilities.length === 0 ? (
-        <div className="py-8 text-center text-sm text-muted-foreground">
-          {sevFilter || resolutionFilter !== 'open' ? 'No vulnerabilities match the current filters.' : 'No vulnerabilities found. Run a scan first.'}
+        <div className="rounded-xl border border-border bg-card py-10">
+          <DotMatrixEmpty
+            title="No vulnerabilities found"
+            description={
+              sevFilter || resolutionFilter !== 'open'
+                ? 'Try clearing the status or severity filters.'
+                : 'Run a CVE scan to match identified components against NVD.'
+            }
+          />
         </div>
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b border-border text-left text-xs text-muted-foreground">
-                <th className="py-2 pr-4 font-medium cursor-pointer select-none hover:text-foreground" onClick={() => handleSort('cve')}>
-                  <span className="inline-flex items-center gap-1">CVE <SortIcon column="cve" /></span>
-                </th>
-                <th className="py-2 pr-4 font-medium cursor-pointer select-none hover:text-foreground" onClick={() => handleSort('component')}>
-                  <span className="inline-flex items-center gap-1">Component <SortIcon column="component" /></span>
-                </th>
-                <th className="py-2 pr-4 font-medium cursor-pointer select-none hover:text-foreground" onClick={() => handleSort('cvss')}>
-                  <span className="inline-flex items-center gap-1">CVSS <SortIcon column="cvss" /></span>
-                </th>
-                <th className="py-2 pr-4 font-medium cursor-pointer select-none hover:text-foreground" onClick={() => handleSort('severity')}>
-                  <span className="inline-flex items-center gap-1">Severity <SortIcon column="severity" /></span>
-                </th>
-                <th className="py-2 pr-4 font-medium">Status</th>
-                <th className="py-2 pr-4 font-medium">Description</th>
-                <th className="py-2 font-medium w-10"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {sortedVulns.map((v) => {
-                const effectiveSev = v.effective_severity ?? v.severity
-                const sevConfig = SEVERITY_CONFIG[effectiveSev] ?? SEVERITY_CONFIG.medium
-                const Icon = sevConfig.icon
-                const hasAdjustment = v.adjusted_severity && v.adjusted_severity !== v.severity
-                const hasScoreAdjustment = v.adjusted_cvss_score != null && v.adjusted_cvss_score !== v.cvss_score
-                const resConfig = RESOLUTION_CONFIG[v.resolution_status] ?? RESOLUTION_CONFIG.open
-                return (
-                  <tr key={v.id} className="border-b border-border/50 hover:bg-accent/30 cursor-pointer" onClick={() => setSelectedVuln(v.id)}>
-                    <td className="py-2 pr-4">
-                      <a
-                        href={`https://nvd.nist.gov/vuln/detail/${v.cve_id}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-mono text-xs text-primary hover:underline"
+        <section className="overflow-hidden rounded-xl border border-border bg-card">
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left border-collapse">
+              <thead>
+                <tr className="border-b border-border bg-[var(--cui-base-0)]/55 text-xs font-medium text-muted-foreground">
+                  <th
+                    className="py-2.5 pl-5 pr-4 font-medium cursor-pointer select-none hover:text-foreground"
+                    onClick={() => handleSort('cve')}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      CVE <SortIcon column="cve" />
+                    </span>
+                  </th>
+                  <th
+                    className="py-2.5 px-4 font-medium cursor-pointer select-none hover:text-foreground"
+                    onClick={() => handleSort('component')}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      Component <SortIcon column="component" />
+                    </span>
+                  </th>
+                  <th
+                    className="py-2.5 px-4 font-medium cursor-pointer select-none hover:text-foreground"
+                    onClick={() => handleSort('cvss')}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      CVSS <SortIcon column="cvss" />
+                    </span>
+                  </th>
+                  <th
+                    className="py-2.5 px-4 font-medium cursor-pointer select-none hover:text-foreground"
+                    onClick={() => handleSort('severity')}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      Severity <SortIcon column="severity" />
+                    </span>
+                  </th>
+                  <th className="py-2.5 px-4 font-medium">Status</th>
+                  <th className="py-2.5 px-4 font-medium">Description</th>
+                  <th className="py-2.5 pl-2 pr-5 w-10" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/70">
+                {sortedVulns.map((v) => {
+                  const effectiveSev = v.effective_severity ?? v.severity
+                  const hasAdjustment = v.adjusted_severity && v.adjusted_severity !== v.severity
+                  const hasScoreAdjustment =
+                    v.adjusted_cvss_score != null && v.adjusted_cvss_score !== v.cvss_score
+                  const resMeta = RESOLUTION_META[v.resolution_status] ?? RESOLUTION_META.open
+                  return (
+                    <tr
+                      key={v.id}
+                      className="cursor-pointer transition-colors duration-100 hover:bg-[var(--cui-tint)]/55"
+                      onClick={() => setSelectedVuln(v.id)}
+                    >
+                      <td className="py-2.5 pl-5 pr-4 whitespace-nowrap">
+                        <a
+                          href={`https://nvd.nist.gov/vuln/detail/${v.cve_id}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-mono text-xs font-medium text-foreground hover:text-[var(--cui-accent)] hover:underline"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {v.cve_id}
+                          <ExternalLink className="h-2.5 w-2.5 text-muted-foreground" />
+                        </a>
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span className="font-medium text-foreground">{v.component_name}</span>
+                        {v.component_version && (
+                          <span className="ml-1.5 font-mono text-muted-foreground">
+                            {v.component_version}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 font-mono tabular-nums text-foreground whitespace-nowrap">
+                        {hasScoreAdjustment ? (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span>
+                                  {v.effective_cvss_score != null
+                                    ? v.effective_cvss_score.toFixed(1)
+                                    : '—'}
+                                  <span className="ml-1 text-[10px] text-muted-foreground/60 line-through">
+                                    {v.cvss_score != null ? v.cvss_score.toFixed(1) : ''}
+                                  </span>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-72 text-xs">
+                                {v.adjustment_rationale ?? 'AI-adjusted score'}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        ) : v.cvss_score != null ? (
+                          v.cvss_score.toFixed(1)
+                        ) : (
+                          '—'
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        {hasAdjustment ? (
+                          <TooltipProvider>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="inline-flex items-center gap-1.5">
+                                  <SeverityLabel severity={effectiveSev} />
+                                  <span className="text-[10px] text-muted-foreground/60 line-through">
+                                    {v.severity}
+                                  </span>
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top" className="max-w-72 text-xs">
+                                {v.adjustment_rationale ?? 'AI-adjusted severity'}
+                              </TooltipContent>
+                            </Tooltip>
+                          </TooltipProvider>
+                        ) : (
+                          <SeverityLabel severity={effectiveSev} />
+                        )}
+                      </td>
+                      <td className="py-2.5 px-4 whitespace-nowrap">
+                        <span className={`inline-flex items-center gap-1 text-xs ${resMeta.tone}`}>
+                          {v.resolved_by === 'ai' && <Bot className="h-3 w-3 text-muted-foreground" />}
+                          {resMeta.label}
+                        </span>
+                      </td>
+                      <td className="max-w-sm truncate py-2.5 px-4 text-xs text-muted-foreground">
+                        {v.description ?? '—'}
+                      </td>
+                      <td
+                        className="relative py-2.5 pl-2 pr-5 text-right"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {v.cve_id}
-                        <ExternalLink className="h-2.5 w-2.5" />
-                      </a>
-                    </td>
-                    <td className="py-2 pr-4">
-                      <span className="font-medium">{v.component_name}</span>
-                      {v.component_version && (
-                        <span className="ml-1 font-mono text-muted-foreground">{v.component_version}</span>
-                      )}
-                    </td>
-                    <td className="py-2 pr-4 font-mono">
-                      {hasScoreAdjustment ? (
-                        <TooltipProvider>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span>
-                                {v.effective_cvss_score != null ? v.effective_cvss_score.toFixed(1) : '—'}
-                                <span className="ml-1 text-muted-foreground/50 line-through text-[10px]">
-                                  {v.cvss_score != null ? v.cvss_score.toFixed(1) : ''}
-                                </span>
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent side="top" className="max-w-72 text-xs">
-                              {v.adjustment_rationale ?? 'AI-adjusted score'}
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                      ) : (
-                        v.cvss_score != null ? v.cvss_score.toFixed(1) : '—'
-                      )}
-                    </td>
-                    <td className="py-2 pr-4">
-                      {hasAdjustment ? (
-                        <TooltipProvider>
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <span className="inline-flex items-center gap-1">
-                                <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${sevConfig.bg}`}>
-                                  <Icon className="h-2.5 w-2.5" />
-                                  {effectiveSev}
-                                </span>
-                                <span className="text-[10px] text-muted-foreground/50 line-through">{v.severity}</span>
-                              </span>
-                            </TooltipTrigger>
-                            <TooltipContent side="top" className="max-w-72 text-xs">
-                              {v.adjustment_rationale ?? 'AI-adjusted severity'}
-                            </TooltipContent>
-                          </Tooltip>
-                        </TooltipProvider>
-                      ) : (
-                        <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${sevConfig.bg}`}>
-                          <Icon className="h-2.5 w-2.5" />
-                          {effectiveSev}
-                        </span>
-                      )}
-                    </td>
-                    <td className="py-2 pr-4">
-                      <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${resConfig.className}`}>
-                        {v.resolved_by === 'ai' && <Bot className="h-2.5 w-2.5" />}
-                        {resConfig.label}
-                      </span>
-                    </td>
-                    <td className="max-w-sm truncate py-2 text-xs text-muted-foreground">
-                      {v.description ?? '—'}
-                    </td>
-                    <td className="py-2 relative" onClick={(e) => e.stopPropagation()}>
-                      <button
-                        onClick={() => onActionMenu(actionMenuId === v.id ? null : v.id)}
-                        className="rounded p-1 hover:bg-accent text-muted-foreground hover:text-foreground"
-                      >
-                        <MoreHorizontal className="h-3.5 w-3.5" />
-                      </button>
-                      {actionMenuId === v.id && (
-                        <div className="absolute right-0 top-full z-10 mt-1 w-44 rounded-md border border-border bg-popover p-1 shadow-md">
-                          {v.resolution_status === 'open' ? (
-                            <>
+                        <button
+                          type="button"
+                          onClick={() => onActionMenu(actionMenuId === v.id ? null : v.id)}
+                          className="rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
+                          aria-label="Vulnerability actions"
+                        >
+                          <MoreHorizontal className="h-3.5 w-3.5" />
+                        </button>
+                        {actionMenuId === v.id && (
+                          <div className="absolute right-5 top-full z-10 mt-1 w-44 rounded-lg border border-border bg-popover p-1 shadow-md">
+                            {v.resolution_status === 'open' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onActionMenu(null)
+                                    onJustificationDialog({ vulnId: v.id, status: 'resolved' })
+                                  }}
+                                  className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
+                                >
+                                  Mark as resolved
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onActionMenu(null)
+                                    onJustificationDialog({ vulnId: v.id, status: 'ignored' })
+                                  }}
+                                  className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
+                                >
+                                  Mark as ignored
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onActionMenu(null)
+                                    onJustificationDialog({ vulnId: v.id, status: 'false_positive' })
+                                  }}
+                                  className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
+                                >
+                                  Mark as false positive
+                                </button>
+                              </>
+                            ) : (
                               <button
-                                onClick={() => { onActionMenu(null); onJustificationDialog({ vulnId: v.id, status: 'resolved' }) }}
-                                className="w-full rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent"
+                                type="button"
+                                onClick={() => onResolve(v.id, 'open')}
+                                className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
                               >
-                                Mark as Resolved
+                                Reopen
                               </button>
-                              <button
-                                onClick={() => { onActionMenu(null); onJustificationDialog({ vulnId: v.id, status: 'ignored' }) }}
-                                className="w-full rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent"
-                              >
-                                Mark as Ignored
-                              </button>
-                              <button
-                                onClick={() => { onActionMenu(null); onJustificationDialog({ vulnId: v.id, status: 'false_positive' }) }}
-                                className="w-full rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent"
-                              >
-                                Mark as False Positive
-                              </button>
-                            </>
-                          ) : (
-                            <button
-                              onClick={() => onResolve(v.id, 'open')}
-                              className="w-full rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent"
-                            >
-                              Reopen
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+                            )}
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       {/* Detail modal */}
-      {selectedVuln && (() => {
-        const v = sortedVulns.find(x => x.id === selectedVuln)
-        if (!v) return null
-        return (
-          <VulnerabilityDetailModal
-            vuln={v}
-            onClose={() => setSelectedVuln(null)}
-            onResolve={onResolve}
-          />
-        )
-      })()}
+      {selectedVuln &&
+        (() => {
+          const v = sortedVulns.find((x) => x.id === selectedVuln)
+          if (!v) return null
+          return (
+            <VulnerabilityDetailModal
+              vuln={v}
+              onClose={() => setSelectedVuln(null)}
+              onResolve={onResolve}
+            />
+          )
+        })()}
     </div>
   )
 }
 
 // ── Vulnerability Detail Modal ──
 
-function VulnerabilityDetailModal({ vuln: v, onClose, onResolve }: {
+function VulnerabilityDetailModal({
+  vuln: v,
+  onClose,
+  onResolve,
+}: {
   vuln: SbomVulnerability
   onClose: () => void
   onResolve: (vulnId: string, status: VulnerabilityResolutionStatus, justification?: string) => void
@@ -964,11 +1190,10 @@ function VulnerabilityDetailModal({ vuln: v, onClose, onResolve }: {
   const [justification, setJustification] = useState('')
 
   const effectiveSev = v.effective_severity ?? v.severity
-  const sevConfig = SEVERITY_CONFIG[effectiveSev] ?? SEVERITY_CONFIG.medium
-  const Icon = sevConfig.icon
   const hasAdjustment = v.adjusted_severity && v.adjusted_severity !== v.severity
-  const hasScoreAdjustment = v.adjusted_cvss_score != null && v.adjusted_cvss_score !== v.cvss_score
-  const resConfig = RESOLUTION_CONFIG[v.resolution_status] ?? RESOLUTION_CONFIG.open
+  const hasScoreAdjustment =
+    v.adjusted_cvss_score != null && v.adjusted_cvss_score !== v.cvss_score
+  const resMeta = RESOLUTION_META[v.resolution_status] ?? RESOLUTION_META.open
 
   const handleAction = (status: VulnerabilityResolutionStatus) => {
     if (status === 'open') {
@@ -986,32 +1211,36 @@ function VulnerabilityDetailModal({ vuln: v, onClose, onResolve }: {
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50" onClick={onClose}>
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
+      onClick={onClose}
+    >
       <div
-        className="mx-4 w-full max-w-2xl max-h-[80vh] overflow-y-auto rounded-lg border border-border bg-background shadow-lg"
+        className="mx-4 max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-border bg-card shadow-lg"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-background px-5 py-3">
+        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-card px-5 py-3.5">
           <div className="flex items-center gap-3">
             <a
               href={`https://nvd.nist.gov/vuln/detail/${v.cve_id}`}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-primary hover:underline"
+              className="inline-flex items-center gap-1.5 font-mono text-sm font-semibold text-foreground hover:text-[var(--cui-accent)] hover:underline"
             >
               {v.cve_id}
-              <ExternalLink className="h-3 w-3" />
+              <ExternalLink className="h-3 w-3 text-muted-foreground" />
             </a>
-            <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium ${sevConfig.bg}`}>
-              <Icon className="h-2.5 w-2.5" />
-              {effectiveSev}
-            </span>
+            <SeverityLabel severity={effectiveSev} />
             {hasAdjustment && (
-              <span className="text-[10px] text-muted-foreground/60 line-through">{v.severity}</span>
+              <span className="text-xs text-muted-foreground/60 line-through">{v.severity}</span>
             )}
           </div>
-          <button onClick={onClose} className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
+          >
             <X className="h-4 w-4" />
           </button>
         </div>
@@ -1020,37 +1249,43 @@ function VulnerabilityDetailModal({ vuln: v, onClose, onResolve }: {
           {/* Summary row */}
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
             <div>
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">CVSS Score</p>
-              <p className="mt-0.5 font-mono text-sm font-semibold">
-                {v.effective_cvss_score != null ? v.effective_cvss_score.toFixed(1) : v.cvss_score != null ? v.cvss_score.toFixed(1) : '—'}
+              <p className="text-xs text-[var(--cui-text-tertiary)]">CVSS score</p>
+              <p className="mt-1 font-mono text-sm font-semibold tabular-nums text-foreground">
+                {v.effective_cvss_score != null
+                  ? v.effective_cvss_score.toFixed(1)
+                  : v.cvss_score != null
+                    ? v.cvss_score.toFixed(1)
+                    : '—'}
                 {hasScoreAdjustment && (
-                  <span className="ml-1.5 text-[10px] font-normal text-muted-foreground/50 line-through">
+                  <span className="ml-1.5 text-xs font-normal text-muted-foreground/60 line-through">
                     {v.cvss_score != null ? v.cvss_score.toFixed(1) : ''}
                   </span>
                 )}
               </p>
             </div>
             <div>
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Status</p>
-              <p className="mt-0.5">
-                <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${resConfig.className}`}>
-                  {v.resolved_by === 'ai' && <Bot className="h-2.5 w-2.5" />}
-                  {resConfig.label}
+              <p className="text-xs text-[var(--cui-text-tertiary)]">Status</p>
+              <p className="mt-1">
+                <span className={`inline-flex items-center gap-1 text-xs font-medium ${resMeta.tone}`}>
+                  {v.resolved_by === 'ai' && <Bot className="h-3 w-3 text-muted-foreground" />}
+                  {resMeta.label}
                 </span>
               </p>
             </div>
             <div>
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Component</p>
-              <p className="mt-0.5 text-sm">
+              <p className="text-xs text-[var(--cui-text-tertiary)]">Component</p>
+              <p className="mt-1 text-xs text-foreground">
                 <span className="font-medium">{v.component_name}</span>
                 {v.component_version && (
-                  <span className="ml-1 font-mono text-muted-foreground">{v.component_version}</span>
+                  <span className="ml-1 font-mono text-muted-foreground">
+                    {v.component_version}
+                  </span>
                 )}
               </p>
             </div>
             <div>
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Published</p>
-              <p className="mt-0.5 text-sm text-muted-foreground">
+              <p className="text-xs text-[var(--cui-text-tertiary)]">Published</p>
+              <p className="mt-1 text-xs text-muted-foreground">
                 {v.published_date ? formatDate(v.published_date) : '—'}
               </p>
             </div>
@@ -1059,73 +1294,85 @@ function VulnerabilityDetailModal({ vuln: v, onClose, onResolve }: {
           {/* CVSS Vector */}
           {v.cvss_vector && (
             <div>
-              <p className="text-[10px] uppercase tracking-wide text-muted-foreground">CVSS Vector</p>
-              <p className="mt-1 font-mono text-xs text-muted-foreground break-all">{v.cvss_vector}</p>
+              <p className="text-xs text-[var(--cui-text-tertiary)]">CVSS vector</p>
+              <p className="mt-1 break-all font-mono text-xs text-muted-foreground">
+                {v.cvss_vector}
+              </p>
             </div>
           )}
 
           {/* Description */}
           <div>
-            <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Description</p>
-            <p className="mt-1 text-sm leading-relaxed">{v.description ?? 'No description available.'}</p>
+            <p className="text-xs text-[var(--cui-text-tertiary)]">Description</p>
+            <p className="mt-1 text-sm leading-relaxed text-foreground/90">
+              {v.description ?? 'No description available.'}
+            </p>
           </div>
 
           {/* AI Assessment */}
           {(hasAdjustment || hasScoreAdjustment || v.adjustment_rationale) && (
-            <div className="rounded-md border border-border bg-muted/30 p-4">
-              <div className="flex items-center gap-2 mb-2">
+            <div className="rounded-lg border border-border bg-[var(--cui-base-0)]/65 p-4">
+              <div className="mb-2 flex items-center gap-2">
                 <Bot className="h-3.5 w-3.5 text-muted-foreground" />
-                <p className="text-xs font-medium">AI Assessment</p>
+                <p className="text-xs font-medium text-foreground">AI assessment</p>
               </div>
               {(hasAdjustment || hasScoreAdjustment) && (
-                <div className="mb-2 flex flex-wrap items-center gap-3 text-xs">
+                <div className="mb-2 flex flex-wrap items-center gap-3 text-xs text-muted-foreground">
                   {hasAdjustment && (
                     <span>
-                      Severity: <span className="line-through text-muted-foreground">{v.severity}</span>
-                      {' → '}
-                      <span className="font-medium">{v.adjusted_severity}</span>
+                      Severity:{' '}
+                      <span className="line-through">{v.severity}</span> →{' '}
+                      <span className="font-medium text-foreground">{v.adjusted_severity}</span>
                     </span>
                   )}
                   {hasScoreAdjustment && (
                     <span>
-                      CVSS: <span className="line-through text-muted-foreground">{v.cvss_score?.toFixed(1)}</span>
-                      {' → '}
-                      <span className="font-medium">{v.adjusted_cvss_score?.toFixed(1)}</span>
+                      CVSS:{' '}
+                      <span className="line-through">{v.cvss_score?.toFixed(1)}</span> →{' '}
+                      <span className="font-medium text-foreground">
+                        {v.adjusted_cvss_score?.toFixed(1)}
+                      </span>
                     </span>
                   )}
                 </div>
               )}
               {v.adjustment_rationale && (
-                <p className="text-sm leading-relaxed text-muted-foreground">{v.adjustment_rationale}</p>
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {v.adjustment_rationale}
+                </p>
               )}
             </div>
           )}
 
           {/* Resolution details */}
           {v.resolution_status !== 'open' && (
-            <div className="rounded-md border border-border bg-muted/30 p-4">
-              <p className="text-xs font-medium mb-2">Resolution</p>
-              <div className="space-y-1.5 text-sm">
+            <div className="rounded-lg border border-border bg-[var(--cui-base-0)]/65 p-4">
+              <p className="mb-2 text-xs font-medium text-foreground">Resolution</p>
+              <div className="space-y-1.5 text-xs">
                 <div className="flex gap-2">
-                  <span className="text-xs text-muted-foreground w-20 shrink-0">Status:</span>
-                  <span className="text-xs">{resConfig.label}</span>
+                  <span className="w-24 shrink-0 text-[var(--cui-text-tertiary)]">Status</span>
+                  <span className="text-foreground">{resMeta.label}</span>
                 </div>
                 {v.resolved_by && (
                   <div className="flex gap-2">
-                    <span className="text-xs text-muted-foreground w-20 shrink-0">Resolved by:</span>
-                    <span className="text-xs">{v.resolved_by === 'ai' ? 'AI Assistant' : 'User'}</span>
+                    <span className="w-24 shrink-0 text-[var(--cui-text-tertiary)]">Resolved by</span>
+                    <span className="text-foreground">
+                      {v.resolved_by === 'ai' ? 'AI assistant' : 'User'}
+                    </span>
                   </div>
                 )}
                 {v.resolved_at && (
                   <div className="flex gap-2">
-                    <span className="text-xs text-muted-foreground w-20 shrink-0">Resolved at:</span>
-                    <span className="text-xs">{formatDate(v.resolved_at)}</span>
+                    <span className="w-24 shrink-0 text-[var(--cui-text-tertiary)]">Resolved at</span>
+                    <span className="text-muted-foreground">{formatDate(v.resolved_at)}</span>
                   </div>
                 )}
                 {v.resolution_justification && (
-                  <div className="mt-2">
-                    <span className="text-xs text-muted-foreground">Justification:</span>
-                    <p className="mt-1 text-sm leading-relaxed">{v.resolution_justification}</p>
+                  <div className="pt-1">
+                    <span className="text-[var(--cui-text-tertiary)]">Justification</span>
+                    <p className="mt-1 text-xs leading-relaxed text-foreground/90">
+                      {v.resolution_justification}
+                    </p>
                   </div>
                 )}
               </div>
@@ -1136,42 +1383,74 @@ function VulnerabilityDetailModal({ vuln: v, onClose, onResolve }: {
           <div className="border-t border-border pt-4">
             {pendingAction ? (
               <div className="space-y-3">
-                <p className="text-xs font-medium">
-                  {pendingAction === 'resolved' ? 'Resolve Vulnerability' : pendingAction === 'ignored' ? 'Ignore Vulnerability' : 'Mark as False Positive'}
+                <p className="text-xs font-medium text-foreground">
+                  {pendingAction === 'resolved'
+                    ? 'Resolve vulnerability'
+                    : pendingAction === 'ignored'
+                      ? 'Ignore vulnerability'
+                      : 'Mark as false positive'}
                 </p>
                 <textarea
                   value={justification}
                   onChange={(e) => setJustification(e.target.value)}
                   placeholder="Justification (optional)..."
-                  className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-1 focus:ring-ring"
+                  className="w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
                   rows={2}
                   autoFocus
                 />
                 <div className="flex justify-end gap-2">
-                  <Button variant="outline" size="sm" onClick={() => { setPendingAction(null); setJustification('') }}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setPendingAction(null)
+                      setJustification('')
+                    }}
+                  >
                     Cancel
                   </Button>
-                  <Button size="sm" onClick={confirmAction}>
+                  <Button type="button" size="sm" onClick={confirmAction}>
                     Confirm
                   </Button>
                 </div>
               </div>
             ) : (
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {v.resolution_status === 'open' ? (
                   <>
-                    <Button variant="outline" size="sm" onClick={() => handleAction('resolved')}>
-                      Mark as Resolved
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleAction('resolved')}
+                    >
+                      Mark as resolved
                     </Button>
-                    <Button variant="outline" size="sm" onClick={() => handleAction('ignored')}>
-                      Mark as Ignored
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleAction('ignored')}
+                    >
+                      Mark as ignored
                     </Button>
-                    <Button variant="outline" size="sm" onClick={() => handleAction('false_positive')}>
-                      Mark as False Positive
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => handleAction('false_positive')}
+                    >
+                      Mark as false positive
                     </Button>
                   </>
                 ) : (
-                  <Button variant="outline" size="sm" onClick={() => handleAction('open')}>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => handleAction('open')}
+                  >
                     Reopen
                   </Button>
                 )}
