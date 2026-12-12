@@ -1,62 +1,131 @@
-import { Link, useLocation, useParams } from 'react-router-dom'
-import { ChevronRight } from 'lucide-react'
+import { useEffect, useRef } from 'react'
+import { Link, NavLink, useLocation, useParams } from 'react-router-dom'
+import {
+  Bug,
+  Cpu,
+  FolderOpen,
+  FolderSearch,
+  GitCompareArrows,
+  HelpCircle,
+  KeyRound,
+  LayoutDashboard,
+  Network,
+  Package,
+  PlayCircle,
+  ShieldAlert,
+  ShieldCheck,
+} from 'lucide-react'
 import { useProjectStore } from '@/stores/projectStore'
 
-function resolveRouteLabel(pathname: string): string {
-  if (pathname === '/projects') return 'Projects Directory'
-  if (pathname === '/help') return 'Help & MCP Guide'
-  if (pathname.includes('/explore')) return 'File Explorer'
-  if (pathname.includes('/findings')) return 'Findings Tracker'
-  if (pathname.includes('/hardening')) return 'Binary Hardening'
-  if (pathname.includes('/secrets')) return 'Secrets & Credentials'
-  if (pathname.includes('/map')) return 'Component Map'
-  if (pathname.includes('/sbom')) return 'SBOM & Vulnerabilities'
-  if (pathname.includes('/emulation')) return 'QEMU Emulation'
-  if (pathname.includes('/fuzzing')) return 'AFL++ Fuzzing'
-  if (pathname.includes('/compare')) return 'Firmware Comparison'
-  if (pathname.startsWith('/projects/')) return 'Project Overview'
-  return 'FirmwareGuard'
-}
+const projectTabs = [
+  { suffix: '', label: 'Overview', icon: LayoutDashboard },
+  { suffix: '/explore', label: 'Explorer', icon: FolderSearch },
+  { suffix: '/findings', label: 'Findings', icon: ShieldAlert },
+  { suffix: '/hardening', label: 'Hardening', icon: ShieldCheck },
+  { suffix: '/secrets', label: 'Secrets', icon: KeyRound },
+  { suffix: '/map', label: 'Map', icon: Network },
+  { suffix: '/sbom', label: 'SBOM', icon: Package },
+  { suffix: '/emulation', label: 'Emulation', icon: PlayCircle },
+  { suffix: '/fuzzing', label: 'Fuzzing', icon: Bug },
+  { suffix: '/compare', label: 'Compare', icon: GitCompareArrows },
+  { suffix: '/hardware', label: 'Hardware', icon: Cpu },
+]
 
 export default function Header() {
   const { pathname } = useLocation()
   const { projectId } = useParams<{ projectId: string }>()
   const projects = useProjectStore((s) => s.projects)
   const currentProject = useProjectStore((s) => s.currentProject)
+  const navRef = useRef<HTMLElement>(null)
+
+  useEffect(() => {
+    const activeEl = navRef.current?.querySelector<HTMLElement>('[aria-current="page"]')
+    activeEl?.scrollIntoView({ inline: 'nearest', block: 'nearest' })
+  }, [pathname])
 
   const activeProject =
     (projectId && currentProject?.id === projectId ? currentProject : null) ||
     (projectId ? projects.find((p) => p.id === projectId) : null)
 
-  const sectionTitle = resolveRouteLabel(pathname)
-
-  return (
-    <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-background px-5 md:px-6">
-      <div className="flex min-w-0 items-center gap-2">
-        <Link
-          to="/projects"
-          className="font-display text-xs font-semibold uppercase tracking-[0.09em] text-muted-foreground hover:text-foreground transition-colors shrink-0"
+  if (projectId) {
+    return (
+      <header className="flex h-12 shrink-0 items-center gap-3 border-b border-border bg-background px-4 md:px-5">
+        <nav
+          ref={navRef}
+          aria-label="Project sections"
+          className="no-scrollbar flex h-full min-w-0 flex-1 items-center gap-0.5 overflow-x-auto"
         >
-          Board
-        </Link>
+          {projectTabs.map((tab) => (
+            <NavLink
+              key={tab.suffix}
+              to={`/projects/${projectId}${tab.suffix}`}
+              end={tab.suffix === ''}
+              className={({ isActive }) =>
+                `group/tab relative flex h-full shrink-0 items-center border-b-2 px-0.5 text-[12.5px] font-medium transition-colors duration-100 ${
+                  isActive
+                    ? 'border-[var(--cui-accent)] text-foreground'
+                    : 'border-transparent text-muted-foreground hover:text-foreground'
+                }`
+              }
+            >
+              <span className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors duration-100 group-hover/tab:bg-[var(--cui-tint)]">
+                <tab.icon className="h-3.5 w-3.5 shrink-0" />
+                <span>{tab.label}</span>
+              </span>
+            </NavLink>
+          ))}
+        </nav>
 
         {activeProject && (
-          <>
-            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50 shrink-0" />
-            <Link
-              to={`/projects/${activeProject.id}`}
-              className="truncate font-mono text-xs font-medium text-muted-foreground hover:text-foreground transition-colors max-w-[180px]"
-            >
-              {activeProject.name}
-            </Link>
-          </>
+          <Link
+            to={`/projects/${activeProject.id}`}
+            title={activeProject.name}
+            className="hidden shrink-0 items-center gap-1.5 rounded-md border border-border bg-[var(--cui-base-0)] px-2.5 py-1 font-mono text-xs text-muted-foreground transition-colors duration-100 hover:border-white/15 hover:text-foreground xl:inline-flex"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-[var(--cui-accent)]" />
+            <span className="max-w-[160px] truncate">{activeProject.name}</span>
+          </Link>
         )}
+      </header>
+    )
+  }
 
-        <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50 shrink-0" />
-        <span className="truncate font-display text-base font-semibold uppercase tracking-[0.06em] text-foreground">
-          {sectionTitle}
-        </span>
-      </div>
+  return (
+    <header className="flex h-12 shrink-0 items-center justify-between gap-4 border-b border-border bg-background px-4 md:px-5">
+      <nav aria-label="Workspace sections" className="flex h-full items-center gap-1">
+        <NavLink
+          to="/projects"
+          end
+          className={({ isActive }) =>
+            `group/tab relative flex h-full items-center border-b-2 px-1 text-[13px] font-medium transition-colors duration-100 ${
+              isActive || pathname === '/'
+                ? 'border-[var(--cui-accent)] text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
+            }`
+          }
+        >
+          <span className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors duration-100 group-hover/tab:bg-[var(--cui-tint)]">
+            <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+            <span>Projects</span>
+          </span>
+        </NavLink>
+
+        <NavLink
+          to="/help"
+          className={({ isActive }) =>
+            `group/tab relative flex h-full items-center border-b-2 px-1 text-[13px] font-medium transition-colors duration-100 ${
+              isActive
+                ? 'border-[var(--cui-accent)] text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
+            }`
+          }
+        >
+          <span className="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors duration-100 group-hover/tab:bg-[var(--cui-tint)]">
+            <HelpCircle className="h-3.5 w-3.5 shrink-0" />
+            <span>Help &amp; MCP Guide</span>
+          </span>
+        </NavLink>
+      </nav>
     </header>
   )
 }

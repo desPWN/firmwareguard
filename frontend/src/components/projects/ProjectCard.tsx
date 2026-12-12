@@ -12,12 +12,13 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { formatDate } from '@/utils/format'
+import { PixelLoader } from '@/components/ui/coderabbit-loader'
 
 const STATUS_BADGE: Record<string, string> = {
-  ready: 'bg-secondary text-foreground border-border',
-  unpacking: 'bg-amber-500/10 text-amber-400 border-amber-500/30',
-  error: 'bg-red-500/10 text-red-400 border-red-500/30',
-  created: 'bg-background text-muted-foreground border-border',
+  ready: 'bg-emerald-500/10 text-emerald-400 border-emerald-500/30',
+  unpacking: 'bg-[var(--cui-accent-subtle)] text-[#ff874d] border-[var(--cui-accent-border)]',
+  error: 'bg-red-500/12 text-red-400 border-red-500/30',
+  created: 'bg-[var(--cui-base-0)] text-muted-foreground border-border',
 }
 
 interface ProjectCardProps {
@@ -63,7 +64,7 @@ export default function ProjectCard({ project, onDelete }: ProjectCardProps) {
           navigate(`/projects/${project.id}`)
         }
       }}
-      className="group board-surface flex cursor-pointer flex-col justify-between gap-4 rounded-md p-4 transition-colors hover:border-foreground/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="group rounded-xl border border-border bg-card flex cursor-pointer flex-col justify-between gap-4 p-4 transition-[background-color,border-color,transform] duration-100 ease-[cubic-bezier(0.16,1,0.3,1)] hover:border-white/15 hover:bg-[var(--cui-tint)]/75 active:scale-[0.995] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cui-accent)]/50"
     >
       <div className="space-y-1.5">
         <div className="flex items-start justify-between gap-2">
@@ -107,8 +108,9 @@ export default function ProjectCard({ project, onDelete }: ProjectCardProps) {
       <div className="flex items-center justify-between pt-1">
         <Badge
           variant="outline"
-          className={`text-[11px] font-normal ${STATUS_BADGE[project.status] ?? STATUS_BADGE.created}`}
+          className={`text-[11px] font-medium ${STATUS_BADGE[project.status] ?? STATUS_BADGE.created}`}
         >
+          {project.status === 'unpacking' && <PixelLoader size="xs" tone="accent" />}
           {project.status}
         </Badge>
         <span className="text-xs text-muted-foreground tabular-nums">

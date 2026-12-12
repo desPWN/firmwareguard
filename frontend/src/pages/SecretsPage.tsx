@@ -16,12 +16,12 @@ import {
   Users,
   Wifi,
   ExternalLink,
-  Loader2,
   Code2,
   X,
   FolderOpen,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
+import { PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { BoardSectionHeader, FlapCounter } from '@/components/ui/split-flap'
@@ -303,14 +303,7 @@ export default function SecretsPage() {
   }, [data, severityFilter, searchQuery, showSensitive])
 
   if (loading) {
-    return (
-      <div className="flex flex-col items-center justify-center min-h-[60vh] gap-3">
-        <Loader2 className="w-7 h-7 animate-spin text-primary" />
-        <p className="font-mono text-xs text-muted-foreground">
-          Scanning firmware rootfs for keys, accounts, router defaults, and tokens...
-        </p>
-      </div>
-    )
+    return <PageLoadingSkeleton label="Scanning firmware secrets." />
   }
 
   const vulnerableAccountCount = data
@@ -325,7 +318,7 @@ export default function SecretsPage() {
       <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="font-display text-2xl font-bold uppercase tracking-[0.05em] text-foreground">
+            <h1 className="text-xl font-semibold tracking-tight text-foreground">
               Secrets &amp; Credential Harvester
             </h1>
             {data && (

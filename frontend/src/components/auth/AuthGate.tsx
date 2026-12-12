@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Loader2, Lock } from 'lucide-react'
+import { Lock } from 'lucide-react'
 import apiClient from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { PixelLoader } from '@/components/ui/coderabbit-loader'
 
 interface AuthStatus {
   auth_enabled: boolean
@@ -38,8 +39,8 @@ export default function AuthGate({ children }: { children: ReactNode }) {
 
   if (status === null) {
     return (
-      <div className="flex h-screen items-center justify-center bg-background text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin" />
+      <div className="flex h-screen items-center justify-center bg-background text-foreground">
+        <PixelLoader size="md" label="Loading." />
       </div>
     )
   }
@@ -66,17 +67,17 @@ export default function AuthGate({ children }: { children: ReactNode }) {
 
   return (
     <div className="flex min-h-screen items-center justify-center bg-background p-6 text-foreground">
-      <div className="w-full max-w-sm rounded-lg border border-border bg-card p-6">
+      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 elevation-cui-med">
         <div className="mb-5 flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-md border border-border bg-secondary text-foreground">
-            <Lock className="h-4 w-4" />
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-[var(--cui-base-2)] text-foreground elevation-cui-low">
+            <Lock className="h-4 w-4 text-[var(--cui-accent)]" />
           </div>
           <div>
             <h1 className="text-base font-semibold tracking-tight text-foreground">
-              FirmwareGuard
+              Sign into FirmwareGuard
             </h1>
             <p className="text-xs text-muted-foreground">
-              Enter workspace password to continue
+              Enter your workspace password to continue
             </p>
           </div>
         </div>
@@ -101,13 +102,13 @@ export default function AuthGate({ children }: { children: ReactNode }) {
           </div>
 
           {error && (
-            <p className="text-xs text-destructive" role="alert">
+            <p className="text-xs text-red-400" role="alert">
               {error}
             </p>
           )}
 
           <Button type="submit" className="w-full" disabled={submitting || !password.trim()}>
-            {submitting ? <Loader2 className="h-4 w-4 animate-spin" /> : 'Sign In'}
+            {submitting ? <PixelLoader size="xs" label="Signing in..." /> : 'Sign in'}
           </Button>
         </form>
       </div>

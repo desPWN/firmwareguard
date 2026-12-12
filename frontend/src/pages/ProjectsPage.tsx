@@ -1,8 +1,9 @@
 import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { Plus, Upload, Loader2 } from 'lucide-react'
+import { Plus, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { FlapCounter } from '@/components/ui/split-flap'
+import { PixelLoader } from '@/components/ui/coderabbit-loader'
 import ProjectList from '@/components/projects/ProjectList'
 import CreateProjectDialog from '@/components/projects/CreateProjectDialog'
 import { importProject } from '@/api/exportImport'
@@ -53,10 +54,10 @@ export default function ProjectsPage() {
     <div className="space-y-6 animate-flap-settle">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="font-display text-2xl font-bold uppercase tracking-[0.05em] text-foreground">
-            Firmware Audit Board
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Firmware Projects
           </h1>
-          <p className="mt-0.5 text-sm text-muted-foreground">
+          <p className="mt-1 text-sm text-muted-foreground">
             Select a firmware target to inspect unpacked filesystems, secrets, hardening, and CVEs.
           </p>
         </div>
@@ -64,7 +65,7 @@ export default function ProjectsPage() {
         <div className="flex items-center gap-2">
           <Button type="button" size="sm" variant="outline" onClick={handleImportClick} disabled={importing}>
             {importing ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <PixelLoader size="xs" />
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}

@@ -45,6 +45,7 @@ import {
   PipMeter,
   SignalLamp,
 } from '@/components/ui/split-flap'
+import { PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
 import { formatFileSize, formatDate } from '@/utils/format'
 import FirmwareUpload from '@/components/projects/FirmwareUpload'
 import FirmwareDecryptDialog from '@/components/projects/FirmwareDecryptDialog'
@@ -147,12 +148,7 @@ export default function ProjectDetailPage() {
   }, [projectId, hasUnpacked])
 
   if (loading || !project) {
-    return (
-      <div className="flex items-center justify-center gap-2.5 py-16 text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin text-primary" />
-        <span className="font-mono text-xs">Loading firmware target board...</span>
-      </div>
-    )
+    return <PageLoadingSkeleton label="Loading firmware target." />
   }
 
   const firmware = project.firmware ?? []

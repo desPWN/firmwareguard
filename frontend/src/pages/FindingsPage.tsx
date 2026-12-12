@@ -1,6 +1,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
-import { ShieldAlert, Loader2 } from 'lucide-react'
+import { ShieldAlert } from 'lucide-react'
+import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
 import { listFindings, updateFinding, deleteFinding } from '@/api/findings'
 import type { Finding, FindingUpdate, Severity, FindingStatus, FindingSource } from '@/types'
 import FindingsList from '@/components/findings/FindingsList'
@@ -65,21 +66,16 @@ export default function FindingsPage() {
   const selectedFinding = findings.find((f) => f.id === selectedId) ?? null
 
   if (loading) {
-    return (
-      <div className="flex items-center gap-2 py-12 justify-center text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin" />
-        <span>Loading findings...</span>
-      </div>
-    )
+    return <CenteredPixelLoader label="Loading findings." />
   }
 
   return (
-    <div className="-m-6 flex h-[calc(100vh-3.5rem)]">
+    <div className="-m-6 flex h-[calc(100vh-4rem-2px)]">
       {/* Left panel: findings board */}
-      <div className="flex w-96 shrink-0 flex-col border-r border-border bg-sidebar">
+      <div className="flex w-96 shrink-0 flex-col border-r border-border bg-[var(--cui-base-0)]">
         <div className="board-header flex items-center gap-2 px-4 py-2.5">
-          <ShieldAlert className="h-4 w-4 text-muted-foreground" />
-          <span className="font-display text-sm font-semibold uppercase tracking-[0.07em]">
+          <ShieldAlert className="h-4 w-4 text-[var(--cui-accent)]" />
+          <span className="text-sm font-semibold tracking-tight text-foreground">
             Findings ({findings.length})
           </span>
           <div className="ml-auto">

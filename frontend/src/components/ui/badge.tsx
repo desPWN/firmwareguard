@@ -5,21 +5,24 @@ import { Slot } from "radix-ui"
 import { cn } from "@/lib/utils"
 
 const badgeVariants = cva(
-  "inline-flex items-center justify-center rounded-[4px] border border-transparent px-2 py-0.5 text-[11px] font-mono font-medium w-fit whitespace-nowrap shrink-0 [&>svg]:size-3 gap-1 [&>svg]:pointer-events-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[2px] transition-colors overflow-hidden",
+  "inline-flex items-center justify-center rounded-md border border-transparent px-2 py-0.5 text-[11px] font-medium w-fit whitespace-nowrap shrink-0 [&>svg]:size-3 gap-1 [&>svg]:pointer-events-none focus-visible:border-ring focus-visible:ring-ring/50 focus-visible:ring-[2px] transition-colors duration-100 overflow-hidden",
   {
     variants: {
       variant: {
         default:
           "bg-primary text-primary-foreground",
+        accent:
+          "bg-[var(--cui-accent-subtle)] border-[var(--cui-accent-border)] text-[#ff874d]",
         secondary:
-          "bg-secondary text-secondary-foreground border-border",
+          "bg-[var(--cui-tint)] text-muted-foreground border-border",
         destructive:
-          "bg-red-500/15 text-red-400 border-red-500/35",
+          "bg-red-500/12 text-red-400 border-red-500/30",
         outline:
-          "border-border bg-background/60 text-foreground",
+          "border-border bg-[var(--cui-base-0)] text-foreground",
         ghost:
           "text-muted-foreground",
-        link: "text-foreground underline-offset-4 hover:underline",
+        link:
+          "text-[var(--cui-accent)] underline-offset-4 hover:underline",
       },
     },
     defaultVariants: {

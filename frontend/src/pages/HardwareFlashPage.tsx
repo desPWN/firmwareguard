@@ -10,7 +10,6 @@ import {
   Download,
   FolderSearch,
   HardDrive,
-  Loader2,
   Plug,
   Power,
   PowerOff,
@@ -34,6 +33,8 @@ import {
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
+import { PixelLoader } from '@/components/ui/coderabbit-loader'
 import { formatFileSize } from '@/utils/format'
 import type {
   ChipProbeResponse,
@@ -284,7 +285,7 @@ export default function HardwareFlashPage() {
   const consoleOutput = activeJob?.logs || probeResult?.raw_output || ''
 
   return (
-    <div className="-m-6 flex h-[calc(100vh-3.5rem)] flex-col">
+    <div className="-m-6 flex h-[calc(100vh-4rem-2px)] flex-col">
       {/* Header Bar */}
       <div className="border-b border-border px-6 py-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
@@ -330,7 +331,7 @@ export default function HardwareFlashPage() {
                 disabled={stoppingBridge || isRunning}
               >
                 {stoppingBridge ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <PixelLoader size="xs" />
                 ) : (
                   <PowerOff className="h-3.5 w-3.5" />
                 )}
@@ -344,7 +345,7 @@ export default function HardwareFlashPage() {
                 disabled={startingBridge}
               >
                 {startingBridge ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <PixelLoader size="xs" />
                 ) : (
                   <Power className="h-3.5 w-3.5" />
                 )}
@@ -359,7 +360,7 @@ export default function HardwareFlashPage() {
               disabled={loadingStatus}
             >
               {loadingStatus ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <PixelLoader size="xs" />
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
@@ -463,21 +464,20 @@ export default function HardwareFlashPage() {
               <div className="space-y-3">
                 {selectedPreset.options.map((opt) =>
                   opt.type === 'boolean' ? (
-                    <label
+                    <div
                       key={opt.key}
-                      className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 text-xs cursor-pointer hover:border-border/80"
+                      className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5 text-xs"
                     >
-                      <input
-                        type="checkbox"
+                      <span className="text-foreground">{opt.label}</span>
+                      <Switch
                         checked={Boolean(optionValues[opt.key])}
-                        onChange={(e) =>
-                          setOptionValues((prev) => ({ ...prev, [opt.key]: e.target.checked }))
+                        onCheckedChange={(checked) =>
+                          setOptionValues((prev) => ({ ...prev, [opt.key]: checked }))
                         }
                         disabled={isRunning}
-                        className="rounded border-border"
+                        aria-label={opt.label}
                       />
-                      <span className="text-foreground">{opt.label}</span>
-                    </label>
+                    </div>
                   ) : (
                     <div key={opt.key} className="space-y-1">
                       <label className="block text-xs font-medium text-muted-foreground">
@@ -501,49 +501,46 @@ export default function HardwareFlashPage() {
 
             {/* Safety & Pipeline Options */}
             <div className="space-y-2">
-              <label className="flex items-start gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={verifyDoubleRead}
-                  onChange={(e) => setVerifyDoubleRead(e.target.checked)}
-                  disabled={isRunning}
-                  className="mt-0.5 rounded border-border"
-                />
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5">
                 <span className="text-xs leading-snug">
                   <span className="font-medium text-foreground">Double-read SHA-256 verification</span>
                   <span className="block text-muted-foreground">
                     Reads flash twice and compares hashes to catch loose SOIC-8 clip pins
                   </span>
                 </span>
-              </label>
-
-              <label className="flex items-start gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={autoImport}
-                  onChange={(e) => setAutoImport(e.target.checked)}
+                <Switch
+                  checked={verifyDoubleRead}
+                  onCheckedChange={setVerifyDoubleRead}
                   disabled={isRunning}
-                  className="mt-0.5 rounded border-border"
+                  aria-label="Double-read SHA-256 verification"
                 />
+              </div>
+
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5">
                 <span className="text-xs leading-snug">
                   <span className="font-medium text-foreground">Auto-import dump into this project</span>
                   <span className="block text-muted-foreground">
                     Streams verified .bin into FirmwareGuard storage on completion
                   </span>
                 </span>
-              </label>
+                <Switch
+                  checked={autoImport}
+                  onCheckedChange={setAutoImport}
+                  disabled={isRunning}
+                  aria-label="Auto-import dump into this project"
+                />
+              </div>
 
               {autoImport && (
-                <label className="flex items-center gap-2.5 rounded-md border border-border px-3 py-2 text-xs cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={autoUnpack}
-                    onChange={(e) => setAutoUnpack(e.target.checked)}
-                    disabled={isRunning}
-                    className="rounded border-border"
-                  />
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5 text-xs">
                   <span className="text-foreground">Unpack filesystem automatically after import</span>
-                </label>
+                  <Switch
+                    checked={autoUnpack}
+                    onCheckedChange={setAutoUnpack}
+                    disabled={isRunning}
+                    aria-label="Unpack filesystem automatically after import"
+                  />
+                </div>
               )}
             </div>
 
@@ -584,7 +581,7 @@ export default function HardwareFlashPage() {
                 className="flex-1"
               >
                 {probing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
+                  <PixelLoader size="xs" />
                 ) : (
                   <Search className="h-4 w-4" />
                 )}
@@ -613,7 +610,7 @@ export default function HardwareFlashPage() {
                   className="flex-1"
                 >
                   {startingDump ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <PixelLoader size="xs" />
                   ) : (
                     <Download className="h-4 w-4" />
                   )}
@@ -648,7 +645,7 @@ export default function HardwareFlashPage() {
                   disabled={startingBridge}
                 >
                   {startingBridge ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <PixelLoader size="xs" />
                   ) : (
                     <Power className="h-3.5 w-3.5" />
                   )}
@@ -836,10 +833,10 @@ export default function HardwareFlashPage() {
                             key={cand}
                             type="button"
                             onClick={() => setChip(cand)}
-                            className={`rounded border px-2 py-1 font-mono text-xs transition-colors ${
+                            className={`rounded-lg border px-2.5 py-1 font-mono text-xs transition-colors duration-100 cursor-pointer ${
                               chip === cand
-                                ? 'border-primary bg-primary/15 text-foreground'
-                                : 'border-border bg-background text-muted-foreground hover:text-foreground'
+                                ? 'border-[var(--cui-accent)] bg-[var(--cui-accent-subtle)] text-foreground'
+                                : 'border-border bg-[var(--cui-base-0)] text-muted-foreground hover:border-white/15 hover:text-foreground'
                             }`}
                           >
                             {cand}
@@ -890,14 +887,14 @@ export default function HardwareFlashPage() {
                       : `${activeJob.percent.toFixed(0)}%`}
                   </span>
                 </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-secondary">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--cui-tint)]">
                   <div
-                    className={`h-full transition-all duration-300 ${
+                    className={`h-full transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                       activeJob.status === 'error'
                         ? 'bg-red-500'
                         : activeJob.status === 'completed'
                           ? 'bg-emerald-500'
-                          : 'bg-foreground'
+                          : 'bg-[var(--cui-accent)]'
                     }`}
                     style={{ width: `${Math.max(activeJob.status === 'running' ? 6 : 0, Math.min(100, activeJob.percent))}%` }}
                   />
@@ -952,7 +949,7 @@ export default function HardwareFlashPage() {
                       </span>
                       <Button size="sm" onClick={handleManualImport} disabled={importing}>
                         {importing ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          <PixelLoader size="xs" />
                         ) : (
                           <Download className="h-3.5 w-3.5" />
                         )}
@@ -978,7 +975,7 @@ export default function HardwareFlashPage() {
                 </span>
               )}
             </div>
-            <pre className="h-64 overflow-auto bg-background p-4 font-mono text-xs leading-relaxed text-muted-foreground">
+            <pre className="h-64 overflow-auto whitespace-pre-wrap break-words bg-background p-4 font-mono text-xs leading-relaxed text-muted-foreground">
               {consoleOutput || 'Run "Detect Chip" or "Extract Firmware" to view live programmer output here.'}
               <div ref={logEndRef} />
             </pre>

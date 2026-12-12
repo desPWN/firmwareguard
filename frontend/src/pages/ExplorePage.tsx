@@ -68,13 +68,13 @@ export default function ExplorePage() {
   }, [terminalHeight])
 
   return (
-    <div className="-m-6 flex h-[calc(100vh-3.5rem)]">
+    <div className="-m-6 flex h-[calc(100vh-4rem-2px)]">
       {/* Left panel: file tree */}
       {treeOpen && (
-        <div className="flex w-72 shrink-0 flex-col border-r border-border bg-sidebar">
+        <div className="flex w-72 shrink-0 flex-col border-r border-border bg-[var(--cui-base-0)]">
           <div className="board-header flex items-center gap-2 px-4 py-2.5">
-            <FolderTree className="h-4 w-4 text-primary" />
-            <span className="font-display text-sm font-semibold uppercase tracking-[0.07em]">
+            <FolderTree className="h-4 w-4 text-[var(--cui-accent)]" />
+            <span className="text-sm font-semibold tracking-tight text-foreground">
               Filesystem
             </span>
             <button

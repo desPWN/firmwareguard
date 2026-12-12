@@ -9,7 +9,6 @@ import {
   ArrowUpDown,
   ArrowUp,
   ArrowDown,
-  Loader2,
   FileCode,
   Binary,
 } from 'lucide-react'
@@ -18,6 +17,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { BoardSectionHeader, FlapCounter, PipMeter } from '@/components/ui/split-flap'
+import { PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
 import { formatFileSize } from '@/utils/format'
 import { getBinaryHardening } from '@/api/analysis'
 import { listFirmware } from '@/api/firmware'
@@ -159,8 +159,8 @@ export default function HardeningPage() {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="font-display text-2xl font-bold uppercase tracking-[0.05em] text-foreground flex items-center gap-2">
-              <ShieldCheck className="h-5 w-5 text-primary" />
+            <h1 className="text-xl font-semibold tracking-tight text-foreground flex items-center gap-2">
+              <ShieldCheck className="h-5 w-5 text-[var(--cui-accent)]" />
               Binary Hardening Matrix
             </h1>
             {data && (
@@ -204,12 +204,7 @@ export default function HardeningPage() {
       </div>
 
       {/* Loading state */}
-      {loading && (
-        <div className="board-surface flex flex-col items-center justify-center rounded-md py-16 gap-3 text-muted-foreground">
-          <Loader2 className="h-7 w-7 animate-spin text-primary" />
-          <p className="font-mono text-xs">Auditing ELF binaries in extracted root filesystem...</p>
-        </div>
-      )}
+      {loading && <PageLoadingSkeleton label="Auditing ELF binaries." />}
 
       {/* Error state */}
       {!loading && error && (

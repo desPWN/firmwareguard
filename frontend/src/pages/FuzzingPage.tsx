@@ -18,6 +18,7 @@ import {
   ChevronUp,
   FileText,
 } from 'lucide-react'
+import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatDate } from '@/utils/format'
@@ -276,15 +277,11 @@ export default function FuzzingPage() {
   }
 
   if (loading) {
-    return (
-      <div className="flex h-full items-center justify-center">
-        <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-      </div>
-    )
+    return <CenteredPixelLoader label="Loading fuzzing campaigns." className="h-full" />
   }
 
   return (
-    <div className="-m-6 flex h-[calc(100vh-3.5rem)] flex-col">
+    <div className="-m-6 flex h-[calc(100vh-4rem-2px)] flex-col">
       {/* Header */}
       <div className="border-b border-border px-6 py-4">
         <div className="flex items-center justify-between">

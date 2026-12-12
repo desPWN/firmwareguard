@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useParams } from 'react-router-dom'
-import { Loader2, AlertTriangle } from 'lucide-react'
+import { AlertTriangle } from 'lucide-react'
+import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
 import { getComponentMap } from '@/api/componentMap'
 import type { ComponentGraph } from '@/types'
 import ComponentMap from '@/components/component-map/ComponentMap'
@@ -39,11 +40,12 @@ export default function ComponentMapPage() {
 
   if (loading) {
     return (
-      <div className="-m-6 flex h-[calc(100vh-3.5rem)] items-center justify-center">
-        <div className="flex flex-col items-center gap-3 text-muted-foreground">
-          <Loader2 className="h-8 w-8 animate-spin" />
-          <div className="text-sm">Building component map...</div>
-          <div className="text-xs">This may take a few seconds on first load</div>
+      <div className="-m-6 flex h-[calc(100vh-4rem-2px)] items-center justify-center">
+        <div className="flex flex-col items-center gap-2 text-muted-foreground">
+          <CenteredPixelLoader label="Building component map." className="min-h-0" />
+          <div className="text-xs text-[var(--cui-text-tertiary)]">
+            This may take a few seconds on first load
+          </div>
         </div>
       </div>
     )
@@ -51,7 +53,7 @@ export default function ComponentMapPage() {
 
   if (error) {
     return (
-      <div className="-m-6 flex h-[calc(100vh-3.5rem)] items-center justify-center">
+      <div className="-m-6 flex h-[calc(100vh-4rem-2px)] items-center justify-center">
         <div className="flex flex-col items-center gap-3 text-muted-foreground">
           <AlertTriangle className="h-8 w-8 text-destructive" />
           <div className="text-sm">{error}</div>
@@ -62,7 +64,7 @@ export default function ComponentMapPage() {
 
   if (!graph || graph.nodes.length === 0) {
     return (
-      <div className="-m-6 flex h-[calc(100vh-3.5rem)] items-center justify-center">
+      <div className="-m-6 flex h-[calc(100vh-4rem-2px)] items-center justify-center">
         <div className="text-sm text-muted-foreground">
           No components found. Make sure firmware is unpacked first.
         </div>
@@ -71,7 +73,7 @@ export default function ComponentMapPage() {
   }
 
   return (
-    <div className="-m-6 flex h-[calc(100vh-3.5rem)]">
+    <div className="-m-6 flex h-[calc(100vh-4rem-2px)]">
       <div className="relative min-w-0 flex-1">
         <ComponentMap graph={graph} />
       </div>

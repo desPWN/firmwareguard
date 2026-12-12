@@ -22,6 +22,7 @@ import {
   ArrowDown,
 } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
+import { PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { FlapCounter } from '@/components/ui/split-flap'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -231,12 +232,7 @@ export default function SbomPage() {
   })
 
   if (loading) {
-    return (
-      <div className="flex items-center gap-2 py-12 justify-center text-muted-foreground">
-        <Loader2 className="h-5 w-5 animate-spin" />
-        <span>Loading SBOM data...</span>
-      </div>
-    )
+    return <PageLoadingSkeleton label="Loading SBOM data." />
   }
 
   const hasComponents = components.length > 0
@@ -247,8 +243,8 @@ export default function SbomPage() {
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="font-display text-2xl font-bold uppercase tracking-[0.05em] text-foreground flex items-center gap-2">
-            <Package className="h-5 w-5 text-primary" />
+          <h1 className="text-xl font-semibold tracking-tight text-foreground flex items-center gap-2">
+            <Package className="h-5 w-5 text-[var(--cui-accent)]" />
             Software Bill of Materials
           </h1>
           <p className="mt-0.5 text-sm text-muted-foreground">
