@@ -183,7 +183,7 @@ export default function HardeningPage() {
         {
           label: 'Full RELRO',
           value: `${summary.full_relro_percentage}%`,
-          meta: `${summary.partial_relro_count} partial · ${summary.no_relro_count} none`,
+          meta: `${summary.partial_relro_count} part · ${summary.no_relro_count} none`,
           dot:
             summary.full_relro_percentage >= 50
               ? 'bg-emerald-400/80'
@@ -413,9 +413,9 @@ export default function HardeningPage() {
             </div>
 
             <div className="overflow-x-auto">
-              <table className="w-full text-xs text-left border-collapse">
+              <table className="w-full text-[11px] 2xl:text-xs text-left border-collapse">
                 <thead>
-                  <tr className="border-b border-border bg-[var(--cui-base-0)]/55 text-xs font-medium text-muted-foreground">
+                  <tr className="border-b border-border bg-[var(--cui-base-0)]/55 text-[11px] 2xl:text-xs font-medium text-muted-foreground">
                     <th
                       className="py-2.5 pl-4 pr-2 cursor-pointer hover:text-foreground select-none"
                       onClick={() => handleSort('path')}
@@ -433,9 +433,9 @@ export default function HardeningPage() {
                         )}
                       </div>
                     </th>
-                    <th className="py-2.5 px-2 font-medium">Type</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 font-medium">Type</th>
                     <th
-                      className="py-2.5 px-2 font-medium cursor-pointer hover:text-foreground select-none"
+                      className="py-2.5 px-1.5 2xl:px-2.5 font-medium cursor-pointer hover:text-foreground select-none"
                       onClick={() => handleSort('architecture')}
                     >
                       <div className="inline-flex items-center gap-1">
@@ -449,7 +449,7 @@ export default function HardeningPage() {
                       </div>
                     </th>
                     <th
-                      className="py-2.5 px-2 font-medium cursor-pointer hover:text-foreground select-none"
+                      className="py-2.5 px-1.5 2xl:px-2.5 font-medium cursor-pointer hover:text-foreground select-none"
                       onClick={() => handleSort('size')}
                     >
                       <div className="inline-flex items-center gap-1">
@@ -462,14 +462,14 @@ export default function HardeningPage() {
                           ))}
                       </div>
                     </th>
-                    <th className="py-2.5 px-2 text-center font-medium">NX</th>
-                    <th className="py-2.5 px-2 text-center font-medium">Canary</th>
-                    <th className="py-2.5 px-2 text-center font-medium">PIE</th>
-                    <th className="py-2.5 px-2 text-center font-medium">RELRO</th>
-                    <th className="py-2.5 px-2 text-center font-medium">Fortify</th>
-                    <th className="py-2.5 px-2 text-center font-medium">Symbols</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 text-center font-medium">NX</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 text-center font-medium">Canary</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 text-center font-medium">PIE</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 text-center font-medium">RELRO</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 text-center font-medium">Fortify</th>
+                    <th className="py-2.5 px-1.5 2xl:px-2.5 text-center font-medium">Symbols</th>
                     <th
-                      className="py-2.5 px-2.5 text-right font-medium cursor-pointer hover:text-foreground select-none"
+                      className="py-2.5 px-2 2xl:px-3 text-right font-medium cursor-pointer hover:text-foreground select-none"
                       onClick={() => handleSort('score')}
                     >
                       <div className="inline-flex items-center justify-end gap-1">
@@ -485,7 +485,7 @@ export default function HardeningPage() {
                         )}
                       </div>
                     </th>
-                    <th className="py-2.5 pl-2 pr-4 text-right font-medium">Action</th>
+                    <th className="py-2.5 pl-1.5 pr-4 text-right font-medium">Action</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/70">
@@ -535,8 +535,8 @@ export default function HardeningPage() {
                           className="transition-colors duration-100 hover:bg-[var(--cui-tint)]/55"
                         >
                           {/* Path */}
-                          <td className="py-2.5 pl-4 pr-2 font-mono max-w-[200px] xl:max-w-[360px] 2xl:max-w-[480px] truncate" title={b.path}>
-                            <div className="flex items-center gap-1.5 min-w-0">
+                          <td className="py-2.5 pl-4 pr-2 font-mono" title={b.path}>
+                            <div className="flex max-w-[180px] 2xl:max-w-[440px] items-center gap-1.5 overflow-hidden">
                               {b.binary_type === 'executable' ? (
                                 <Binary className="h-3.5 w-3.5 shrink-0 text-[var(--cui-text-tertiary)]" />
                               ) : (
@@ -547,22 +547,22 @@ export default function HardeningPage() {
                           </td>
 
                           {/* Type */}
-                          <td className="py-2.5 px-2 whitespace-nowrap text-muted-foreground">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 whitespace-nowrap text-muted-foreground">
                             {b.binary_type === 'executable' ? 'Exec' : 'Lib'}
                           </td>
 
                           {/* Arch */}
-                          <td className="py-2.5 px-2 whitespace-nowrap text-muted-foreground">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 whitespace-nowrap text-muted-foreground">
                             {b.architecture} ({b.bits}b)
                           </td>
 
                           {/* Size */}
-                          <td className="py-2.5 px-2 whitespace-nowrap font-mono text-muted-foreground tabular-nums">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 whitespace-nowrap font-mono text-muted-foreground tabular-nums">
                             {formatFileSize(b.size)}
                           </td>
 
                           {/* NX */}
-                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 text-center whitespace-nowrap">
                             <span
                               className={
                                 b.nx
@@ -575,7 +575,7 @@ export default function HardeningPage() {
                           </td>
 
                           {/* Canary */}
-                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 text-center whitespace-nowrap">
                             <span
                               className={
                                 b.canary
@@ -588,19 +588,19 @@ export default function HardeningPage() {
                           </td>
 
                           {/* PIE */}
-                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 text-center whitespace-nowrap">
                             <span className={pieTone}>{b.pie_status}</span>
                           </td>
 
                           {/* RELRO */}
-                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 text-center whitespace-nowrap">
                             <span className={relroTone}>
                               {b.relro === 'full' ? 'Full' : b.relro === 'partial' ? 'Partial' : 'None'}
                             </span>
                           </td>
 
                           {/* Fortify */}
-                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 text-center whitespace-nowrap">
                             <span
                               className={
                                 b.fortify
@@ -613,7 +613,7 @@ export default function HardeningPage() {
                           </td>
 
                           {/* Symbols / Stripped */}
-                          <td className="py-2.5 px-2 text-center whitespace-nowrap">
+                          <td className="py-2.5 px-1.5 2xl:px-2.5 text-center whitespace-nowrap">
                             <span
                               className={
                                 b.stripped
@@ -626,7 +626,7 @@ export default function HardeningPage() {
                           </td>
 
                           {/* Score */}
-                          <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                          <td className="py-2.5 px-2 2xl:px-3 text-right whitespace-nowrap">
                             <span className="inline-flex items-center justify-end gap-1.5 font-mono font-medium tabular-nums text-foreground">
                               <span className={`h-1.5 w-1.5 rounded-full ${scoreDot(b.score)}`} />
                               {b.score.toFixed(1)}
@@ -634,14 +634,14 @@ export default function HardeningPage() {
                           </td>
 
                           {/* Actions */}
-                          <td className="py-2.5 pl-2 pr-4 text-right whitespace-nowrap">
+                          <td className="py-2.5 pl-1.5 pr-4 text-right whitespace-nowrap">
                             <Link
                               to={`/projects/${projectId}/explore?path=${encodeURIComponent(b.path)}`}
                               title="Inspect in File Explorer"
-                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground"
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] 2xl:text-xs font-medium text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground"
                             >
                               <ExternalLink className="h-3 w-3" />
-                              Inspect
+                              <span className="hidden 2xl:inline">Inspect</span>
                             </Link>
                           </td>
                         </tr>
