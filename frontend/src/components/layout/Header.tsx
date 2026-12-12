@@ -80,7 +80,7 @@ export default function Header() {
           <Link
             to={`/projects/${activeProject.id}`}
             title={activeProject.name}
-            className="hidden shrink-0 items-center gap-1.5 rounded-md border border-border bg-[var(--cui-base-0)] px-2.5 py-1 font-mono text-xs text-muted-foreground transition-colors duration-100 hover:border-white/15 hover:text-foreground xl:inline-flex"
+            className="hidden shrink-0 items-center gap-1.5 rounded-md border border-border bg-[var(--cui-base-0)] px-2.5 py-1 font-mono text-xs text-muted-foreground transition-colors duration-100 hover:border-white/15 hover:text-foreground 2xl:inline-flex"
           >
             <span className="h-1.5 w-1.5 rounded-full bg-[var(--cui-accent)]" />
             <span className="max-w-[160px] truncate">{activeProject.name}</span>
