@@ -297,7 +297,6 @@ export function RouteSkeleton({
   }
   if (
     pathname.includes('/explore') ||
-    pathname.includes('/findings') ||
     pathname.includes('/emulation') ||
     pathname.includes('/fuzzing') ||
     pathname.includes('/hardware')

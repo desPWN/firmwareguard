@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Download, Loader2, ChevronDown, FileText, FileDown } from 'lucide-react'
+import { Download, RefreshCw, ChevronDown, FileText, FileDown } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -45,23 +45,23 @@ export default function ReportExport({ projectId }: ReportExportProps) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" disabled={exporting}>
+        <Button type="button" variant="outline" size="sm" disabled={exporting}>
           {exporting ? (
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
           ) : (
-            <Download className="mr-2 h-4 w-4" />
+            <Download className="h-3.5 w-3.5" />
           )}
-          Export Report
-          <ChevronDown className="ml-1 h-3 w-3" />
+          Export report
+          <ChevronDown className="h-3 w-3 text-muted-foreground" />
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        {(Object.entries(FORMAT_CONFIG) as [ExportFormat, typeof FORMAT_CONFIG[ExportFormat]][]).map(
+        {(Object.entries(FORMAT_CONFIG) as [ExportFormat, (typeof FORMAT_CONFIG)[ExportFormat]][]).map(
           ([format, config]) => {
             const Icon = config.icon
             return (
               <DropdownMenuItem key={format} onClick={() => handleExport(format)}>
-                <Icon className="mr-2 h-4 w-4" />
+                <Icon className="h-3.5 w-3.5" />
                 {config.label}
               </DropdownMenuItem>
             )
