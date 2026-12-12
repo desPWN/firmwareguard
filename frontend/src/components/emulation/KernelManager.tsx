@@ -2,15 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   Upload,
   Trash2,
-  Loader2,
   ChevronDown,
   ChevronUp,
   HardDrive,
   AlertCircle,
 } from 'lucide-react'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
+import { PixelLoader } from '@/components/ui/coderabbit-loader'
 import { listKernels, uploadKernel, deleteKernel } from '@/api/kernels'
 import type { KernelInfo } from '@/types'
 
@@ -35,13 +35,11 @@ export default function KernelManager({
   onKernelSelect,
   selectedKernel,
 }: KernelManagerProps) {
-
   const [kernels, setKernels] = useState<KernelInfo[]>([])
   const [loading, setLoading] = useState(true)
   const [showUpload, setShowUpload] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  // Upload form state
   const [uploadName, setUploadName] = useState('')
   const [uploadArch, setUploadArch] = useState(firmwareArchitecture || 'arm')
   const [uploadDesc, setUploadDesc] = useState('')
@@ -66,14 +64,12 @@ export default function KernelManager({
     fetchKernels()
   }, [fetchKernels])
 
-  // Update upload arch when firmware arch changes
   useEffect(() => {
     if (firmwareArchitecture) {
       setUploadArch(firmwareArchitecture)
     }
   }, [firmwareArchitecture])
 
-  // Filter kernels matching firmware architecture
   const matchingKernels = firmwareArchitecture
     ? kernels.filter((k) => k.architecture === firmwareArchitecture)
     : kernels
@@ -93,7 +89,6 @@ export default function KernelManager({
         uploadFile,
         (pct) => setUploadProgress(pct),
       )
-      // Reset form
       setUploadName('')
       setUploadDesc('')
       setUploadFile(null)
@@ -120,47 +115,60 @@ export default function KernelManager({
     }
   }
 
-  const handleFileDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault()
-    setDragActive(false)
-    const file = e.dataTransfer.files[0]
-    if (file) {
-      setUploadFile(file)
-      if (!uploadName.trim()) {
-        setUploadName(file.name)
+  const handleFileDrop = useCallback(
+    (e: React.DragEvent) => {
+      e.preventDefault()
+      setDragActive(false)
+      const file = e.dataTransfer.files[0]
+      if (file) {
+        setUploadFile(file)
+        if (!uploadName.trim()) {
+          setUploadName(file.name)
+        }
       }
-    }
-  }, [uploadName])
+    },
+    [uploadName],
+  )
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-        <Loader2 className="h-3 w-3 animate-spin" />
-        Loading kernels...
+      <div className="py-2">
+        <PixelLoader size="xs" label="Loading kernels." className="text-xs text-muted-foreground" />
       </div>
     )
   }
 
   return (
     <div className="space-y-3">
-      <label className="text-xs font-medium text-muted-foreground">Kernel</label>
+      <div className="flex items-center justify-between gap-2">
+        <label htmlFor="emulation-kernel-select" className="text-xs font-medium text-muted-foreground">
+          Kernel
+        </label>
+        <button
+          type="button"
+          onClick={() => setShowUpload((v) => !v)}
+          className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+        >
+          <Upload className="h-3 w-3" />
+          Upload kernel
+          {showUpload ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+        </button>
+      </div>
 
-      {/* Firmware-extracted kernel indicator — only warn when no pre-built QEMU kernel matches */}
       {firmwareKernelPath && matchingKernels.length === 0 && (
-        <div className="flex items-start gap-2 rounded-md bg-yellow-500/10 px-3 py-2 text-xs text-yellow-600 dark:text-yellow-400">
-          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <div>
-            Kernel detected in firmware, but it may not be compatible with QEMU machine types.
-            If system-mode emulation fails, upload a QEMU-compatible kernel below.
-          </div>
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200/90">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span>
+            Kernel found in firmware, though it may not match QEMU machine types. Upload a QEMU-compatible kernel if boot fails.
+          </span>
         </div>
       )}
 
-      {/* Kernel selector dropdown */}
       <select
+        id="emulation-kernel-select"
         value={selectedKernel || ''}
         onChange={(e) => onKernelSelect(e.target.value || null)}
-        className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
+        className="h-8 w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
         <option value="">
           {matchingKernels.length > 0
@@ -176,39 +184,35 @@ export default function KernelManager({
         ))}
       </select>
 
-      {/* Empty state — only show warning if no firmware kernel AND no uploaded kernels */}
       {matchingKernels.length === 0 && !firmwareKernelPath && (
-        <div className="flex items-start gap-2 rounded-md bg-yellow-500/10 px-3 py-2 text-xs text-yellow-600 dark:text-yellow-400">
-          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <div>
-            No kernels available{firmwareArchitecture ? ` for ${firmwareArchitecture}` : ''}.
-            System-mode emulation requires a pre-built Linux kernel. Upload one below.
-          </div>
+        <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-200/90">
+          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+          <span>
+            No pre-built kernels available{firmwareArchitecture ? ` for ${firmwareArchitecture}` : ''}. Upload one to boot system mode.
+          </span>
         </div>
       )}
 
-      {/* Kernel list for matched arch */}
       {matchingKernels.length > 0 && (
-        <div className="space-y-1">
+        <div className="overflow-hidden rounded-lg border border-border bg-[var(--cui-base-0)] divide-y divide-border/70">
           {matchingKernels.map((k) => (
             <div
               key={k.name}
-              className="flex items-center justify-between rounded border border-border px-2 py-1.5"
+              className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
             >
-              <div className="flex items-center gap-2 min-w-0">
-                <HardDrive className="h-3 w-3 shrink-0 text-muted-foreground" />
-                <span className="truncate text-xs font-mono">{k.name}</span>
-                <Badge variant="outline" className="text-[10px] shrink-0">
-                  {k.architecture}
-                </Badge>
-                <span className="text-[10px] text-muted-foreground shrink-0">
-                  {formatSize(k.file_size)}
+              <div className="flex min-w-0 items-center gap-2">
+                <HardDrive className="h-3.5 w-3.5 shrink-0 text-[var(--cui-text-tertiary)]" />
+                <span className="truncate font-mono text-foreground">{k.name}</span>
+                <span className="shrink-0 text-[11px] text-[var(--cui-text-tertiary)]">
+                  {k.architecture} · {formatSize(k.file_size)}
                 </span>
               </div>
               <button
+                type="button"
                 onClick={() => handleDelete(k.name)}
-                className="ml-2 shrink-0 text-muted-foreground hover:text-destructive"
+                className="shrink-0 rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-rose-400 cursor-pointer"
                 title="Delete kernel"
+                aria-label={`Delete kernel ${k.name}`}
               >
                 <Trash2 className="h-3 w-3" />
               </button>
@@ -217,40 +221,25 @@ export default function KernelManager({
         </div>
       )}
 
-      {/* Upload toggle */}
-      <button
-        onClick={() => setShowUpload(!showUpload)}
-        className="flex items-center gap-1 text-xs text-primary hover:underline"
-      >
-        <Upload className="h-3 w-3" />
-        Upload Kernel
-        {showUpload ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-      </button>
-
-      {/* Upload form */}
       {showUpload && (
-        <div className="space-y-3 rounded-md border border-border p-3">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              Name *
-            </label>
-            <input
+        <div className="space-y-3 rounded-lg border border-border bg-[var(--cui-base-0)] p-3.5">
+          <div className="space-y-1">
+            <label className="block text-xs text-muted-foreground">Name</label>
+            <Input
               type="text"
               value={uploadName}
               onChange={(e) => setUploadName(e.target.value)}
               placeholder="vmlinux-arm-versatile"
-              className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
+              className="h-8 bg-card text-xs"
             />
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              Architecture *
-            </label>
+          <div className="space-y-1">
+            <label className="block text-xs text-muted-foreground">Architecture</label>
             <select
               value={uploadArch}
               onChange={(e) => setUploadArch(e.target.value)}
-              className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
+              className="h-8 w-full rounded-lg border border-border bg-card px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               {SUPPORTED_ARCHITECTURES.map((arch) => (
                 <option key={arch} value={arch}>
@@ -260,31 +249,31 @@ export default function KernelManager({
             </select>
           </div>
 
-          <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
-              Description
-            </label>
+          <div className="space-y-1">
+            <label className="block text-xs text-muted-foreground">Description</label>
             <textarea
               value={uploadDesc}
               onChange={(e) => setUploadDesc(e.target.value)}
               placeholder="Linux 5.10 for ARM versatile-pb"
               rows={2}
-              className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none resize-none"
+              className="w-full resize-none rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
           </div>
 
-          {/* File drop zone */}
           <div
             onDrop={handleFileDrop}
-            onDragOver={(e) => { e.preventDefault(); setDragActive(true) }}
+            onDragOver={(e) => {
+              e.preventDefault()
+              setDragActive(true)
+            }}
             onDragLeave={() => setDragActive(false)}
             onClick={() => fileInputRef.current?.click()}
-            className={`cursor-pointer rounded-md border-2 border-dashed p-4 text-center text-xs transition-colors ${
+            className={`cursor-pointer rounded-lg border border-dashed p-3.5 text-center text-xs transition-colors ${
               dragActive
-                ? 'border-primary bg-primary/5 text-primary'
+                ? 'border-[var(--cui-accent)] bg-[var(--cui-accent-subtle)] text-foreground'
                 : uploadFile
-                  ? 'border-green-500/50 bg-green-500/5 text-green-600'
-                  : 'border-border text-muted-foreground hover:border-primary/50'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : 'border-border text-muted-foreground hover:border-[var(--cui-border-strong)] hover:text-foreground'
             }`}
           >
             <input
@@ -300,42 +289,36 @@ export default function KernelManager({
               }}
             />
             {uploadFile ? (
-              <div>
-                <HardDrive className="mx-auto mb-1 h-5 w-5" />
-                <p className="font-medium">{uploadFile.name}</p>
-                <p className="text-muted-foreground">{formatSize(uploadFile.size)}</p>
+              <div className="space-y-0.5">
+                <p className="font-medium text-foreground">{uploadFile.name}</p>
+                <p className="text-[11px] text-muted-foreground">{formatSize(uploadFile.size)}</p>
               </div>
             ) : (
-              <div>
-                <Upload className="mx-auto mb-1 h-5 w-5" />
-                <p>Drop kernel file here or click to browse</p>
+              <div className="flex flex-col items-center gap-1">
+                <Upload className="h-4 w-4 text-muted-foreground" />
+                <span>Drop kernel file or click to browse</span>
               </div>
             )}
           </div>
 
-          {uploading && (
-            <Progress value={uploadProgress} className="h-1.5" />
-          )}
+          {uploading && <Progress value={uploadProgress} className="h-1.5" />}
 
           {error && (
-            <div className="flex items-start gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            <div className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300">
               <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-              {error}
+              <span>{error}</span>
             </div>
           )}
 
           <Button
+            type="button"
             onClick={handleUpload}
             disabled={uploading || !uploadFile || !uploadName.trim()}
             size="sm"
             className="w-full"
           >
-            {uploading ? (
-              <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Upload className="mr-1.5 h-3.5 w-3.5" />
-            )}
-            {uploading ? 'Uploading...' : 'Upload Kernel'}
+            <Upload className="h-3.5 w-3.5" />
+            {uploading ? 'Uploading...' : 'Upload kernel'}
           </Button>
         </div>
       )}

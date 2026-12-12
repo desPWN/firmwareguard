@@ -4,23 +4,24 @@ import {
   Bug,
   Play,
   Square,
-  Loader2,
   RefreshCw,
   AlertCircle,
-  AlertTriangle,
   ShieldAlert,
   Search,
-  Clock,
-  Zap,
   Target,
-  BarChart3,
   ChevronDown,
   ChevronUp,
   FileText,
+  X,
 } from 'lucide-react'
-import { SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
-import { Badge } from '@/components/ui/badge'
+import {
+  DotMatrixEmpty,
+  PixelLoader,
+  SplitWorkbenchSkeleton,
+} from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Switch } from '@/components/ui/switch'
 import { formatDate } from '@/utils/format'
 import {
   analyzeTarget,
@@ -46,19 +47,19 @@ import type {
   Severity,
 } from '@/types'
 
-const STATUS_CONFIG: Record<FuzzingStatus, { label: string; className: string }> = {
-  created: { label: 'CREATED', className: 'bg-zinc-800/70 text-zinc-400 border border-zinc-700' },
-  running: { label: 'RUNNING', className: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/40' },
-  stopped: { label: 'STOPPED', className: 'bg-zinc-800/70 text-zinc-400 border border-zinc-700' },
-  completed: { label: 'COMPLETED', className: 'bg-sky-500/15 text-sky-400 border border-sky-500/40' },
-  error: { label: 'ERROR', className: 'bg-red-500/15 text-red-400 border border-red-500/40' },
+const STATUS_META: Record<FuzzingStatus, { label: string; dot: string; text: string }> = {
+  created: { label: 'Created', dot: 'bg-[#52565e]', text: 'text-muted-foreground' },
+  running: { label: 'Running', dot: 'bg-emerald-400/90', text: 'text-emerald-400' },
+  stopped: { label: 'Stopped', dot: 'bg-[#52565e]', text: 'text-muted-foreground' },
+  completed: { label: 'Completed', dot: 'bg-sky-400/85', text: 'text-sky-300' },
+  error: { label: 'Error', dot: 'bg-rose-400/90', text: 'text-rose-300' },
 }
 
-const EXPLOIT_CONFIG: Record<CrashExploitability, { label: string; className: string }> = {
-  exploitable: { label: 'EXPLOITABLE', className: 'bg-red-500/15 text-red-400 border border-red-500/40' },
-  probably_exploitable: { label: 'PROB. EXPLOITABLE', className: 'bg-amber-500/15 text-amber-400 border border-amber-500/40' },
-  probably_not: { label: 'PROB. NOT', className: 'bg-yellow-500/15 text-yellow-400 border border-yellow-500/40' },
-  unknown: { label: 'UNKNOWN', className: 'bg-zinc-800/70 text-zinc-400 border border-zinc-700' },
+const EXPLOIT_META: Record<CrashExploitability, { label: string; dot: string; text: string }> = {
+  exploitable: { label: 'Exploitable', dot: 'bg-rose-400/90', text: 'text-rose-300' },
+  probably_exploitable: { label: 'Prob. exploitable', dot: 'bg-[var(--cui-accent)]', text: 'text-orange-300' },
+  probably_not: { label: 'Prob. not', dot: 'bg-amber-400/85', text: 'text-amber-200' },
+  unknown: { label: 'Unknown', dot: 'bg-[#52565e]', text: 'text-muted-foreground' },
 }
 
 export default function FuzzingPage() {
@@ -91,7 +92,7 @@ export default function FuzzingPage() {
   const [crashes, setCrashes] = useState<FuzzingCrash[]>([])
   const [crashesLoading, setCrashesLoading] = useState(false)
 
-  const selectedCampaign = campaigns.find((c) => c.id === selectedId)
+  const selectedCampaign = campaigns.find((c) => c.id === selectedId) ?? null
 
   const loadCampaigns = useCallback(async () => {
     if (!projectId) return
@@ -99,23 +100,22 @@ export default function FuzzingPage() {
       const data = await listCampaigns(projectId)
       setCampaigns(data)
 
-      // Auto-select running campaign
-      const running = data.find((c) => c.status === 'running')
-      if (running && !selectedId) {
-        setSelectedId(running.id)
-      }
+      setSelectedId((prev) => {
+        if (prev && data.some((c) => c.id === prev)) return prev
+        const running = data.find((c) => c.status === 'running')
+        return running?.id ?? data[0]?.id ?? null
+      })
     } catch {
       // ignore
     } finally {
       setLoading(false)
     }
-  }, [projectId, selectedId])
+  }, [projectId])
 
   useEffect(() => {
     loadCampaigns()
   }, [loadCampaigns])
 
-  // Poll for updates while a campaign is running
   useEffect(() => {
     if (!projectId) return
     const hasRunning = campaigns.some((c) => c.status === 'running')
@@ -123,21 +123,21 @@ export default function FuzzingPage() {
 
     const interval = setInterval(async () => {
       await loadCampaigns()
-      // Refresh selected campaign's crashes
       if (selectedId) {
         const running = campaigns.find((c) => c.id === selectedId && c.status === 'running')
         if (running) {
           try {
             const crashData = await listCrashes(projectId, selectedId)
             setCrashes(crashData)
-          } catch { /* ignore */ }
+          } catch {
+            // ignore
+          }
         }
       }
     }, 5000)
     return () => clearInterval(interval)
   }, [projectId, campaigns, selectedId, loadCampaigns])
 
-  // Load crashes when selected campaign changes
   useEffect(() => {
     if (!projectId || !selectedId) {
       setCrashes([])
@@ -221,7 +221,6 @@ export default function FuzzingPage() {
         arguments: arguments_.trim() || undefined,
         desock,
       })
-      // Auto-start
       const started = await startCampaign(projectId, campaign.id)
       setSelectedId(started.id)
       await loadCampaigns()
@@ -261,7 +260,9 @@ export default function FuzzingPage() {
     try {
       await stopCampaign(projectId, campaignId)
       await loadCampaigns()
-    } catch { /* ignore */ }
+    } catch {
+      // ignore
+    }
   }
 
   const handleTriage = async (crashId: string) => {
@@ -270,29 +271,39 @@ export default function FuzzingPage() {
     try {
       const result = await triageCrash(projectId, selectedId, crashId)
       setCrashes((prev) => prev.map((c) => (c.id === result.id ? result : c)))
-    } catch { /* ignore */ }
-    finally {
+    } catch {
+      // ignore
+    } finally {
       setTriagingId(null)
     }
   }
 
   if (loading) {
-    return <SplitWorkbenchSkeleton label="Loading fuzzing campaigns." />
+    return <SplitWorkbenchSkeleton fullBleed={false} label="Loading fuzzing campaigns." />
   }
 
+  const runningCount = campaigns.filter((c) => c.status === 'running').length
+  const totalCrashes = campaigns.reduce((sum, c) => sum + (c.crashes_count || 0), 0)
+
   return (
-    <div className="-m-6 flex h-[calc(100vh-4rem-2px)] flex-col">
+    <div className="w-full space-y-5">
       {/* Header */}
-      <div className="border-b border-border px-6 py-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight">
-              Automated Fuzzing
-            </h1>
-            <p className="text-sm text-muted-foreground">
-              AFL++ QEMU-mode fuzzing for cross-architecture firmware binaries
-            </p>
-          </div>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Automated fuzzing
+          </h1>
+          <p className="text-xs text-muted-foreground">
+            AFL++ QEMU-mode fuzzing for cross-architecture firmware binaries
+            {campaigns.length > 0
+              ? ` · ${campaigns.length} ${campaigns.length === 1 ? 'campaign' : 'campaigns'}`
+              : ''}
+            {runningCount > 0 ? ` · ${runningCount} running` : ''}
+            {totalCrashes > 0 ? ` · ${totalCrashes} crashes` : ''}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
           <Button type="button" variant="outline" size="sm" onClick={loadCampaigns}>
             <RefreshCw className="h-3.5 w-3.5" />
             Refresh
@@ -300,210 +311,308 @@ export default function FuzzingPage() {
         </div>
       </div>
 
-      <div className="flex flex-1 overflow-hidden">
-        {/* Left panel — controls + campaign list */}
-        <div className="w-96 shrink-0 overflow-y-auto border-r border-border p-4 space-y-6">
-          {/* New Campaign */}
-          <div className="space-y-4">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-              New Campaign
-            </h2>
+      {/* Main 12-Column Workbench Grid */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
+        {/* Left Column: Campaign Builder + Campaign List */}
+        <div className="space-y-5 lg:col-span-4">
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-foreground">New campaign</h2>
+              {binaryPath.trim() && (
+                <button
+                  type="button"
+                  onClick={() => void handleAnalyze()}
+                  disabled={analyzing}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--cui-accent)] transition-opacity hover:opacity-80 disabled:opacity-50 cursor-pointer"
+                >
+                  <Target className="h-3.5 w-3.5" />
+                  {analyzing ? 'Analyzing...' : 'Analyze target'}
+                </button>
+              )}
+            </div>
 
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="block text-xs font-medium text-muted-foreground">
-                  Binary Path *
+            <div className="space-y-4 p-5">
+              {/* Binary Path + Executable Picker */}
+              <div className="space-y-1.5">
+                <label htmlFor="fuzz-binary-path" className="block text-xs font-medium text-muted-foreground">
+                  Binary path
                 </label>
-                {binaryPath.trim() && (
-                  <button
+                <div className="flex gap-2">
+                  <Input
+                    id="fuzz-binary-path"
+                    type="text"
+                    value={binaryPath}
+                    onChange={(e) => setBinaryPath(e.target.value)}
+                    placeholder="/usr/sbin/httpd"
+                    className="h-8 flex-1 bg-[var(--cui-base-0)] font-mono text-xs"
+                  />
+                  <Button
                     type="button"
-                    onClick={() => handleAnalyze()}
-                    disabled={analyzing}
-                    className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline disabled:opacity-50"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleTogglePicker}
+                    title="Browse unpacked ELF executables"
+                    aria-label="Browse unpacked ELF executables"
                   >
-                    {analyzing ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
+                    <Search className="h-3.5 w-3.5" />
+                    Browse
+                  </Button>
+                </div>
+
+                {pickerOpen && (
+                  <div className="space-y-2 rounded-lg border border-border bg-[var(--cui-base-0)] p-2.5">
+                    <div className="relative">
+                      <Input
+                        type="text"
+                        value={pickerFilter}
+                        onChange={(e) => setPickerFilter(e.target.value)}
+                        placeholder="Filter executables (e.g. httpd, busybox)..."
+                        autoFocus
+                        className="h-7 bg-card pr-7 font-mono text-xs"
+                      />
+                      {pickerFilter && (
+                        <button
+                          type="button"
+                          onClick={() => setPickerFilter('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                    {binariesLoading ? (
+                      <div className="flex justify-center py-4">
+                        <PixelLoader
+                          size="xs"
+                          label="Scanning executables."
+                          className="text-xs text-muted-foreground"
+                        />
+                      </div>
+                    ) : filteredBinaries.length === 0 ? (
+                      <div className="py-3 text-center text-xs text-muted-foreground">
+                        No matching ELF executables found
+                      </div>
                     ) : (
-                      <Target className="h-3 w-3" />
+                      <div className="max-h-48 overflow-y-auto divide-y divide-border/60 rounded-md border border-border bg-card">
+                        {filteredBinaries.map((b) => (
+                          <button
+                            key={b.path}
+                            type="button"
+                            onClick={() => handlePickBinary(b.path)}
+                            className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--cui-tint)] cursor-pointer"
+                          >
+                            <span className="truncate font-mono text-xs text-foreground">
+                              {b.path}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-[var(--cui-text-tertiary)]">
+                              {b.architecture}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
                     )}
-                    {analyzing ? 'Analyzing...' : 'Analyze Target'}
-                  </button>
+                  </div>
                 )}
               </div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={binaryPath}
-                  onChange={(e) => setBinaryPath(e.target.value)}
-                  placeholder="/usr/sbin/httpd"
-                  className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono focus:border-primary focus:outline-none"
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleTogglePicker}
-                  title="Browse unpacked ELF executables"
-                  aria-label="Browse unpacked ELF executables"
-                >
-                  {binariesLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Search className="h-3.5 w-3.5" />
-                  )}
-                </Button>
-              </div>
 
-              {pickerOpen && (
-                <div className="rounded-md border border-border bg-card p-2 space-y-2">
-                  <input
-                    type="text"
-                    value={pickerFilter}
-                    onChange={(e) => setPickerFilter(e.target.value)}
-                    placeholder="Filter executables (e.g. httpd, busybox)..."
-                    autoFocus
-                    className="w-full rounded border border-border bg-background px-2.5 py-1 text-xs font-mono focus:border-primary focus:outline-none"
+              {/* Target analysis summary */}
+              {analyzing && (
+                <div className="rounded-lg border border-border bg-[var(--cui-base-0)] px-3.5 py-3">
+                  <PixelLoader
+                    size="xs"
+                    label="Analyzing target inputs and sinks."
+                    className="text-xs text-muted-foreground"
                   />
-                  {binariesLoading ? (
-                    <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      Scanning firmware executables...
-                    </div>
-                  ) : filteredBinaries.length === 0 ? (
-                    <div className="py-3 text-center text-xs text-muted-foreground">
-                      No matching ELF executables found
-                    </div>
-                  ) : (
-                    <div className="max-h-48 overflow-y-auto divide-y divide-border/50">
-                      {filteredBinaries.map((b) => (
-                        <button
-                          key={b.path}
-                          type="button"
-                          onClick={() => handlePickBinary(b.path)}
-                          className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left hover:bg-secondary/60 transition-colors"
-                        >
-                          <span className="truncate font-mono text-xs text-foreground">
-                            {b.path}
-                          </span>
-                          <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                            {b.architecture}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  )}
                 </div>
               )}
-            </div>
 
-            {/* Analysis result */}
-            {analysis && (
-              <TargetAnalysisCard analysis={analysis} />
-            )}
+              {analysis && !analyzing && <TargetAnalysisCard analysis={analysis} />}
 
-            <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                Arguments
-              </label>
-              <input
-                type="text"
-                value={arguments_}
-                onChange={(e) => setArguments(e.target.value)}
-                placeholder="@@ for file input (leave empty for stdin)"
-                className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono focus:border-primary focus:outline-none"
-              />
-            </div>
-
-            <label className="flex items-start gap-2.5 rounded-md border border-border px-3 py-2 cursor-pointer hover:border-border/80">
-              <input
-                type="checkbox"
-                checked={desock}
-                onChange={(e) => setDesock(e.target.checked)}
-                className="mt-0.5 rounded border-border"
-              />
-              <span className="text-xs leading-snug">
-                <span className="font-medium text-foreground">Enable desocketing (LD_PRELOAD)</span>
-                <span className="block text-muted-foreground">
-                  Redirect socket accept/recv to stdin for network daemons
-                </span>
-              </span>
-            </label>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                  Timeout (ms)
+              {/* Arguments */}
+              <div className="space-y-1.5">
+                <label htmlFor="fuzz-args" className="block text-xs font-medium text-muted-foreground">
+                  Arguments
                 </label>
-                <input
-                  type="number"
-                  value={timeoutPerExec}
-                  onChange={(e) => setTimeoutPerExec(parseInt(e.target.value) || 1000)}
-                  min={100}
-                  max={30000}
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
+                <Input
+                  id="fuzz-args"
+                  type="text"
+                  value={arguments_}
+                  onChange={(e) => setArguments(e.target.value)}
+                  placeholder="@@ for file input, blank for stdin"
+                  className="h-8 bg-[var(--cui-base-0)] font-mono text-xs"
                 />
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                  Memory (MB)
-                </label>
-                <input
-                  type="number"
-                  value={memoryLimit}
-                  onChange={(e) => setMemoryLimit(parseInt(e.target.value) || 256)}
-                  min={64}
-                  max={1024}
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
+
+              {/* Desocketing Switch Row */}
+              <div className="flex items-center justify-between gap-3 border-y border-border/70 py-3">
+                <div className="min-w-0 space-y-0.5">
+                  <label
+                    htmlFor="fuzz-desock-switch"
+                    className="block text-xs font-medium text-foreground cursor-pointer"
+                  >
+                    Desocketing (LD_PRELOAD)
+                  </label>
+                  <p className="text-[11px] text-[var(--cui-text-tertiary)]">
+                    Redirect socket accept/recv to stdin for network daemons
+                  </p>
+                </div>
+                <Switch
+                  id="fuzz-desock-switch"
+                  checked={desock}
+                  onCheckedChange={setDesock}
                 />
               </div>
-            </div>
 
-            {error && (
-              <div className="flex items-start gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                {error}
+              {/* Timeout & Memory Limits */}
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="fuzz-timeout" className="block text-xs font-medium text-muted-foreground">
+                    Timeout (ms)
+                  </label>
+                  <Input
+                    id="fuzz-timeout"
+                    type="number"
+                    value={timeoutPerExec}
+                    onChange={(e) => setTimeoutPerExec(parseInt(e.target.value) || 1000)}
+                    min={100}
+                    max={30000}
+                    className="h-8 bg-[var(--cui-base-0)] font-mono text-xs"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label htmlFor="fuzz-memory" className="block text-xs font-medium text-muted-foreground">
+                    Memory (MB)
+                  </label>
+                  <Input
+                    id="fuzz-memory"
+                    type="number"
+                    value={memoryLimit}
+                    onChange={(e) => setMemoryLimit(parseInt(e.target.value) || 256)}
+                    min={64}
+                    max={1024}
+                    className="h-8 bg-[var(--cui-base-0)] font-mono text-xs"
+                  />
+                </div>
               </div>
-            )}
 
-            <Button
-              onClick={handleCreate}
-              disabled={creating || !binaryPath.trim()}
-              className="w-full"
-            >
-              {creating ? (
-                <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-              ) : (
-                <Bug className="mr-1.5 h-4 w-4" />
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{error}</span>
+                </div>
               )}
-              {creating ? 'Starting...' : 'Create & Start Campaign'}
-            </Button>
-          </div>
 
-          {/* Campaign list */}
-          <div className="space-y-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-              Campaigns ({campaigns.length})
-            </h2>
+              <Button
+                type="button"
+                onClick={handleCreate}
+                disabled={creating || !binaryPath.trim()}
+                className="w-full"
+              >
+                <Bug className="h-3.5 w-3.5" />
+                {creating ? 'Starting campaign...' : 'Create & start campaign'}
+              </Button>
+            </div>
+          </section>
 
-            {campaigns.length === 0 && (
-              <p className="text-xs text-muted-foreground/60">No fuzzing campaigns yet</p>
+          {/* Campaigns List Card */}
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-foreground">Campaigns</h2>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {campaigns.length}
+              </span>
+            </div>
+
+            {campaigns.length === 0 ? (
+              <div className="px-5 py-6 text-center text-xs text-muted-foreground">
+                No campaigns created yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70">
+                {campaigns.map((campaign) => {
+                  const meta = STATUS_META[campaign.status] ?? STATUS_META.created
+                  const isSelected = selectedId === campaign.id
+                  return (
+                    <div
+                      key={campaign.id}
+                      onClick={() => setSelectedId(campaign.id)}
+                      className={`px-5 py-3.5 transition-colors duration-100 cursor-pointer ${
+                        isSelected ? 'bg-[var(--cui-tint)]' : 'hover:bg-[var(--cui-tint)]/55'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
+                          <span className="truncate font-mono text-xs font-medium text-foreground">
+                            {campaign.binary_path}
+                          </span>
+                        </div>
+                        <div onClick={(e) => e.stopPropagation()} className="shrink-0">
+                          {campaign.status === 'running' ? (
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="xs"
+                              onClick={() => void handleStop(campaign.id)}
+                            >
+                              <Square className="h-2.5 w-2.5" />
+                              Stop
+                            </Button>
+                          ) : campaign.status === 'created' || campaign.status === 'stopped' ? (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              onClick={() => void handleStartExisting(campaign.id)}
+                            >
+                              <Play className="h-2.5 w-2.5" />
+                              Start
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--cui-text-tertiary)]">
+                        <span className={meta.text}>{meta.label}</span>
+                        <span>·</span>
+                        <span>{formatDate(campaign.created_at)}</span>
+                        {campaign.stats && typeof campaign.stats.execs_per_sec === 'number' && (
+                          <>
+                            <span>·</span>
+                            <span className="tabular-nums text-muted-foreground">
+                              {campaign.stats.execs_per_sec.toFixed(1)}/s
+                            </span>
+                          </>
+                        )}
+                        {campaign.crashes_count > 0 && (
+                          <>
+                            <span>·</span>
+                            <span className="font-medium text-rose-300">
+                              {campaign.crashes_count} crash
+                              {campaign.crashes_count !== 1 ? 'es' : ''}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      {campaign.error_message && (
+                        <p className="mt-1.5 truncate text-[11px] text-rose-300/90">
+                          {campaign.error_message}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
             )}
-
-            {campaigns.map((campaign) => (
-              <CampaignCard
-                key={campaign.id}
-                campaign={campaign}
-                isSelected={selectedId === campaign.id}
-                onSelect={() => setSelectedId(campaign.id)}
-                onStart={() => handleStartExisting(campaign.id)}
-                onStop={() => handleStop(campaign.id)}
-              />
-            ))}
-          </div>
+          </section>
         </div>
 
-        {/* Right panel — stats + crashes */}
-        <div className="flex-1 overflow-y-auto p-6">
+        {/* Right Column: Campaign Telemetry + Crashes (or Guided Empty State) */}
+        <div className="space-y-5 lg:col-span-8 min-w-0">
           {selectedCampaign ? (
             <CampaignDetail
               projectId={projectId!}
@@ -522,19 +631,47 @@ export default function FuzzingPage() {
                   setCampaigns((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
                   const crashData = await listCrashes(projectId, selectedId)
                   setCrashes(crashData)
-                } catch { /* ignore */ }
+                } catch {
+                  // ignore
+                }
               }}
             />
           ) : (
-            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              <div className="text-center">
-                <Bug className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-                <p>Select a campaign or start a new one</p>
-                <p className="mt-1 text-xs text-muted-foreground/60">
-                  Campaign stats and crash details will appear here
-                </p>
+            <section className="overflow-hidden rounded-xl border border-border bg-card">
+              <DotMatrixEmpty
+                icon={<Bug className="h-5 w-5" />}
+                title="No fuzzing campaign selected"
+                description="Pick an unpacked ELF executable on the left, analyze its dangerous sinks and input vectors, and launch an AFL++ QEMU campaign to discover memory-corruption crashes."
+                action={
+                  <Button type="button" variant="outline" size="sm" onClick={handleTogglePicker}>
+                    <Search className="h-3.5 w-3.5" />
+                    Browse firmware executables
+                  </Button>
+                }
+                className="rounded-none border-none py-16"
+              />
+
+              <div className="grid grid-cols-1 gap-px border-t border-border bg-border sm:grid-cols-3">
+                <div className="bg-[var(--cui-base-0)]/65 px-5 py-4 space-y-1">
+                  <p className="text-xs font-medium text-foreground">1. Pick ELF target</p>
+                  <p className="text-[11px] leading-relaxed text-[var(--cui-text-tertiary)]">
+                    Choose a parser or network daemon from unpacked executables.
+                  </p>
+                </div>
+                <div className="bg-[var(--cui-base-0)]/65 px-5 py-4 space-y-1">
+                  <p className="text-xs font-medium text-foreground">2. Analyze &amp; configure</p>
+                  <p className="text-[11px] leading-relaxed text-[var(--cui-text-tertiary)]">
+                    Auto-detect file (@@) vs socket inputs and enable LD_PRELOAD desocketing.
+                  </p>
+                </div>
+                <div className="bg-[var(--cui-base-0)]/65 px-5 py-4 space-y-1">
+                  <p className="text-xs font-medium text-foreground">3. Triage crashes</p>
+                  <p className="text-[11px] leading-relaxed text-[var(--cui-text-tertiary)]">
+                    Inspect stack traces, crash input hex dumps, and promote crashes to Findings.
+                  </p>
+                </div>
               </div>
-            </div>
+            </section>
           )}
         </div>
       </div>
@@ -546,40 +683,37 @@ export default function FuzzingPage() {
 
 function TargetAnalysisCard({ analysis }: { analysis: FuzzingTargetAnalysis }) {
   const score = analysis.fuzzing_score
-  const scoreColor =
-    score >= 60 ? 'text-green-500' : score >= 30 ? 'text-yellow-500' : 'text-red-500'
+  const barTone =
+    score >= 60 ? 'bg-emerald-400/80' : score >= 30 ? 'bg-amber-400/80' : 'bg-rose-400/80'
 
   return (
-    <div className="rounded-lg border border-border p-3 space-y-2">
-      <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-muted-foreground">Fuzzing Score</span>
-        <span className={`text-lg font-bold ${scoreColor}`}>{score}/100</span>
+    <div className="space-y-3 rounded-lg border border-border bg-[var(--cui-base-0)] p-3.5">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-muted-foreground">Target suitability</span>
+        <span className="font-mono text-sm font-semibold tabular-nums text-foreground">
+          {score} / 100
+        </span>
       </div>
 
-      <div className="h-1.5 rounded-full bg-muted">
-        <div
-          className={`h-full rounded-full ${
-            score >= 60 ? 'bg-green-500' : score >= 30 ? 'bg-yellow-500' : 'bg-red-500'
-          }`}
-          style={{ width: `${score}%` }}
-        />
+      <div className="h-1.5 overflow-hidden rounded-full bg-[var(--cui-tint)]">
+        <div className={`h-full rounded-full transition-[width] duration-200 ${barTone}`} style={{ width: `${score}%` }} />
       </div>
 
       <div className="grid grid-cols-2 gap-2 text-xs">
         <div>
-          <span className="text-muted-foreground">Strategy: </span>
-          <span className="font-medium">{analysis.recommended_strategy}</span>
+          <span className="text-[var(--cui-text-tertiary)]">Strategy: </span>
+          <span className="font-medium text-foreground">{analysis.recommended_strategy}</span>
         </div>
         <div>
-          <span className="text-muted-foreground">Functions: </span>
-          <span className="font-medium">{analysis.function_count}</span>
+          <span className="text-[var(--cui-text-tertiary)]">Functions: </span>
+          <span className="font-mono tabular-nums text-foreground">{analysis.function_count}</span>
         </div>
       </div>
 
       {analysis.dangerous_functions.length > 0 && (
         <div className="text-xs">
-          <span className="text-muted-foreground">Dangerous sinks: </span>
-          <span className="font-mono text-orange-500">
+          <span className="text-[var(--cui-text-tertiary)]">Sinks: </span>
+          <span className="font-mono text-orange-300/90 break-words">
             {analysis.dangerous_functions.join(', ')}
           </span>
         </div>
@@ -587,103 +721,10 @@ function TargetAnalysisCard({ analysis }: { analysis: FuzzingTargetAnalysis }) {
 
       {analysis.input_sources.length > 0 && (
         <div className="text-xs">
-          <span className="text-muted-foreground">Input functions: </span>
-          <span className="font-mono">{analysis.input_sources.join(', ')}</span>
-        </div>
-      )}
-    </div>
-  )
-}
-
-// ── Campaign Card ──
-
-function CampaignCard({
-  campaign,
-  isSelected,
-  onSelect,
-  onStart,
-  onStop,
-}: {
-  campaign: FuzzingCampaign
-  isSelected: boolean
-  onSelect: () => void
-  onStart: () => void
-  onStop: () => void
-}) {
-  const statusCfg = STATUS_CONFIG[campaign.status] || STATUS_CONFIG.created
-
-  return (
-    <div
-      className={`cursor-pointer rounded-lg border p-3 transition-colors ${
-        isSelected
-          ? 'border-primary/50 bg-primary/5'
-          : 'border-border hover:border-border/80'
-      }`}
-      onClick={onSelect}
-    >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Badge className={`text-[10px] ${statusCfg.className}`}>
-            {statusCfg.label}
-          </Badge>
-          {campaign.crashes_count > 0 && (
-            <Badge className="bg-red-500/10 text-red-500 text-[10px] border-red-500/30">
-              {campaign.crashes_count} crash{campaign.crashes_count !== 1 ? 'es' : ''}
-            </Badge>
-          )}
-        </div>
-        {campaign.status === 'running' ? (
-          <Button
-            variant="destructive"
-            size="sm"
-            className="h-6 text-[10px] px-2"
-            onClick={(e) => {
-              e.stopPropagation()
-              onStop()
-            }}
-          >
-            <Square className="mr-1 h-2.5 w-2.5" />
-            Stop
-          </Button>
-        ) : (campaign.status === 'created' || campaign.status === 'stopped') ? (
-          <Button
-            variant="outline"
-            size="sm"
-            className="h-6 text-[10px] px-2"
-            onClick={(e) => {
-              e.stopPropagation()
-              onStart()
-            }}
-          >
-            <Play className="mr-1 h-2.5 w-2.5" />
-            Start
-          </Button>
-        ) : null}
-      </div>
-
-      <p className="mt-1 truncate text-xs text-muted-foreground font-mono">
-        {campaign.binary_path}
-      </p>
-
-      <div className="mt-1 flex items-center gap-3 text-[10px] text-muted-foreground">
-        <span className="flex items-center gap-1">
-          <Clock className="h-3 w-3" />
-          {formatDate(campaign.created_at)}
-        </span>
-        {campaign.stats && (
-          <span className="flex items-center gap-1">
-            <Zap className="h-3 w-3" />
-            {typeof campaign.stats.execs_per_sec === 'number'
-              ? `${campaign.stats.execs_per_sec.toFixed(1)}/s`
-              : '—'}
+          <span className="text-[var(--cui-text-tertiary)]">Inputs: </span>
+          <span className="font-mono text-muted-foreground break-words">
+            {analysis.input_sources.join(', ')}
           </span>
-        )}
-      </div>
-
-      {campaign.error_message && (
-        <div className="mt-2 rounded-md bg-destructive/10 px-2 py-1 text-[10px] text-destructive">
-          <AlertCircle className="mr-1 inline h-3 w-3" />
-          {campaign.error_message.slice(0, 100)}
         </div>
       )}
     </div>
@@ -712,6 +753,7 @@ function CampaignDetail({
   onCrashUpdate: (crash: FuzzingCrash) => void
 }) {
   const stats = campaign.stats
+  const meta = STATUS_META[campaign.status] ?? STATUS_META.created
   const [expandedCrash, setExpandedCrash] = useState<string | null>(null)
   const [hexDumps, setHexDumps] = useState<Record<string, string | null>>({})
   const [hexLoading, setHexLoading] = useState<Record<string, boolean>>({})
@@ -736,7 +778,7 @@ function CampaignDetail({
       const text = await getCampaignLogs(projectId, campaign.id)
       setLogs(text)
     } catch {
-      setLogs('Failed to fetch AFL++ logs')
+      setLogs('Failed to fetch AFL++ logs.')
     } finally {
       setLogsLoading(false)
     }
@@ -768,7 +810,9 @@ function CampaignDetail({
           `- **Signal:** ${crash.signal || 'unknown'}`,
           `- **Exploitability:** ${crash.exploitability || 'not triaged'}`,
           crash.crash_size != null ? `- **Input size:** ${crash.crash_size} bytes` : '',
-        ].filter(Boolean).join('\n'),
+        ]
+          .filter(Boolean)
+          .join('\n'),
         evidence: crash.triage_output || crash.stack_trace || undefined,
         file_path: campaign.binary_path,
         source: 'fuzzing',
@@ -781,312 +825,322 @@ function CampaignDetail({
     }
   }
 
+  const statCells = stats
+    ? [
+        {
+          label: 'Execs / sec',
+          value: typeof stats.execs_per_sec === 'number' ? stats.execs_per_sec.toFixed(1) : '—',
+          dot: 'bg-[#52565e]',
+        },
+        {
+          label: 'Total execs',
+          value: typeof stats.total_execs === 'number' ? stats.total_execs.toLocaleString() : '—',
+          dot: 'bg-[#52565e]',
+        },
+        {
+          label: 'Corpus',
+          value: String(stats.corpus_count ?? 0),
+          dot: 'bg-[#52565e]',
+        },
+        {
+          label: 'Crashes',
+          value: String(stats.saved_crashes ?? 0),
+          dot: (stats.saved_crashes ?? 0) > 0 ? 'bg-rose-400/90' : 'bg-[#52565e]',
+        },
+        {
+          label: 'Hangs',
+          value: String(stats.saved_hangs ?? 0),
+          dot: (stats.saved_hangs ?? 0) > 0 ? 'bg-amber-400/85' : 'bg-[#52565e]',
+        },
+        {
+          label: 'Stability',
+          value: String(stats.stability ?? '—'),
+          dot: 'bg-[#52565e]',
+        },
+        {
+          label: 'Coverage',
+          value: String(stats.bitmap_cvg ?? '—'),
+          dot: 'bg-[#52565e]',
+        },
+        {
+          label: 'Run time',
+          value: formatDuration(Number(stats.run_time ?? 0)),
+          dot: 'bg-[#52565e]',
+        },
+      ]
+    : []
+
   return (
-    <div className="space-y-6">
-      {/* Campaign header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-base font-semibold">Campaign Details</h2>
-            <Badge className={`text-[10px] ${STATUS_CONFIG[campaign.status]?.className}`}>
-              {campaign.status}
-            </Badge>
-          </div>
-          <p className="mt-0.5 text-sm font-mono text-muted-foreground">{campaign.binary_path}</p>
-        </div>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={handleToggleLogs}>
-            <FileText className="mr-1.5 h-3.5 w-3.5" />
-            Logs
-            {showLogs ? <ChevronUp className="ml-1 h-3 w-3" /> : <ChevronDown className="ml-1 h-3 w-3" />}
-          </Button>
-          <Button variant="outline" size="sm" onClick={onRefresh}>
-            <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
-            Refresh
-          </Button>
-        </div>
-      </div>
-
-      {/* Full error message */}
-      {campaign.error_message && (
-        <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
-          <div className="flex items-start gap-2">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium">Campaign error</p>
-              <pre className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] opacity-90">
-                {campaign.error_message}
-              </pre>
+    <div className="space-y-5">
+      {/* Campaign Summary Card */}
+      <section className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-4">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h2 className="truncate font-mono text-sm font-semibold text-foreground">
+                {campaign.binary_path}
+              </h2>
+              <span className={`inline-flex items-center gap-1.5 text-xs font-medium ${meta.text}`}>
+                <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
+                {meta.label}
+              </span>
             </div>
+            <p className="text-xs text-[var(--cui-text-tertiary)]">
+              Created {formatDate(campaign.created_at)}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <Button type="button" variant="outline" size="sm" onClick={handleToggleLogs}>
+              <FileText className="h-3.5 w-3.5" />
+              Logs
+              {showLogs ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+            </Button>
+            <Button type="button" variant="outline" size="sm" onClick={onRefresh}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </Button>
           </div>
         </div>
-      )}
 
-      {/* Expandable AFL++ log viewer */}
-      {showLogs && (
-        <div className="rounded-md border border-border bg-[#0a0a0b] p-3">
-          <div className="mb-1.5 flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">AFL++ Log</span>
-            <button
-              type="button"
-              onClick={async () => {
-                setLogsLoading(true)
-                try {
-                  setLogs(await getCampaignLogs(projectId, campaign.id))
-                } finally {
-                  setLogsLoading(false)
-                }
-              }}
-              className="text-[11px] text-muted-foreground hover:text-foreground"
-            >
-              Reload
-            </button>
-          </div>
-          {logsLoading ? (
-            <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              Loading logs...
+        {/* Error banner */}
+        {campaign.error_message && (
+          <div className="border-t border-border px-5 py-3.5">
+            <div className="rounded-lg border border-destructive/35 bg-destructive/10 p-3.5 text-xs text-rose-300">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="font-medium">Campaign error</p>
+                  <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] text-rose-200/90">
+                    {campaign.error_message}
+                  </pre>
+                </div>
+              </div>
             </div>
-          ) : (
-            <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] text-zinc-300">
-              {logs || 'No logs available'}
-            </pre>
-          )}
-        </div>
-      )}
-
-      {/* Stats grid */}
-      {stats && (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <StatCard
-            icon={Zap}
-            label="Execs/sec"
-            value={typeof stats.execs_per_sec === 'number' ? stats.execs_per_sec.toFixed(1) : '—'}
-          />
-          <StatCard
-            icon={BarChart3}
-            label="Total Execs"
-            value={typeof stats.total_execs === 'number' ? stats.total_execs.toLocaleString() : '—'}
-          />
-          <StatCard
-            icon={Target}
-            label="Corpus"
-            value={String(stats.corpus_count ?? 0)}
-          />
-          <StatCard
-            icon={ShieldAlert}
-            label="Crashes"
-            value={String(stats.saved_crashes ?? 0)}
-            alert={(stats.saved_crashes ?? 0) > 0}
-          />
-          <StatCard
-            icon={AlertTriangle}
-            label="Hangs"
-            value={String(stats.saved_hangs ?? 0)}
-          />
-          <StatCard
-            label="Stability"
-            value={String(stats.stability ?? '—')}
-          />
-          <StatCard
-            label="Coverage"
-            value={String(stats.bitmap_cvg ?? '—')}
-          />
-          <StatCard
-            icon={Clock}
-            label="Run Time"
-            value={formatDuration(Number(stats.run_time ?? 0))}
-          />
-        </div>
-      )}
-
-      {!stats && campaign.status === 'running' && (
-        <div className="flex items-center gap-2 py-4 text-sm text-muted-foreground">
-          <Loader2 className="h-4 w-4 animate-spin" />
-          Waiting for AFL++ stats...
-        </div>
-      )}
-
-      {/* Crashes */}
-      <div className="space-y-3">
-        <h3 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-          Crashes ({crashes.length})
-        </h3>
-
-        {crashesLoading && (
-          <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-            <Loader2 className="h-3 w-3 animate-spin" />
-            Loading crashes...
           </div>
         )}
 
-        {!crashesLoading && crashes.length === 0 && (
-          <p className="py-4 text-center text-xs text-muted-foreground/60">
-            {campaign.status === 'running'
-              ? 'No crashes found yet — fuzzer is running...'
-              : 'No crashes found for this campaign'}
-          </p>
-        )}
-
-        {crashes.map((crash) => {
-          const isExpanded = expandedCrash === crash.id
-          const exploitCfg = crash.exploitability
-            ? EXPLOIT_CONFIG[crash.exploitability]
-            : null
-
-          return (
-            <div key={crash.id} className="rounded-lg border border-border">
+        {/* Expandable AFL++ Logs */}
+        {showLogs && (
+          <div className="border-t border-border bg-[var(--cui-base-0)] p-4">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-xs font-medium text-muted-foreground">AFL++ output log</span>
               <button
-                onClick={() => {
-                  const next = isExpanded ? null : crash.id
-                  setExpandedCrash(next)
-                  if (next) loadHexDump(crash.id)
+                type="button"
+                onClick={async () => {
+                  setLogsLoading(true)
+                  try {
+                    setLogs(await getCampaignLogs(projectId, campaign.id))
+                  } finally {
+                    setLogsLoading(false)
+                  }
                 }}
-                className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-accent/50 transition-colors"
+                className="text-xs font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-mono font-medium">{crash.crash_filename}</span>
-                    {crash.signal && (
-                      <Badge variant="outline" className="text-[10px]">{crash.signal}</Badge>
-                    )}
-                    {exploitCfg && (
-                      <Badge className={`text-[10px] ${exploitCfg.className}`}>
-                        {exploitCfg.label}
-                      </Badge>
-                    )}
-                    {crash.crash_size != null && (
-                      <span className="text-[10px] text-muted-foreground">
-                        {crash.crash_size} bytes
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  {!crash.triage_output && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-6 text-[10px] px-2"
-                      disabled={triagingId === crash.id}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onTriage(crash.id)
-                      }}
-                    >
-                      {triagingId === crash.id ? (
-                        <>
-                          <Loader2 className="mr-1 h-2.5 w-2.5 animate-spin" />
-                          Triaging...
-                        </>
-                      ) : (
-                        'Triage'
-                      )}
-                    </Button>
-                  )}
-                  {isExpanded ? (
-                    <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
-                  ) : (
-                    <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                  )}
-                </div>
+                Reload
               </button>
+            </div>
+            {logsLoading ? (
+              <div className="py-4">
+                <PixelLoader size="xs" label="Loading AFL++ logs." className="text-xs text-muted-foreground" />
+              </div>
+            ) : (
+              <pre className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground/90">
+                {logs || 'No logs available.'}
+              </pre>
+            )}
+          </div>
+        )}
 
-              {isExpanded && (
-                <div className="border-t border-border bg-muted/30 px-4 py-3 space-y-3">
-                  {crash.stack_trace && (
-                    <div>
-                      <p className="mb-1 text-xs font-medium text-muted-foreground">Stack Trace</p>
-                      <pre className="max-h-40 overflow-auto rounded-md bg-[#0a0a0b] p-2 text-[11px] text-zinc-300 font-mono">
-                        {crash.stack_trace}
-                      </pre>
-                    </div>
-                  )}
-                  {crash.triage_output && !crash.stack_trace && (
-                    <div>
-                      <p className="mb-1 text-xs font-medium text-muted-foreground">Triage Output</p>
-                      <pre className="max-h-60 overflow-auto rounded-md bg-[#0a0a0b] p-2 text-[11px] text-zinc-300 font-mono">
-                        {crash.triage_output}
-                      </pre>
-                    </div>
-                  )}
-
-                  {/* Hex dump of crash input */}
-                  <div>
-                    <p className="mb-1 text-xs font-medium text-muted-foreground">Crash Input</p>
-                    {hexLoading[crash.id] ? (
-                      <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                        Loading crash input...
-                      </div>
-                    ) : hexDumps[crash.id] ? (
-                      <pre className="max-h-48 overflow-auto rounded-md bg-[#0a0a0b] p-2 text-[11px] text-zinc-300 font-mono">
-                        {formatHexDump(hexDumps[crash.id]!)}
-                      </pre>
-                    ) : hexDumps[crash.id] === null ? (
-                      <p className="text-xs text-muted-foreground/60">Crash input not available</p>
-                    ) : null}
+        {/* Unified 4x2 Telemetry Strip */}
+        {statCells.length > 0 && (
+          <div className="border-t border-border bg-border">
+            <div className="grid grid-cols-2 gap-px sm:grid-cols-4">
+              {statCells.map((cell) => (
+                <div key={cell.label} className="flex flex-col justify-between gap-2 bg-card px-4 py-3.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs text-muted-foreground">{cell.label}</span>
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${cell.dot}`} />
                   </div>
+                  <div className="text-lg font-semibold tracking-tight tabular-nums text-foreground">
+                    {cell.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
-                  {/* Create finding button */}
-                  {crash.triage_output && !crash.finding_id && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="h-7 text-xs"
-                      disabled={findingCreating[crash.id]}
-                      onClick={() => handleCreateFinding(crash)}
-                    >
-                      {findingCreating[crash.id] ? (
-                        <Loader2 className="mr-1.5 h-3 w-3 animate-spin" />
-                      ) : (
-                        <ShieldAlert className="mr-1.5 h-3 w-3" />
+        {!stats && campaign.status === 'running' && (
+          <div className="border-t border-border px-5 py-4">
+            <PixelLoader
+              size="xs"
+              label="Waiting for AFL++ telemetry."
+              className="text-xs text-muted-foreground"
+            />
+          </div>
+        )}
+      </section>
+
+      {/* Crashes Card */}
+      <section className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+          <h3 className="text-sm font-semibold text-foreground">Crashes</h3>
+          <span className="font-mono text-xs text-muted-foreground tabular-nums">
+            {crashes.length}
+          </span>
+        </div>
+
+        {crashesLoading ? (
+          <div className="px-5 py-6">
+            <PixelLoader size="xs" label="Loading crashes." className="text-xs text-muted-foreground" />
+          </div>
+        ) : crashes.length === 0 ? (
+          <div className="px-5 py-8 text-center text-xs text-muted-foreground">
+            {campaign.status === 'running'
+              ? 'No crashes discovered yet — fuzzer is running.'
+              : 'No crashes found for this campaign.'}
+          </div>
+        ) : (
+          <div className="divide-y divide-border/70">
+            {crashes.map((crash) => {
+              const isExpanded = expandedCrash === crash.id
+              const exploitMeta = crash.exploitability
+                ? EXPLOIT_META[crash.exploitability] ?? EXPLOIT_META.unknown
+                : null
+
+              return (
+                <div key={crash.id}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = isExpanded ? null : crash.id
+                      setExpandedCrash(next)
+                      if (next) void loadHexDump(crash.id)
+                    }}
+                    className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left transition-colors duration-100 hover:bg-[var(--cui-tint)]/55 cursor-pointer"
+                  >
+                    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                      <span className="truncate font-mono font-medium text-foreground">
+                        {crash.crash_filename}
+                      </span>
+                      {crash.signal && (
+                        <span className="font-mono text-muted-foreground">{crash.signal}</span>
                       )}
-                      Create Finding
-                    </Button>
-                  )}
-                  {crash.finding_id && (
-                    <div className="flex items-center gap-1.5 text-xs text-green-500">
-                      <ShieldAlert className="h-3 w-3" />
-                      Finding created
+                      {exploitMeta && (
+                        <span className={`inline-flex items-center gap-1.5 font-medium ${exploitMeta.text}`}>
+                          <span className={`h-1.5 w-1.5 rounded-full ${exploitMeta.dot}`} />
+                          {exploitMeta.label}
+                        </span>
+                      )}
+                      {crash.crash_size != null && (
+                        <span className="text-[var(--cui-text-tertiary)] tabular-nums">
+                          {crash.crash_size} bytes
+                        </span>
+                      )}
                     </div>
-                  )}
 
-                  {!crash.triage_output && !crash.finding_id && (
-                    <p className="text-xs text-muted-foreground">
-                      Click "Triage" to reproduce this crash and analyze exploitability.
-                    </p>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!crash.triage_output && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          disabled={triagingId === crash.id}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            onTriage(crash.id)
+                          }}
+                        >
+                          {triagingId === crash.id ? 'Triaging...' : 'Triage'}
+                        </Button>
+                      )}
+                      {isExpanded ? (
+                        <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                      )}
+                    </div>
+                  </button>
+
+                  {isExpanded && (
+                    <div className="space-y-4 border-t border-border/60 bg-[var(--cui-base-0)]/70 px-5 py-4">
+                      {crash.stack_trace && (
+                        <div className="space-y-1.5">
+                          <p className="text-xs font-medium text-[var(--cui-text-tertiary)]">
+                            Stack trace
+                          </p>
+                          <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-[var(--cui-canvas)] p-3 font-mono text-xs text-foreground/90">
+                            {crash.stack_trace}
+                          </pre>
+                        </div>
+                      )}
+
+                      {crash.triage_output && !crash.stack_trace && (
+                        <div className="space-y-1.5">
+                          <p className="text-xs font-medium text-[var(--cui-text-tertiary)]">
+                            Triage output
+                          </p>
+                          <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-[var(--cui-canvas)] p-3 font-mono text-xs text-foreground/90">
+                            {crash.triage_output}
+                          </pre>
+                        </div>
+                      )}
+
+                      <div className="space-y-1.5">
+                        <p className="text-xs font-medium text-[var(--cui-text-tertiary)]">
+                          Crash input
+                        </p>
+                        {hexLoading[crash.id] ? (
+                          <PixelLoader
+                            size="xs"
+                            label="Loading crash input."
+                            className="text-xs text-muted-foreground"
+                          />
+                        ) : hexDumps[crash.id] ? (
+                          <pre className="max-h-48 overflow-auto rounded-lg border border-border bg-[var(--cui-canvas)] p-3 font-mono text-xs text-foreground/90">
+                            {formatHexDump(hexDumps[crash.id]!)}
+                          </pre>
+                        ) : hexDumps[crash.id] === null ? (
+                          <p className="text-xs text-[var(--cui-text-tertiary)]">
+                            Crash input not available.
+                          </p>
+                        ) : null}
+                      </div>
+
+                      {crash.triage_output && !crash.finding_id && (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={findingCreating[crash.id]}
+                          onClick={() => void handleCreateFinding(crash)}
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          {findingCreating[crash.id] ? 'Creating finding...' : 'Create finding'}
+                        </Button>
+                      )}
+
+                      {crash.finding_id && (
+                        <div className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-400">
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                          Recorded in Findings
+                        </div>
+                      )}
+
+                      {!crash.triage_output && !crash.finding_id && (
+                        <p className="text-xs text-muted-foreground">
+                          Run Triage to reproduce this crash and assess exploitability.
+                        </p>
+                      )}
+                    </div>
                   )}
                 </div>
-              )}
-            </div>
-          )
-        })}
-      </div>
-    </div>
-  )
-}
-
-// ── Helper components ──
-
-function StatCard({
-  icon: Icon,
-  label,
-  value,
-  alert,
-}: {
-  icon?: React.ElementType
-  label: string
-  value: string
-  alert?: boolean
-}) {
-  return (
-    <div className={`rounded-lg border p-3 ${alert ? 'border-red-500/30 bg-red-500/5' : 'border-border'}`}>
-      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-        {Icon && <Icon className="h-3 w-3" />}
-        {label}
-      </div>
-      <p className={`mt-1 text-lg font-bold ${alert ? 'text-red-500' : ''}`}>{value}</p>
+              )
+            })}
+          </div>
+        )}
+      </section>
     </div>
   )
 }
@@ -1119,9 +1173,13 @@ function formatHexDump(hex: string): string {
 
 function exploitabilityToSeverity(e: CrashExploitability | null): Severity {
   switch (e) {
-    case 'exploitable': return 'critical'
-    case 'probably_exploitable': return 'high'
-    case 'probably_not': return 'medium'
-    default: return 'medium'
+    case 'exploitable':
+      return 'critical'
+    case 'probably_exploitable':
+      return 'high'
+    case 'probably_not':
+      return 'medium'
+    default:
+      return 'medium'
   }
 }

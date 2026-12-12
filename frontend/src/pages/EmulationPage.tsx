@@ -3,26 +3,26 @@ import { useParams, useSearchParams } from 'react-router-dom'
 import {
   Play,
   Square,
-  Loader2,
   RefreshCw,
   TerminalSquare,
   Plus,
   Trash2,
   Cpu,
-  Clock,
   AlertCircle,
   FileText,
-  ChevronDown,
-  ChevronUp,
   Save,
-  BookOpen,
   Search,
+  X,
 } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
-import { Badge } from '@/components/ui/badge'
+import {
+  DotMatrixEmpty,
+  PixelLoader,
+  SplitWorkbenchSkeleton,
+} from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 import { formatDate } from '@/utils/format'
 import {
   startEmulation,
@@ -49,13 +49,15 @@ import type {
 } from '@/types'
 import '@xterm/xterm/css/xterm.css'
 
-const STATUS_CONFIG: Record<EmulationStatus, { label: string; className: string }> = {
-  created: { label: 'CREATED', className: 'bg-zinc-800/70 text-zinc-400 border border-zinc-700' },
-  starting: { label: 'STARTING', className: 'bg-amber-500/15 text-amber-400 border border-amber-500/40' },
-  running: { label: 'RUNNING', className: 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/40' },
-  stopped: { label: 'STOPPED', className: 'bg-zinc-800/70 text-zinc-400 border border-zinc-700' },
-  error: { label: 'ERROR', className: 'bg-red-500/15 text-red-400 border border-red-500/40' },
+const STATUS_META: Record<EmulationStatus, { label: string; dot: string; text: string }> = {
+  created: { label: 'Created', dot: 'bg-[#52565e]', text: 'text-muted-foreground' },
+  starting: { label: 'Starting', dot: 'bg-amber-400/90', text: 'text-amber-300' },
+  running: { label: 'Running', dot: 'bg-emerald-400/90', text: 'text-emerald-400' },
+  stopped: { label: 'Stopped', dot: 'bg-[#52565e]', text: 'text-muted-foreground' },
+  error: { label: 'Error', dot: 'bg-rose-400/90', text: 'text-rose-300' },
 }
+
+type ConsoleView = 'terminal' | 'logs'
 
 export default function EmulationPage() {
   const { projectId } = useParams<{ projectId: string }>()
@@ -87,9 +89,11 @@ export default function EmulationPage() {
   const [presetDescription, setPresetDescription] = useState('')
   const [savingPreset, setSavingPreset] = useState(false)
 
-  // Active session + terminal
-  const [activeSession, setActiveSession] = useState<EmulationSession | null>(null)
-  const [showTerminal, setShowTerminal] = useState(false)
+  // Active / inspected session + right-hand console
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
+  const [consoleView, setConsoleView] = useState<ConsoleView>('terminal')
+  const [sessionLogs, setSessionLogs] = useState<string | null>(null)
+  const [logsLoading, setLogsLoading] = useState(false)
 
   // Binary picker dropdown (user mode)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -97,6 +101,24 @@ export default function EmulationPage() {
   const [binariesLoading, setBinariesLoading] = useState(false)
   const [binariesLoaded, setBinariesLoaded] = useState(false)
   const [pickerFilter, setPickerFilter] = useState('')
+
+  const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null
+
+  const fetchLogsForSession = useCallback(
+    async (sessionId: string) => {
+      if (!projectId) return
+      setLogsLoading(true)
+      try {
+        const text = await getSessionLogs(projectId, sessionId)
+        setSessionLogs(text)
+      } catch {
+        setSessionLogs('Failed to fetch logs.')
+      } finally {
+        setLogsLoading(false)
+      }
+    },
+    [projectId],
+  )
 
   const handleTogglePicker = async () => {
     const nextOpen = !pickerOpen
@@ -135,17 +157,18 @@ export default function EmulationPage() {
       const data = await listSessions(projectId)
       setSessions(data)
 
-      // Auto-select the first running session
-      const running = data.find((s) => s.status === 'running')
-      if (running && !activeSession) {
-        setActiveSession(running)
-      }
+      setActiveSessionId((prev) => {
+        if (prev && data.some((s) => s.id === prev)) return prev
+        const running = data.find((s) => s.status === 'running')
+        if (running) return running.id
+        return data[0]?.id ?? null
+      })
     } catch {
       // ignore
     } finally {
       setLoading(false)
     }
-  }, [projectId, activeSession])
+  }, [projectId])
 
   const loadPresets = useCallback(async () => {
     if (!projectId) return
@@ -157,13 +180,11 @@ export default function EmulationPage() {
     }
   }, [projectId])
 
-  // Pre-fill binary path from ?binary= query parameter
   useEffect(() => {
     const binary = searchParams.get('binary')
     if (binary) {
       setBinaryPath(binary)
       setMode('user')
-      // Clear the query param so it doesn't persist on refresh
       setSearchParams({}, { replace: true })
     }
   }, [searchParams, setSearchParams])
@@ -173,7 +194,6 @@ export default function EmulationPage() {
     loadPresets()
   }, [loadSessions, loadPresets])
 
-  // Fetch firmware architecture for kernel selection
   useEffect(() => {
     if (!projectId) return
     listFirmware(projectId)
@@ -187,7 +207,21 @@ export default function EmulationPage() {
       .catch(() => {})
   }, [projectId])
 
-  // Poll for status updates (faster during active sessions)
+  // Load logs automatically when viewing a stopped/errored session or logs tab
+  useEffect(() => {
+    if (!activeSession) {
+      setSessionLogs(null)
+      return
+    }
+    if (activeSession.status !== 'running') {
+      setConsoleView('logs')
+      void fetchLogsForSession(activeSession.id)
+    } else if (consoleView === 'logs') {
+      void fetchLogsForSession(activeSession.id)
+    }
+  }, [activeSession?.id, activeSession?.status, consoleView, fetchLogsForSession])
+
+  // Poll for status updates while any session is active
   useEffect(() => {
     if (!projectId) return
     const hasActive = sessions.some((s) => s.status === 'running' || s.status === 'starting')
@@ -200,7 +234,7 @@ export default function EmulationPage() {
   const handleStart = async () => {
     if (!projectId) return
     if (mode === 'user' && !binaryPath.trim()) {
-      setError('Binary path is required for user-mode emulation')
+      setError('Binary path is required for user-mode emulation.')
       return
     }
 
@@ -218,21 +252,14 @@ export default function EmulationPage() {
         pre_init_script: mode === 'system' && preInitScript.trim() ? preInitScript.trim() : undefined,
         stub_profile: mode === 'system' && stubProfile !== 'none' ? stubProfile : undefined,
       })
-      setActiveSession(session)
-      if (session.status === 'running' || session.status === 'error') {
-        setShowTerminal(session.status === 'running')
-      }
+      setActiveSessionId(session.id)
+      setConsoleView(session.status === 'running' ? 'terminal' : 'logs')
       await loadSessions()
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to start emulation'
-      // Try to extract API error detail
       if (typeof err === 'object' && err !== null && 'response' in err) {
         const resp = (err as { response?: { data?: { detail?: string } } }).response
-        if (resp?.data?.detail) {
-          setError(resp.data.detail)
-        } else {
-          setError(msg)
-        }
+        setError(resp?.data?.detail || msg)
       } else {
         setError(msg)
       }
@@ -245,9 +272,8 @@ export default function EmulationPage() {
     if (!projectId) return
     try {
       await stopEmulation(projectId, sessionId)
-      if (activeSession?.id === sessionId) {
-        setShowTerminal(false)
-        setActiveSession(null)
+      if (activeSessionId === sessionId) {
+        setConsoleView('logs')
       }
       await loadSessions()
     } catch {
@@ -255,19 +281,24 @@ export default function EmulationPage() {
     }
   }
 
-  const handleConnect = async (session: EmulationSession) => {
+  const handleSelectSession = async (session: EmulationSession, preferredView?: ConsoleView) => {
     if (!projectId) return
-    // Refresh status
+    setActiveSessionId(session.id)
     try {
       const updated = await getSessionStatus(projectId, session.id)
-      setActiveSession(updated)
-      if (updated.status === 'running') {
-        setShowTerminal(true)
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
+      const nextView =
+        preferredView ?? (updated.status === 'running' ? 'terminal' : 'logs')
+      setConsoleView(nextView)
+      if (nextView === 'logs') {
+        void fetchLogsForSession(updated.id)
       }
     } catch {
-      setActiveSession(session)
-      if (session.status === 'running') {
-        setShowTerminal(true)
+      const nextView =
+        preferredView ?? (session.status === 'running' ? 'terminal' : 'logs')
+      setConsoleView(nextView)
+      if (nextView === 'logs') {
+        void fetchLogsForSession(session.id)
       }
     }
   }
@@ -336,569 +367,654 @@ export default function EmulationPage() {
   }
 
   if (loading) {
-    return <SplitWorkbenchSkeleton label="Loading emulation sessions." />
+    return <SplitWorkbenchSkeleton fullBleed={false} label="Loading emulation sessions." />
   }
 
+  const runningCount = sessions.filter((s) => s.status === 'running').length
+  const activeMeta = activeSession ? STATUS_META[activeSession.status] ?? STATUS_META.stopped : null
+
   return (
-    <div className="-m-6 flex h-[calc(100vh-4rem-2px)] flex-col">
+    <div className="w-full space-y-5">
       {/* Header */}
-      <div className="border-b border-border px-6 py-4">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight">
-              Firmware Emulation
-            </h1>
-            <p className="text-sm text-muted-foreground">
-              Run firmware binaries or boot the full OS using QEMU
-            </p>
-          </div>
-          <Button variant="outline" size="sm" onClick={loadSessions}>
-            <RefreshCw className="mr-1.5 h-3.5 w-3.5" />
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0 space-y-1">
+          <h1 className="text-xl font-semibold tracking-tight text-foreground">
+            Firmware emulation
+          </h1>
+          <p className="text-xs text-muted-foreground">
+            Run firmware binaries in a user-mode chroot or boot the full OS under QEMU
+            {firmwareArch ? ` · ${firmwareArch}` : ''}
+            {runningCount > 0 ? ` · ${runningCount} running` : ''}
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <Button type="button" variant="outline" size="sm" onClick={loadSessions}>
+            <RefreshCw className="h-3.5 w-3.5" />
             Refresh
           </Button>
         </div>
       </div>
 
-      <div className="flex flex-1 overflow-hidden">
-        {/* Left panel — controls + session list */}
-        <div className="w-96 shrink-0 overflow-y-auto border-r border-border p-4 space-y-6">
-          {/* Presets */}
-          {presets.length > 0 && (
-            <div className="space-y-2">
-              <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-                <BookOpen className="mr-1.5 inline h-3.5 w-3.5" />
-                Presets
-              </h2>
-              {presets.map((preset) => (
-                <div
-                  key={preset.id}
-                  className="group flex items-center justify-between rounded-md border border-border px-3 py-2 hover:border-primary/50 transition-colors"
-                >
-                  <button
-                    onClick={() => loadPresetIntoForm(preset)}
-                    className="flex-1 text-left min-w-0"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="text-sm font-medium truncate">{preset.name}</span>
-                      <Badge variant="outline" className="text-[10px]">
-                        {preset.mode}
-                      </Badge>
-                      {preset.stub_profile && preset.stub_profile !== 'none' && (
-                        <Badge variant="secondary" className="text-[10px]">
-                          stubs: {preset.stub_profile}
-                        </Badge>
-                      )}
-                    </div>
-                    {preset.description && (
-                      <p className="mt-0.5 text-xs text-muted-foreground truncate">
-                        {preset.description}
-                      </p>
-                    )}
-                  </button>
-                  <button
-                    onClick={() => handleDeletePreset(preset.id)}
-                    className="ml-2 text-muted-foreground opacity-0 group-hover:opacity-100 hover:text-destructive transition-opacity"
-                    title="Delete preset"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {/* Start Emulation Form */}
-          <div className="space-y-4">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-              Start Emulation
-            </h2>
-
-            {/* Mode selector */}
-            <div className="flex gap-2">
+      {/* Main 12-Column Workbench Grid */}
+      <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
+        {/* Left Column: Launch Configuration + Saved Presets */}
+        <div className="space-y-5 lg:col-span-4">
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-foreground">Launch session</h2>
               <button
-                onClick={() => setMode('user')}
-                className={`flex-1 rounded-md border px-3 py-2 text-sm font-medium transition-colors ${
-                  mode === 'user'
-                    ? 'border-primary bg-primary/10 text-primary'
-                    : 'border-border text-muted-foreground hover:border-primary/50'
-                }`}
+                type="button"
+                onClick={() => setShowSavePreset((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                title="Save current configuration as preset"
               >
-                <Cpu className="mb-1 inline h-4 w-4" /> User Mode
-              </button>
-              <button
-                onClick={() => setMode('system')}
-                className={`flex-1 rounded-md border px-3 py-2 text-sm font-medium transition-colors ${
-                  mode === 'system'
-                    ? 'border-primary bg-primary/10 text-primary'
-                    : 'border-border text-muted-foreground hover:border-primary/50'
-                }`}
-              >
-                <TerminalSquare className="mb-1 inline h-4 w-4" /> System Mode
+                <Save className="h-3.5 w-3.5" />
+                Save preset
               </button>
             </div>
 
-            <p className="text-xs text-muted-foreground">
-              {mode === 'user'
-                ? 'Run a single binary in a chroot. Fast, good for testing specific programs.'
-                : 'Boot the full firmware OS. Slower, good for testing services and network.'}
-            </p>
-
-            {/* User mode fields */}
-            {mode === 'user' && (
-              <>
-                <div className="space-y-2">
-                  <label className="block text-xs font-medium text-muted-foreground">
-                    Binary Path *
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={binaryPath}
-                      onChange={(e) => setBinaryPath(e.target.value)}
-                      placeholder="/usr/sbin/httpd"
-                      className="flex-1 rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono focus:border-primary focus:outline-none"
-                    />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={handleTogglePicker}
-                      title="Browse unpacked ELF executables"
-                      aria-label="Browse unpacked ELF executables"
-                    >
-                      {binariesLoading ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <Search className="h-3.5 w-3.5" />
-                      )}
-                    </Button>
-                  </div>
-
-                  {pickerOpen && (
-                    <div className="rounded-md border border-border bg-card p-2 space-y-2">
-                      <input
-                        type="text"
-                        value={pickerFilter}
-                        onChange={(e) => setPickerFilter(e.target.value)}
-                        placeholder="Filter executables (e.g. busybox, httpd)..."
-                        autoFocus
-                        className="w-full rounded border border-border bg-background px-2.5 py-1 text-xs font-mono focus:border-primary focus:outline-none"
-                      />
-                      {binariesLoading ? (
-                        <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          Scanning firmware executables...
-                        </div>
-                      ) : filteredBinaries.length === 0 ? (
-                        <div className="py-3 text-center text-xs text-muted-foreground">
-                          No matching ELF executables found
-                        </div>
-                      ) : (
-                        <div className="max-h-48 overflow-y-auto divide-y divide-border/50">
-                          {filteredBinaries.map((b) => (
-                            <button
-                              key={b.path}
-                              type="button"
-                              onClick={() => handlePickBinary(b.path)}
-                              className="flex w-full items-center justify-between gap-2 px-2 py-1.5 text-left hover:bg-secondary/60 transition-colors"
-                            >
-                              <span className="truncate font-mono text-xs text-foreground">
-                                {b.path}
-                              </span>
-                              <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
-                                {b.architecture}
-                              </span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
+            <div className="space-y-4 p-5">
+              {/* Segmented Mode Selector */}
+              <div className="space-y-2">
+                <div className="grid grid-cols-2 rounded-lg border border-border bg-[var(--cui-base-0)] p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setMode('user')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                      mode === 'user'
+                        ? 'bg-[var(--cui-tint)] text-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <Cpu className="h-3.5 w-3.5" />
+                    User mode
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('system')}
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                      mode === 'system'
+                        ? 'bg-[var(--cui-tint)] text-foreground'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    <TerminalSquare className="h-3.5 w-3.5" />
+                    System mode
+                  </button>
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                    Arguments
-                  </label>
-                  <input
-                    type="text"
-                    value={arguments_}
-                    onChange={(e) => setArguments(e.target.value)}
-                    placeholder="--help"
-                    className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
-                  />
-                </div>
-              </>
-            )}
-
-            {/* System mode fields */}
-            {mode === 'system' && (
-              <>
-              <KernelManager
-                firmwareArchitecture={firmwareArch}
-                firmwareKernelPath={firmwareKernelPath}
-                onKernelSelect={setKernelName}
-                selectedKernel={kernelName}
-              />
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                  Init Override
-                </label>
-                <input
-                  type="text"
-                  value={initPath}
-                  onChange={(e) => setInitPath(e.target.value)}
-                  placeholder="/bin/sh (leave empty for default /sbin/init)"
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
-                />
-                <p className="mt-0.5 text-xs text-muted-foreground/60">
-                  Override if /sbin/init is broken or wrong architecture
+                <p className="text-xs text-[var(--cui-text-tertiary)]">
+                  {mode === 'user'
+                    ? 'Execute one ELF binary inside a chroot. Fast for isolating single daemons or CLI tools.'
+                    : 'Boot the full root filesystem with a QEMU kernel for multi-service and network testing.'}
                 </p>
               </div>
-              <div>
-                <div className="mb-2 flex items-center justify-between">
-                  <label className="text-xs font-medium text-muted-foreground">
-                    Port Forwarding
-                  </label>
-                  <button
-                    onClick={addPortForward}
-                    className="flex items-center gap-1 text-xs text-primary hover:underline"
-                  >
-                    <Plus className="h-3 w-3" /> Add
-                  </button>
+
+              {/* User mode fields */}
+              {mode === 'user' && (
+                <>
+                  <div className="space-y-1.5">
+                    <label htmlFor="emu-binary-path" className="block text-xs font-medium text-muted-foreground">
+                      Binary path
+                    </label>
+                    <div className="flex gap-2">
+                      <Input
+                        id="emu-binary-path"
+                        type="text"
+                        value={binaryPath}
+                        onChange={(e) => setBinaryPath(e.target.value)}
+                        placeholder="/usr/sbin/httpd"
+                        className="h-8 flex-1 bg-[var(--cui-base-0)] font-mono text-xs"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={handleTogglePicker}
+                        title="Browse unpacked ELF executables"
+                        aria-label="Browse unpacked ELF executables"
+                      >
+                        <Search className="h-3.5 w-3.5" />
+                        Browse
+                      </Button>
+                    </div>
+
+                    {pickerOpen && (
+                      <div className="space-y-2 rounded-lg border border-border bg-[var(--cui-base-0)] p-2.5">
+                        <div className="relative">
+                          <Input
+                            type="text"
+                            value={pickerFilter}
+                            onChange={(e) => setPickerFilter(e.target.value)}
+                            placeholder="Filter executables (e.g. busybox, httpd)..."
+                            autoFocus
+                            className="h-7 bg-card pr-7 font-mono text-xs"
+                          />
+                          {pickerFilter && (
+                            <button
+                              type="button"
+                              onClick={() => setPickerFilter('')}
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
+                        {binariesLoading ? (
+                          <div className="flex justify-center py-4">
+                            <PixelLoader
+                              size="xs"
+                              label="Scanning executables."
+                              className="text-xs text-muted-foreground"
+                            />
+                          </div>
+                        ) : filteredBinaries.length === 0 ? (
+                          <div className="py-3 text-center text-xs text-muted-foreground">
+                            No matching ELF executables found
+                          </div>
+                        ) : (
+                          <div className="max-h-48 overflow-y-auto divide-y divide-border/60 rounded-md border border-border bg-card">
+                            {filteredBinaries.map((b) => (
+                              <button
+                                key={b.path}
+                                type="button"
+                                onClick={() => handlePickBinary(b.path)}
+                                className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--cui-tint)] cursor-pointer"
+                              >
+                                <span className="truncate font-mono text-xs text-foreground">
+                                  {b.path}
+                                </span>
+                                <span className="shrink-0 font-mono text-[11px] text-[var(--cui-text-tertiary)]">
+                                  {b.architecture}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="emu-args" className="block text-xs font-medium text-muted-foreground">
+                      Arguments
+                    </label>
+                    <Input
+                      id="emu-args"
+                      type="text"
+                      value={arguments_}
+                      onChange={(e) => setArguments(e.target.value)}
+                      placeholder="--help"
+                      className="h-8 bg-[var(--cui-base-0)] font-mono text-xs"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* System mode fields */}
+              {mode === 'system' && (
+                <div className="space-y-4">
+                  <KernelManager
+                    firmwareArchitecture={firmwareArch}
+                    firmwareKernelPath={firmwareKernelPath}
+                    onKernelSelect={setKernelName}
+                    selectedKernel={kernelName}
+                  />
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="emu-init" className="block text-xs font-medium text-muted-foreground">
+                      Init override
+                    </label>
+                    <Input
+                      id="emu-init"
+                      type="text"
+                      value={initPath}
+                      onChange={(e) => setInitPath(e.target.value)}
+                      placeholder="/bin/sh (default /sbin/init)"
+                      className="h-8 bg-[var(--cui-base-0)] font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-muted-foreground">Port forwarding</span>
+                      <button
+                        type="button"
+                        onClick={addPortForward}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+                      >
+                        <Plus className="h-3 w-3" /> Add port
+                      </button>
+                    </div>
+                    {portForwards.length === 0 ? (
+                      <p className="text-xs text-[var(--cui-text-tertiary)]">
+                        No host-to-guest forwards configured.
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        {portForwards.map((pf, i) => (
+                          <div key={i} className="flex items-center gap-2">
+                            <Input
+                              type="number"
+                              value={pf.host}
+                              onChange={(e) => updatePortForward(i, 'host', parseInt(e.target.value) || 0)}
+                              className="h-8 w-24 bg-[var(--cui-base-0)] font-mono text-xs"
+                              placeholder="Host"
+                            />
+                            <span className="text-xs text-[var(--cui-text-tertiary)]">→</span>
+                            <Input
+                              type="number"
+                              value={pf.guest}
+                              onChange={(e) => updatePortForward(i, 'guest', parseInt(e.target.value) || 0)}
+                              className="h-8 w-24 bg-[var(--cui-base-0)] font-mono text-xs"
+                              placeholder="Guest"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => removePortForward(i)}
+                              className="rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-rose-400 cursor-pointer"
+                              aria-label="Remove port forward"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="emu-stubs" className="block text-xs font-medium text-muted-foreground">
+                      Stub libraries
+                    </label>
+                    <select
+                      id="emu-stubs"
+                      value={stubProfile}
+                      onChange={(e) => setStubProfile(e.target.value as StubProfile)}
+                      className="h-8 w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-2.5 text-xs text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <option value="none">None — no LD_PRELOAD stubs</option>
+                      <option value="generic">Generic — MTD flash + wireless ioctl stubs</option>
+                      <option value="tenda">Tenda — generic + Tenda-specific stubs</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label htmlFor="emu-preinit" className="block text-xs font-medium text-muted-foreground">
+                      Pre-init script
+                    </label>
+                    <textarea
+                      id="emu-preinit"
+                      value={preInitScript}
+                      onChange={(e) => setPreInitScript(e.target.value)}
+                      placeholder={'# Runs before firmware init\n/bin/httpd &'}
+                      rows={4}
+                      className="w-full resize-y rounded-lg border border-border bg-[var(--cui-base-0)] px-3 py-2 font-mono text-xs text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    />
+                  </div>
                 </div>
-                {portForwards.length === 0 && (
-                  <p className="text-xs text-muted-foreground/60">No port forwards configured</p>
-                )}
-                {portForwards.map((pf, i) => (
-                  <div key={i} className="mb-1.5 flex items-center gap-2">
-                    <input
-                      type="number"
-                      value={pf.host}
-                      onChange={(e) => updatePortForward(i, 'host', parseInt(e.target.value) || 0)}
-                      className="w-20 rounded border border-border bg-background px-2 py-1 text-xs"
-                      placeholder="Host"
-                    />
-                    <span className="text-xs text-muted-foreground">→</span>
-                    <input
-                      type="number"
-                      value={pf.guest}
-                      onChange={(e) => updatePortForward(i, 'guest', parseInt(e.target.value) || 0)}
-                      className="w-20 rounded border border-border bg-background px-2 py-1 text-xs"
-                      placeholder="Guest"
-                    />
+              )}
+
+              {/* Inline Save Preset Drawer */}
+              {showSavePreset && (
+                <div className="space-y-2.5 rounded-lg border border-border bg-[var(--cui-base-0)] p-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-foreground">Save preset</span>
                     <button
-                      onClick={() => removePortForward(i)}
-                      className="text-muted-foreground hover:text-destructive"
+                      type="button"
+                      onClick={() => setShowSavePreset(false)}
+                      className="text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  <Input
+                    type="text"
+                    value={presetName}
+                    onChange={(e) => setPresetName(e.target.value)}
+                    placeholder="Preset name"
+                    className="h-8 bg-card text-xs"
+                  />
+                  <Input
+                    type="text"
+                    value={presetDescription}
+                    onChange={(e) => setPresetDescription(e.target.value)}
+                    placeholder="Description (optional)"
+                    className="h-8 bg-card text-xs"
+                  />
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={handleSavePreset}
+                    disabled={savingPreset || !presetName.trim()}
+                    className="w-full"
+                  >
+                    <Save className="h-3.5 w-3.5" />
+                    {savingPreset ? 'Saving...' : 'Save preset'}
+                  </Button>
+                </div>
+              )}
+
+              {error && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300"
+                >
+                  <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{error}</span>
+                </div>
+              )}
+
+              <Button
+                type="button"
+                onClick={handleStart}
+                disabled={starting}
+                className="w-full"
+              >
+                <Play className="h-3.5 w-3.5" />
+                {starting ? 'Starting session...' : 'Start emulation'}
+              </Button>
+            </div>
+          </section>
+
+          {/* Saved Presets */}
+          {presets.length > 0 && (
+            <section className="overflow-hidden rounded-xl border border-border bg-card">
+              <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+                <h2 className="text-sm font-semibold text-foreground">Presets</h2>
+                <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                  {presets.length}
+                </span>
+              </div>
+              <div className="divide-y divide-border/70">
+                {presets.map((preset) => (
+                  <div
+                    key={preset.id}
+                    className="group flex items-center justify-between gap-2 px-5 py-3 transition-colors hover:bg-[var(--cui-tint)]/55"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => loadPresetIntoForm(preset)}
+                      className="min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="truncate text-xs font-medium text-foreground">
+                          {preset.name}
+                        </span>
+                        <span className="shrink-0 text-[11px] text-[var(--cui-text-tertiary)]">
+                          {preset.mode}
+                          {preset.stub_profile && preset.stub_profile !== 'none'
+                            ? ` · ${preset.stub_profile}`
+                            : ''}
+                        </span>
+                      </div>
+                      {preset.description && (
+                        <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                          {preset.description}
+                        </p>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeletePreset(preset.id)}
+                      className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--cui-tint)] hover:text-rose-400 cursor-pointer"
+                      title="Delete preset"
+                      aria-label={`Delete preset ${preset.name}`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 ))}
               </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                  Stub Libraries
-                </label>
-                <select
-                  value={stubProfile}
-                  onChange={(e) => setStubProfile(e.target.value as StubProfile)}
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
-                >
-                  <option value="none">None — no stubs injected</option>
-                  <option value="generic">Generic — MTD flash + wireless ioctl stubs</option>
-                  <option value="tenda">Tenda — generic + Tenda-specific stubs</option>
-                </select>
-                <p className="mt-0.5 text-xs text-muted-foreground/60">
-                  LD_PRELOAD stub libraries for hardware emulation. Use &quot;generic&quot; for most firmware, &quot;tenda&quot; for Tenda devices.
-                </p>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
-                  Pre-Init Script
-                </label>
-                <textarea
-                  value={preInitScript}
-                  onChange={(e) => setPreInitScript(e.target.value)}
-                  placeholder={"# Runs before firmware init\n/bin/cfmd &\nsleep 1\n/bin/httpd &"}
-                  rows={5}
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm font-mono focus:border-primary focus:outline-none resize-y"
-                />
-                <p className="mt-0.5 text-xs text-muted-foreground/60">
-                  Shell script sourced before firmware init (service startup, config setup, etc.)
-                </p>
-              </div>
-              </>
-            )}
+            </section>
+          )}
+        </div>
 
-            {error && (
-              <div className="flex items-start gap-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                {error}
-              </div>
-            )}
-
-            <div className="flex gap-2">
-              <Button
-                onClick={handleStart}
-                disabled={starting}
-                className="flex-1"
-              >
-                {starting ? (
-                  <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
-                ) : (
-                  <Play className="mr-1.5 h-4 w-4" />
-                )}
-                {starting ? 'Starting...' : 'Start'}
-              </Button>
-              <Button
-                variant="outline"
-                onClick={() => setShowSavePreset(!showSavePreset)}
-                title="Save as preset"
-              >
-                <Save className="h-4 w-4" />
-              </Button>
-            </div>
-
-            {/* Save as Preset dialog */}
-            {showSavePreset && (
-              <div className="rounded-md border border-border bg-card p-3 space-y-2">
-                <p className="text-xs font-medium text-muted-foreground">Save current config as preset</p>
-                <input
-                  type="text"
-                  value={presetName}
-                  onChange={(e) => setPresetName(e.target.value)}
-                  placeholder="Preset name"
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
-                />
-                <input
-                  type="text"
-                  value={presetDescription}
-                  onChange={(e) => setPresetDescription(e.target.value)}
-                  placeholder="Description (optional)"
-                  className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm focus:border-primary focus:outline-none"
-                />
-                <div className="flex gap-2">
-                  <Button
-                    size="sm"
-                    onClick={handleSavePreset}
-                    disabled={savingPreset || !presetName.trim()}
-                    className="flex-1"
-                  >
-                    {savingPreset ? (
-                      <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Save className="mr-1.5 h-3.5 w-3.5" />
+        {/* Right Column: Console / Log Workspace + Sessions History */}
+        <div className="space-y-5 lg:col-span-8 min-w-0">
+          {/* Interactive Console & Logs Card */}
+          <section className="flex min-h-[420px] flex-col overflow-hidden rounded-xl border border-border bg-card lg:min-h-[480px]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-[var(--cui-base-0)]/65 px-5 py-3">
+              <div className="flex min-w-0 items-center gap-3">
+                <TerminalSquare className="h-4 w-4 shrink-0 text-muted-foreground" />
+                {activeSession && activeMeta ? (
+                  <div className="flex min-w-0 flex-wrap items-center gap-2.5 text-xs">
+                    <span className="truncate font-medium text-foreground">
+                      {activeSession.binary_path || `${activeSession.mode} session`}
+                    </span>
+                    <span className="text-[var(--cui-text-tertiary)]">·</span>
+                    <span className={`inline-flex items-center gap-1.5 font-medium ${activeMeta.text}`}>
+                      <span className={`h-1.5 w-1.5 rounded-full ${activeMeta.dot}`} />
+                      {activeMeta.label}
+                    </span>
+                    {activeSession.architecture && (
+                      <>
+                        <span className="text-[var(--cui-text-tertiary)]">·</span>
+                        <span className="text-muted-foreground">{activeSession.architecture}</span>
+                      </>
                     )}
-                    Save
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => setShowSavePreset(false)}
-                  >
-                    Cancel
-                  </Button>
+                  </div>
+                ) : (
+                  <span className="text-xs font-medium text-muted-foreground">QEMU console</span>
+                )}
+              </div>
+
+              {activeSession && (
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeSession.status === 'running' && (
+                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setConsoleView('terminal')}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                          consoleView === 'terminal'
+                            ? 'bg-[var(--cui-tint)] text-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Terminal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConsoleView('logs')
+                          void fetchLogsForSession(activeSession.id)
+                        }}
+                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                          consoleView === 'logs'
+                            ? 'bg-[var(--cui-tint)] text-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        Logs
+                      </button>
+                    </div>
+                  )}
+
+                  {consoleView === 'logs' && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => fetchLogsForSession(activeSession.id)}
+                      disabled={logsLoading}
+                    >
+                      <RefreshCw className={`h-3 w-3 ${logsLoading ? 'animate-spin' : ''}`} />
+                      Reload
+                    </Button>
+                  )}
+
+                  {activeSession.status === 'running' && (
+                    <Button
+                      type="button"
+                      variant="destructive"
+                      size="xs"
+                      onClick={() => handleStop(activeSession.id)}
+                    >
+                      <Square className="h-3 w-3" />
+                      Stop
+                    </Button>
+                  )}
                 </div>
+              )}
+            </div>
+
+            {/* Console Body */}
+            <div className="flex flex-1 flex-col bg-[var(--cui-canvas)]">
+              {activeSession && projectId ? (
+                activeSession.status === 'running' && consoleView === 'terminal' ? (
+                  <EmulationTerminal projectId={projectId} session={activeSession} />
+                ) : (
+                  <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                    {activeSession.error_message && (
+                      <div className="rounded-lg border border-destructive/35 bg-destructive/10 p-3.5 text-xs text-rose-300">
+                        <div className="flex items-start gap-2">
+                          <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <p className="font-medium">Emulation error</p>
+                            <pre className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] text-rose-200/90">
+                              {activeSession.error_message}
+                            </pre>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {logsLoading ? (
+                      <div className="py-12 flex justify-center">
+                        <PixelLoader
+                          size="sm"
+                          label="Loading session logs."
+                          className="text-xs text-muted-foreground"
+                        />
+                      </div>
+                    ) : (
+                      <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground/90">
+                        {sessionLogs || 'No console output recorded for this session.'}
+                      </pre>
+                    )}
+                  </div>
+                )
+              ) : (
+                <div className="flex flex-1 items-center justify-center p-8">
+                  <DotMatrixEmpty
+                    icon={<TerminalSquare className="h-5 w-5" />}
+                    title="No active emulation session"
+                    description="Pick a binary on the left and start user-mode or system-mode QEMU emulation. Live shell I/O and startup logs will stream here."
+                    className="w-full max-w-lg border-none bg-transparent py-10"
+                  />
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Sessions History Card */}
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-foreground">Sessions</h2>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {sessions.length} {sessions.length === 1 ? 'session' : 'sessions'}
+              </span>
+            </div>
+
+            {sessions.length === 0 ? (
+              <div className="px-5 py-8 text-center text-xs text-muted-foreground">
+                No emulation sessions have been started yet.
+              </div>
+            ) : (
+              <div className="divide-y divide-border/70">
+                {sessions.map((session) => {
+                  const meta = STATUS_META[session.status] ?? STATUS_META.stopped
+                  const isSelected = activeSessionId === session.id
+                  return (
+                    <div
+                      key={session.id}
+                      onClick={() => void handleSelectSession(session)}
+                      className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors duration-100 cursor-pointer ${
+                        isSelected ? 'bg-[var(--cui-tint)]' : 'hover:bg-[var(--cui-tint)]/55'
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-3">
+                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className="truncate font-mono font-medium text-foreground">
+                              {session.binary_path || `${session.mode} mode`}
+                            </span>
+                            <span className="text-[var(--cui-text-tertiary)]">·</span>
+                            <span className={meta.text}>{meta.label}</span>
+                          </div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--cui-text-tertiary)]">
+                            <span>{session.mode === 'user' ? 'User mode' : 'System mode'}</span>
+                            {session.architecture && (
+                              <>
+                                <span>·</span>
+                                <span>{session.architecture}</span>
+                              </>
+                            )}
+                            <span>·</span>
+                            <span>{formatDate(session.created_at)}</span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        className="flex items-center gap-1.5 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {session.status === 'running' && (
+                          <>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="xs"
+                              onClick={() => void handleSelectSession(session, 'terminal')}
+                            >
+                              <TerminalSquare className="h-3 w-3" />
+                              Connect
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="xs"
+                              onClick={() => void handleStop(session.id)}
+                            >
+                              <Square className="h-3 w-3" />
+                              Stop
+                            </Button>
+                          </>
+                        )}
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          onClick={() => void handleSelectSession(session, 'logs')}
+                        >
+                          <FileText className="h-3 w-3" />
+                          Logs
+                        </Button>
+                      </div>
+                    </div>
+                  )
+                })}
               </div>
             )}
-          </div>
-
-          {/* Session list */}
-          <div className="space-y-3">
-            <h2 className="text-sm font-semibold uppercase tracking-wide text-muted-foreground">
-              Sessions ({sessions.length})
-            </h2>
-
-            {sessions.length === 0 && (
-              <p className="text-xs text-muted-foreground/60">No emulation sessions yet</p>
-            )}
-
-            {sessions.map((session) => (
-              <SessionCard
-                key={session.id}
-                session={session}
-                isActive={activeSession?.id === session.id}
-                projectId={projectId!}
-                onConnect={() => handleConnect(session)}
-                onStop={() => handleStop(session.id)}
-              />
-            ))}
-          </div>
-        </div>
-
-        {/* Center panel — terminal */}
-        <div className="relative flex-1 bg-[#0a0a0b]">
-          {showTerminal && activeSession && projectId ? (
-            <EmulationTerminal
-              projectId={projectId}
-              session={activeSession}
-              onClose={() => setShowTerminal(false)}
-            />
-          ) : (
-            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              <div className="text-center">
-                <TerminalSquare className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-                <p>Start an emulation session or connect to a running one</p>
-                <p className="mt-1 text-xs text-muted-foreground/60">
-                  The terminal will appear here when a session is active
-                </p>
-              </div>
-            </div>
-          )}
-
+          </section>
         </div>
       </div>
-    </div>
-  )
-}
-
-// ── Session card with error display and log viewer ──
-
-interface SessionCardProps {
-  session: EmulationSession
-  isActive: boolean
-  projectId: string
-  onConnect: () => void
-  onStop: () => void
-}
-
-function SessionCard({ session, isActive, projectId, onConnect, onStop }: SessionCardProps) {
-  const statusCfg = STATUS_CONFIG[session.status] || STATUS_CONFIG.stopped
-  const [showLogs, setShowLogs] = useState(false)
-  const [logs, setLogs] = useState<string | null>(null)
-  const [logsLoading, setLogsLoading] = useState(false)
-
-  const handleViewLogs = async () => {
-    if (showLogs) {
-      setShowLogs(false)
-      return
-    }
-    setShowLogs(true)
-    setLogsLoading(true)
-    try {
-      const logText = await getSessionLogs(projectId, session.id)
-      setLogs(logText)
-    } catch {
-      setLogs('Failed to fetch logs')
-    } finally {
-      setLogsLoading(false)
-    }
-  }
-
-  return (
-    <div
-      className={`rounded-lg border p-3 transition-colors ${
-        isActive
-          ? 'border-primary/50 bg-primary/5'
-          : 'border-border hover:border-border/80'
-      }`}
-    >
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
-          <Badge className={`text-[10px] ${statusCfg.className}`}>
-            {statusCfg.label}
-          </Badge>
-          <span className="text-xs font-medium">
-            {session.mode === 'user' ? 'User' : 'System'} Mode
-          </span>
-        </div>
-        {session.architecture && (
-          <Badge variant="outline" className="text-[10px]">
-            {session.architecture}
-          </Badge>
-        )}
-      </div>
-
-      {session.binary_path && (
-        <p className="mt-1 truncate text-xs text-muted-foreground font-mono">
-          {session.binary_path}
-        </p>
-      )}
-
-      <div className="mt-1 flex items-center gap-2 text-[10px] text-muted-foreground">
-        <Clock className="h-3 w-3" />
-        {formatDate(session.created_at)}
-      </div>
-
-      {/* Error message — prominent display */}
-      {session.error_message && (
-        <div className="mt-2 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">
-          <div className="flex items-start gap-2">
-            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-            <div className="min-w-0">
-              <p className="font-medium">Emulation failed</p>
-              <pre className="mt-1 max-h-40 overflow-auto whitespace-pre-wrap break-words text-[11px] opacity-90 font-mono">
-                {session.error_message}
-              </pre>
-            </div>
-          </div>
-        </div>
-      )}
-
-      <div className="mt-2 flex flex-wrap gap-2">
-        {session.status === 'running' && (
-          <>
-            <Button
-              variant="outline"
-              size="sm"
-              className="h-7 text-xs"
-              onClick={onConnect}
-            >
-              <TerminalSquare className="mr-1 h-3 w-3" />
-              Connect
-            </Button>
-            <Button
-              variant="destructive"
-              size="sm"
-              className="h-7 text-xs"
-              onClick={onStop}
-            >
-              <Square className="mr-1 h-3 w-3" />
-              Stop
-            </Button>
-          </>
-        )}
-        {/* View Logs button — available for any session with a container */}
-        <Button
-          variant="ghost"
-          size="sm"
-          className="h-7 text-xs"
-          onClick={handleViewLogs}
-        >
-          <FileText className="mr-1 h-3 w-3" />
-          Logs
-          {showLogs ? <ChevronUp className="ml-1 h-3 w-3" /> : <ChevronDown className="ml-1 h-3 w-3" />}
-        </Button>
-      </div>
-
-      {/* Expandable log viewer */}
-      {showLogs && (
-        <div className="mt-2 rounded-md border border-border bg-[#0a0a0b] p-2">
-          {logsLoading ? (
-            <div className="flex items-center gap-2 py-2 text-xs text-muted-foreground">
-              <Loader2 className="h-3 w-3 animate-spin" />
-              Loading logs...
-            </div>
-          ) : (
-            <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words text-[11px] text-zinc-300 font-mono">
-              {logs || 'No logs available'}
-            </pre>
-          )}
-        </div>
-      )}
     </div>
   )
 }
 
 // ── Embedded terminal component ──
 
-interface EmulationTerminalProps {
+function EmulationTerminal({
+  projectId,
+  session,
+}: {
   projectId: string
   session: EmulationSession
-  onClose: () => void
-}
-
-function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalProps) {
+}) {
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
@@ -915,28 +1031,28 @@ function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalPro
     const term = new Terminal({
       cursorBlink: true,
       fontSize: 13,
-      fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
+      fontFamily: '"IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
       theme: {
-        background: '#0a0a0b',
-        foreground: '#e4e4e7',
-        cursor: '#e4e4e7',
-        selectionBackground: '#27272a',
-        black: '#09090b',
-        red: '#ef4444',
-        green: '#22c55e',
-        yellow: '#eab308',
-        blue: '#3b82f6',
-        magenta: '#a855f7',
-        cyan: '#06b6d4',
-        white: '#e4e4e7',
-        brightBlack: '#52525b',
-        brightRed: '#f87171',
-        brightGreen: '#4ade80',
-        brightYellow: '#facc15',
-        brightBlue: '#60a5fa',
-        brightMagenta: '#c084fc',
-        brightCyan: '#22d3ee',
-        brightWhite: '#fafafa',
+        background: '#121416',
+        foreground: '#f2f3f5',
+        cursor: '#ff570a',
+        selectionBackground: '#242629',
+        black: '#121416',
+        red: '#f87171',
+        green: '#34d399',
+        yellow: '#fbbf24',
+        blue: '#60a5fa',
+        magenta: '#c084fc',
+        cyan: '#22d3ee',
+        white: '#f2f3f5',
+        brightBlack: '#6c7078',
+        brightRed: '#fca5a5',
+        brightGreen: '#6ee7b7',
+        brightYellow: '#fde68a',
+        brightBlue: '#93c5fd',
+        brightMagenta: '#d8b4fe',
+        brightCyan: '#67e8f9',
+        brightWhite: '#ffffff',
       },
       scrollback: 5000,
       convertEol: true,
@@ -971,7 +1087,6 @@ function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalPro
           } else if (msg.type === 'error') {
             term.write(`\r\n\x1b[31mError: ${msg.data}\x1b[0m\r\n`)
           }
-          // Ignore ping/pong messages (keepalive)
         } catch {
           term.write(event.data)
         }
@@ -983,7 +1098,9 @@ function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalPro
         const attempt = reconnectAttemptRef.current
         if (attempt < MAX_RECONNECT_ATTEMPTS) {
           const delay = Math.min(RECONNECT_BASE_DELAY * Math.pow(1.5, attempt), 10000)
-          term.write(`\r\n\x1b[90m[Disconnected — reconnecting in ${Math.round(delay / 1000)}s...]\x1b[0m\r\n`)
+          term.write(
+            `\r\n\x1b[90m[Disconnected — reconnecting in ${Math.round(delay / 1000)}s...]\x1b[0m\r\n`,
+          )
           reconnectAttemptRef.current = attempt + 1
           reconnectTimerRef.current = setTimeout(connectWebSocket, delay)
         } else {
@@ -1000,9 +1117,7 @@ function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalPro
         }
       }
 
-      ws.onerror = () => {
-        // onclose will fire after onerror, reconnect handled there
-      }
+      ws.onerror = () => {}
     }
 
     connectWebSocket()
@@ -1032,7 +1147,6 @@ function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalPro
     }
   }, [projectId, session.id, session.status])
 
-  // Resize observer
   useEffect(() => {
     if (!containerRef.current) return
 
@@ -1054,31 +1168,5 @@ function EmulationTerminal({ projectId, session, onClose }: EmulationTerminalPro
     return () => observer.disconnect()
   }, [])
 
-  return (
-    <div className="flex h-full flex-col">
-      {/* Terminal header */}
-      <div className="flex items-center gap-2 border-b border-border bg-[#0a0a0b] px-3 py-1.5">
-        <TerminalSquare className="h-3.5 w-3.5 text-muted-foreground" />
-        <span className="text-xs font-medium text-muted-foreground">
-          Emulation Terminal — {session.mode} mode
-          {session.architecture ? ` (${session.architecture})` : ''}
-        </span>
-        <Badge
-          className={`ml-auto text-[10px] ${STATUS_CONFIG[session.status]?.className || ''}`}
-        >
-          {session.status}
-        </Badge>
-        <button
-          onClick={onClose}
-          className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
-          title="Close terminal"
-        >
-          <Square className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      {/* Terminal container */}
-      <div ref={containerRef} className="flex-1 px-1 py-1" />
-    </div>
-  )
+  return <div ref={containerRef} className="min-h-[420px] flex-1 p-2" />
 }
