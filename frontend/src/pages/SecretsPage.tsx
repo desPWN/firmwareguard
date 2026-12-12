@@ -15,7 +15,11 @@ import {
   X,
   FolderOpen,
 } from 'lucide-react'
-import { DotMatrixEmpty, PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
+import {
+  DotMatrixEmpty,
+  PageLoadingSkeleton,
+  TabPanelTransition,
+} from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { getFirmwareSecrets, exportSecretsToFindings } from '@/api/analysis'
@@ -597,8 +601,14 @@ export default function SecretsPage() {
         </div>
       </div>
 
-      {/* TAB: Keys & Certificates */}
-      {activeTab === 'keys_certs' && (
+      <TabPanelTransition
+        activeKey={activeTab}
+        variant={activeTab === 'accounts' || activeTab === 'generic' ? 'table' : 'list'}
+      >
+        {(visibleTab) => (
+          <>
+            {/* TAB: Keys & Certificates */}
+            {visibleTab === 'keys_certs' && (
         <div className="space-y-6">
           <section className="overflow-hidden rounded-xl border border-border bg-card">
             <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
@@ -808,8 +818,8 @@ export default function SecretsPage() {
         </div>
       )}
 
-      {/* TAB: Accounts & Passwords */}
-      {activeTab === 'accounts' && (
+            {/* TAB: Accounts & Passwords */}
+            {visibleTab === 'accounts' && (
         <section className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
             <div>
@@ -978,8 +988,8 @@ export default function SecretsPage() {
         </section>
       )}
 
-      {/* TAB: Router Defaults */}
-      {activeTab === 'router_creds' && (
+            {/* TAB: Router Defaults */}
+            {visibleTab === 'router_creds' && (
         <section className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
             <div>
@@ -1099,8 +1109,8 @@ export default function SecretsPage() {
         </section>
       )}
 
-      {/* TAB: Tokens & Hardcoded Secrets */}
-      {activeTab === 'generic' && (
+            {/* TAB: Tokens & Hardcoded Secrets */}
+            {visibleTab === 'generic' && (
         <section className="overflow-hidden rounded-xl border border-border bg-card">
           <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
             <div>
@@ -1219,6 +1229,9 @@ export default function SecretsPage() {
           )}
         </section>
       )}
+          </>
+        )}
+      </TabPanelTransition>
     </div>
   )
 }

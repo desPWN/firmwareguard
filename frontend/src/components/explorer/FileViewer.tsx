@@ -3,6 +3,7 @@ import { Loader2, FileSearch, AlertTriangle, Search, Save, Copy, Check } from 'l
 import Editor from '@monaco-editor/react'
 import { useParams } from 'react-router-dom'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { TabPanelTransition } from '@/components/ui/coderabbit-loader'
 import { useExplorerStore } from '@/stores/explorerStore'
 import { getMonacoLanguage } from '@/utils/fileIcons'
 import { registerAssemblyLanguage } from '@/utils/monacoAssembly'
@@ -319,56 +320,63 @@ function BinaryTabs({
         <TabsTrigger value="info">Info</TabsTrigger>
       </TabsList>
 
-      <TabsContent value="content" className="flex flex-1 flex-col overflow-hidden mt-0 p-0">
-        <div className="flex-1 overflow-hidden">
-          <HexViewer projectId={projectId} filePath={filePath} fileSize={fileInfo.size} />
-        </div>
-        {fileInfo.elf_info && (
-          <div className="border-t border-border p-4">
-            <BinaryInfo fileInfo={fileInfo} />
+      <TabPanelTransition
+        activeKey={activeTab}
+        variant="code"
+        className="flex flex-1 flex-col overflow-hidden"
+        contentClassName="flex flex-1 flex-col overflow-hidden"
+      >
+        <TabsContent value="content" className="flex flex-1 flex-col overflow-hidden mt-0 p-0">
+          <div className="flex-1 overflow-hidden">
+            <HexViewer projectId={projectId} filePath={filePath} fileSize={fileInfo.size} />
           </div>
+          {fileInfo.elf_info && (
+            <div className="border-t border-border p-4">
+              <BinaryInfo fileInfo={fileInfo} />
+            </div>
+          )}
+        </TabsContent>
+
+        {isElf && (
+          <TabsContent value="functions" className="flex-1 overflow-hidden mt-0 p-0">
+            <FunctionListPanel
+              functions={functions}
+              imports={imports}
+              loading={functionsLoading}
+              error={functionsError}
+              selectedFunction={selectedFunction}
+              onSelectFunction={handleSelectFunction}
+            />
+          </TabsContent>
         )}
-      </TabsContent>
 
-      {isElf && (
-        <TabsContent value="functions" className="flex-1 overflow-hidden mt-0 p-0">
-          <FunctionListPanel
-            functions={functions}
-            imports={imports}
-            loading={functionsLoading}
-            error={functionsError}
-            selectedFunction={selectedFunction}
-            onSelectFunction={handleSelectFunction}
-          />
+        {isElf && selectedFunction && (
+          <TabsContent value="disasm" className="flex-1 overflow-hidden mt-0 p-0">
+            <DisassemblyPanel
+              functionName={selectedFunction}
+              disassembly={disasm}
+              loading={disasmLoading}
+            />
+          </TabsContent>
+        )}
+
+        {isElf && selectedFunction && (
+          <TabsContent value="decompile" className="flex-1 overflow-hidden mt-0 p-0">
+            <DecompilationPanel
+              functionName={selectedFunction}
+              binaryPath={filePath}
+              decompilation={decompilation}
+              loading={decompilationLoading}
+              cleanedCode={cleanedCode}
+              cleanedCodeChecked={cleanedCodeChecked}
+            />
+          </TabsContent>
+        )}
+
+        <TabsContent value="info" className="flex-1 overflow-auto mt-0 p-4">
+          <FileInfoPanel fileInfo={fileInfo} infoLoading={infoLoading} />
         </TabsContent>
-      )}
-
-      {isElf && selectedFunction && (
-        <TabsContent value="disasm" className="flex-1 overflow-hidden mt-0 p-0">
-          <DisassemblyPanel
-            functionName={selectedFunction}
-            disassembly={disasm}
-            loading={disasmLoading}
-          />
-        </TabsContent>
-      )}
-
-      {isElf && selectedFunction && (
-        <TabsContent value="decompile" className="flex-1 overflow-hidden mt-0 p-0">
-          <DecompilationPanel
-            functionName={selectedFunction}
-            binaryPath={filePath}
-            decompilation={decompilation}
-            loading={decompilationLoading}
-            cleanedCode={cleanedCode}
-            cleanedCodeChecked={cleanedCodeChecked}
-          />
-        </TabsContent>
-      )}
-
-      <TabsContent value="info" className="flex-1 overflow-auto mt-0 p-4">
-        <FileInfoPanel fileInfo={fileInfo} infoLoading={infoLoading} />
-      </TabsContent>
+      </TabPanelTransition>
     </Tabs>
   )
 }
@@ -721,6 +729,7 @@ function DecompilationPanel({
 
 function TextTabs({
   selectedNode,
+  selectedPath,
   fileContent,
   fileInfo,
   infoLoading,
@@ -731,49 +740,62 @@ function TextTabs({
   fileInfo: import('@/types').FileInfo | null
   infoLoading: boolean
 }) {
+  const [textTab, setTextTab] = useState('content')
+
+  useEffect(() => {
+    setTextTab('content')
+  }, [selectedPath])
+
   return (
-    <Tabs defaultValue="content" className="flex flex-1 flex-col overflow-hidden">
+    <Tabs value={textTab} onValueChange={setTextTab} className="flex flex-1 flex-col overflow-hidden">
       <TabsList className="mx-4 mt-2 w-fit">
         <TabsTrigger value="content">Content</TabsTrigger>
         <TabsTrigger value="info">Info</TabsTrigger>
       </TabsList>
 
-      <TabsContent value="content" className="flex-1 overflow-hidden mt-0 p-0">
-        <div className="flex h-full flex-col">
-          {fileContent.truncated && (
-            <div className="mx-4 mt-2 flex items-center gap-2 rounded-md border border-yellow-500/30 bg-yellow-500/10 px-3 py-2 text-xs text-yellow-400">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-              File content truncated. Only a portion of the file is shown.
+      <TabPanelTransition
+        activeKey={textTab}
+        variant="code"
+        className="flex flex-1 flex-col overflow-hidden"
+        contentClassName="flex flex-1 flex-col overflow-hidden"
+      >
+        <TabsContent value="content" className="flex-1 overflow-hidden mt-0 p-0">
+          <div className="flex h-full flex-col">
+            {fileContent.truncated && (
+              <div className="mx-4 mt-2 flex items-center gap-2 rounded-md border border-yellow-500/30 bg-yellow-500/10 px-3 py-2 text-xs text-yellow-400">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                File content truncated. Only a portion of the file is shown.
+              </div>
+            )}
+            <div className="flex-1">
+              <Editor
+                language={getMonacoLanguage(selectedNode?.name ?? '', fileContent.content)}
+                value={fileContent.content}
+                theme="vs-dark"
+                beforeMount={(monaco) => {
+                  registerAssemblyLanguage(monaco)
+                  registerShellLanguage(monaco)
+                }}
+                options={{
+                  readOnly: true,
+                  minimap: { enabled: false },
+                  scrollBeyondLastLine: false,
+                  fontSize: 13,
+                  lineNumbers: 'on',
+                  wordWrap: 'on',
+                  renderLineHighlight: 'none',
+                  contextmenu: false,
+                  automaticLayout: true,
+                }}
+              />
             </div>
-          )}
-          <div className="flex-1">
-            <Editor
-              language={getMonacoLanguage(selectedNode?.name ?? '', fileContent.content)}
-              value={fileContent.content}
-              theme="vs-dark"
-              beforeMount={(monaco) => {
-                registerAssemblyLanguage(monaco)
-                registerShellLanguage(monaco)
-              }}
-              options={{
-                readOnly: true,
-                minimap: { enabled: false },
-                scrollBeyondLastLine: false,
-                fontSize: 13,
-                lineNumbers: 'on',
-                wordWrap: 'on',
-                renderLineHighlight: 'none',
-                contextmenu: false,
-                automaticLayout: true,
-              }}
-            />
           </div>
-        </div>
-      </TabsContent>
+        </TabsContent>
 
-      <TabsContent value="info" className="flex-1 overflow-auto mt-0 p-4">
-        <FileInfoPanel fileInfo={fileInfo} infoLoading={infoLoading} />
-      </TabsContent>
+        <TabsContent value="info" className="flex-1 overflow-auto mt-0 p-4">
+          <FileInfoPanel fileInfo={fileInfo} infoLoading={infoLoading} />
+        </TabsContent>
+      </TabPanelTransition>
     </Tabs>
   )
 }

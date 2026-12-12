@@ -13,6 +13,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { FlapCounter } from '@/components/ui/split-flap'
+import { TabPanelTransition } from '@/components/ui/coderabbit-loader'
 import { listFirmware } from '@/api/firmware'
 import { diffFirmware, diffBinary } from '@/api/comparison'
 import { formatFileSize } from '@/utils/format'
@@ -212,18 +213,18 @@ export default function ComparisonPage() {
           </div>
 
           {/* Tabs */}
-          <div className="flex gap-1 border-b">
+          <div className="flex gap-1 border-b border-border">
             <button
-              className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-                tab === 'files' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
+              className={`-mb-px px-4 py-2 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+                tab === 'files' ? 'border-[var(--cui-accent)] text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
               onClick={() => setTab('files')}
             >
               Files ({allEntries.length})
             </button>
             <button
-              className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-                tab === 'binaries' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
+              className={`-mb-px px-4 py-2 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+                tab === 'binaries' ? 'border-[var(--cui-accent)] text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
               }`}
               onClick={() => setTab('binaries')}
             >
@@ -231,8 +232,8 @@ export default function ComparisonPage() {
             </button>
             {binDiff && (
               <button
-                className={`px-4 py-2 text-sm font-medium border-b-2 transition-colors ${
-                  tab === 'binary-detail' ? 'border-primary text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
+                className={`-mb-px px-4 py-2 text-sm font-medium border-b-2 transition-colors cursor-pointer ${
+                  tab === 'binary-detail' ? 'border-[var(--cui-accent)] text-foreground' : 'border-transparent text-muted-foreground hover:text-foreground'
                 }`}
                 onClick={() => setTab('binary-detail')}
               >
@@ -242,8 +243,15 @@ export default function ComparisonPage() {
             )}
           </div>
 
+          <TabPanelTransition
+            activeKey={tab}
+            variant="table"
+            loading={tab === 'binary-detail' && binLoading}
+          >
+            {(visibleTab) => (
+              <>
           {/* Files tab */}
-          {tab === 'files' && (
+          {visibleTab === 'files' && (
             <Card>
               <CardHeader className="pb-3">
                 <div className="flex items-center justify-between">
@@ -316,7 +324,7 @@ export default function ComparisonPage() {
           )}
 
           {/* Binaries tab */}
-          {tab === 'binaries' && (
+          {visibleTab === 'binaries' && (
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-base">Modified Binaries</CardTitle>
@@ -361,7 +369,7 @@ export default function ComparisonPage() {
           )}
 
           {/* Binary detail tab */}
-          {tab === 'binary-detail' && (
+          {visibleTab === 'binary-detail' && (
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-base flex items-center gap-2">
@@ -452,6 +460,9 @@ export default function ComparisonPage() {
               </CardContent>
             </Card>
           )}
+              </>
+            )}
+          </TabPanelTransition>
         </>
       )}
 

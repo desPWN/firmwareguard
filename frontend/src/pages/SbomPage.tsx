@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import {
   Package,
@@ -16,7 +16,12 @@ import {
   ArrowUp,
   ArrowDown,
 } from 'lucide-react'
-import { DotMatrixEmpty, PageLoadingSkeleton, PixelLoader } from '@/components/ui/coderabbit-loader'
+import {
+  DotMatrixEmpty,
+  PageLoadingSkeleton,
+  PixelLoader,
+  TabPanelTransition,
+} from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -89,6 +94,8 @@ export default function SbomPage() {
   const [vulnerabilities, setVulnerabilities] = useState<SbomVulnerability[]>([])
   const [summary, setSummary] = useState<SbomSummary | null>(null)
   const [loading, setLoading] = useState(true)
+  const [vulnsLoading, setVulnsLoading] = useState(false)
+  const loadedProjectRef = useRef<string | null>(null)
   const [generating, setGenerating] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [scanResult, setScanResult] = useState<VulnerabilityScanResult | null>(null)
@@ -106,16 +113,30 @@ export default function SbomPage() {
 
   const loadData = useCallback(async () => {
     if (!projectId) return
-    setLoading(true)
+    const isInitial = loadedProjectRef.current !== projectId
+    if (isInitial) setLoading(true)
+    else setVulnsLoading(true)
     try {
-      const [comps, sbomSummary] = await Promise.all([
-        getSbomComponents(projectId).catch(() => []),
-        getVulnerabilitySummary(projectId).catch(() => null),
-      ])
-      setComponents(comps)
-      setSummary(sbomSummary)
+      if (isInitial) {
+        const [comps, sbomSummary] = await Promise.all([
+          getSbomComponents(projectId).catch(() => []),
+          getVulnerabilitySummary(projectId).catch(() => null),
+        ])
+        setComponents(comps)
+        setSummary(sbomSummary)
 
-      if (sbomSummary && sbomSummary.total_vulnerabilities > 0) {
+        if (sbomSummary && sbomSummary.total_vulnerabilities > 0) {
+          const filters: { resolution_status?: string } = {}
+          if (resolutionFilter !== 'all') {
+            filters.resolution_status = resolutionFilter
+          }
+          const vulns = await getVulnerabilities(projectId, filters).catch(() => [])
+          setVulnerabilities(vulns)
+        } else {
+          setVulnerabilities([])
+        }
+        loadedProjectRef.current = projectId
+      } else {
         const filters: { resolution_status?: string } = {}
         if (resolutionFilter !== 'all') {
           filters.resolution_status = resolutionFilter
@@ -125,6 +146,7 @@ export default function SbomPage() {
       }
     } finally {
       setLoading(false)
+      setVulnsLoading(false)
     }
   }, [projectId, resolutionFilter])
 
@@ -448,35 +470,45 @@ export default function SbomPage() {
             />
           </div>
 
-          {tab === 'components' && (
-            <ComponentsTab
-              components={filteredComponents}
-              typeFilter={typeFilter}
-              nameSearch={nameSearch}
-              onTypeFilter={setTypeFilter}
-              onNameSearch={setNameSearch}
-              expandedComp={expandedComp}
-              onToggleExpand={(id) => setExpandedComp((prev) => (prev === id ? null : id))}
-              allTypes={[...new Set(components.map((c) => c.type))]}
-            />
-          )}
+          <TabPanelTransition
+            activeKey={tab}
+            variant={tab === 'components' ? 'list' : 'table'}
+            loading={tab === 'vulnerabilities' && vulnsLoading}
+          >
+            {(visibleTab) => (
+              <>
+                {visibleTab === 'components' && (
+                  <ComponentsTab
+                    components={filteredComponents}
+                    typeFilter={typeFilter}
+                    nameSearch={nameSearch}
+                    onTypeFilter={setTypeFilter}
+                    onNameSearch={setNameSearch}
+                    expandedComp={expandedComp}
+                    onToggleExpand={(id) => setExpandedComp((prev) => (prev === id ? null : id))}
+                    allTypes={[...new Set(components.map((c) => c.type))]}
+                  />
+                )}
 
-          {tab === 'vulnerabilities' && (
-            <VulnerabilitiesTab
-              vulnerabilities={filteredVulns}
-              sevFilter={sevFilter}
-              onSevFilter={setSevFilter}
-              resolutionFilter={resolutionFilter}
-              onResolutionFilter={setResolutionFilter}
-              actionMenuId={actionMenuId}
-              onActionMenu={setActionMenuId}
-              onResolve={handleResolve}
-              justificationDialog={justificationDialog}
-              onJustificationDialog={setJustificationDialog}
-              justificationText={justificationText}
-              onJustificationText={setJustificationText}
-            />
-          )}
+                {visibleTab === 'vulnerabilities' && (
+                  <VulnerabilitiesTab
+                    vulnerabilities={filteredVulns}
+                    sevFilter={sevFilter}
+                    onSevFilter={setSevFilter}
+                    resolutionFilter={resolutionFilter}
+                    onResolutionFilter={setResolutionFilter}
+                    actionMenuId={actionMenuId}
+                    onActionMenu={setActionMenuId}
+                    onResolve={handleResolve}
+                    justificationDialog={justificationDialog}
+                    onJustificationDialog={setJustificationDialog}
+                    justificationText={justificationText}
+                    onJustificationText={setJustificationText}
+                  />
+                )}
+              </>
+            )}
+          </TabPanelTransition>
         </>
       )}
     </div>

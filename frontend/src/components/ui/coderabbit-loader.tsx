@@ -390,3 +390,206 @@ export function DotMatrixEmpty({
     </div>
   )
 }
+
+export type TabPanelSkeletonVariant = 'table' | 'list' | 'code'
+
+const TABLE_ROW_WIDTHS = ['w-36', 'w-44', 'w-32', 'w-48', 'w-40', 'w-36']
+const CODE_LINE_WIDTHS = ['w-4/5', 'w-2/3', 'w-3/4', 'w-1/2', 'w-5/6', 'w-2/5', 'w-3/5', 'w-3/4']
+
+export function TabPanelSkeleton({
+  variant = 'table',
+  rows = 6,
+  label,
+  className,
+}: {
+  variant?: TabPanelSkeletonVariant
+  rows?: number
+  label?: string
+  className?: string
+}) {
+  if (variant === 'code') {
+    return (
+      <div
+        className={cn('space-y-3 p-4', className)}
+        aria-busy="true"
+        aria-live="polite"
+      >
+        <div className="flex items-center justify-between border-b border-border pb-3">
+          <PixelSkeleton className="h-3.5 w-40" />
+          <PixelLoader size="xs" label={label ?? 'Loading view.'} className="text-xs text-muted-foreground" />
+        </div>
+        <div className="space-y-2.5 pt-1">
+          {Array.from({ length: Math.max(rows, 8) }).map((_, i) => (
+            <div key={i} className="flex items-center gap-3">
+              <PixelSkeleton className="h-3 w-7 shrink-0 opacity-60" />
+              <PixelSkeleton
+                className={cn('h-3', CODE_LINE_WIDTHS[i % CODE_LINE_WIDTHS.length])}
+              />
+            </div>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  if (variant === 'list') {
+    return (
+      <div className={cn('space-y-4', className)} aria-busy="true" aria-live="polite">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <PixelSkeleton className="h-8 w-56 rounded-lg" />
+            <PixelSkeleton className="h-8 w-44 rounded-lg" />
+          </div>
+          <PixelSkeleton className="h-3.5 w-24" />
+        </div>
+
+        <div className="overflow-hidden rounded-xl border border-border bg-card divide-y divide-border/70">
+          {Array.from({ length: rows }).map((_, i) => (
+            <div key={i} className="flex items-center justify-between gap-4 px-5 py-3.5">
+              <div className="space-y-2">
+                <PixelSkeleton className={cn('h-3.5', TABLE_ROW_WIDTHS[i % TABLE_ROW_WIDTHS.length])} />
+                <PixelSkeleton className="h-2.5 w-60 max-w-full opacity-75" />
+              </div>
+              <div className="flex items-center gap-5 shrink-0">
+                <PixelSkeleton className="hidden sm:block h-3 w-14" />
+                <PixelSkeleton className="h-3.5 w-16" />
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className={cn('space-y-4', className)} aria-busy="true" aria-live="polite">
+      <div className="overflow-hidden rounded-xl border border-border bg-card">
+        <div className="flex items-center justify-between border-b border-border px-5 py-3.5">
+          <div className="space-y-1.5">
+            <PixelSkeleton className="h-4 w-44" />
+            <PixelSkeleton className="h-3 w-72 max-w-full opacity-75" />
+          </div>
+          {label ? (
+            <PixelLoader size="xs" label={label} className="text-xs text-muted-foreground" />
+          ) : (
+            <PixelSkeleton className="h-3.5 w-14" />
+          )}
+        </div>
+        <div className="flex items-center justify-between border-b border-border bg-[var(--cui-base-0)]/55 px-5 py-2.5">
+          <div className="flex items-center gap-8">
+            <PixelSkeleton className="h-3 w-16" />
+            <PixelSkeleton className="h-3 w-24" />
+            <PixelSkeleton className="hidden sm:block h-3 w-20" />
+            <PixelSkeleton className="hidden md:block h-3 w-28" />
+          </div>
+          <PixelSkeleton className="h-3 w-16" />
+        </div>
+        <div className="divide-y divide-border/70">
+          {Array.from({ length: rows }).map((_, i) => (
+            <div key={i} className="flex items-center justify-between gap-4 px-5 py-3">
+              <div className="flex items-center gap-6 min-w-0">
+                <PixelSkeleton className="h-3 w-16 shrink-0" />
+                <PixelSkeleton
+                  className={cn('h-3', TABLE_ROW_WIDTHS[i % TABLE_ROW_WIDTHS.length])}
+                />
+                <PixelSkeleton className="hidden md:block h-3 w-24 opacity-75" />
+              </div>
+              <PixelSkeleton className="h-3 w-20 shrink-0" />
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function TabPanelTransition<T extends string>({
+  activeKey,
+  variant = 'table',
+  rows = 6,
+  loading = false,
+  label,
+  className,
+  contentClassName,
+  children,
+}: {
+  activeKey: T
+  variant?: TabPanelSkeletonVariant
+  rows?: number
+  loading?: boolean
+  label?: string
+  className?: string
+  contentClassName?: string
+  children: React.ReactNode | ((renderedKey: T) => React.ReactNode)
+}) {
+  const [renderedKey, setRenderedKey] = React.useState<T>(activeKey)
+  const [phase, setPhase] = React.useState<'idle' | 'loading' | 'fading'>('idle')
+  const prevKeyRef = React.useRef<T>(activeKey)
+
+  React.useEffect(() => {
+    if (prevKeyRef.current === activeKey) return
+    prevKeyRef.current = activeKey
+
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+    if (reduceMotion) {
+      setRenderedKey(activeKey)
+      setPhase('idle')
+      return
+    }
+
+    setPhase('loading')
+
+    const mountTimer = window.setTimeout(() => {
+      React.startTransition(() => {
+        setRenderedKey(activeKey)
+      })
+    }, 24)
+
+    const fadeTimer = window.setTimeout(() => {
+      setPhase('fading')
+    }, 210)
+
+    const doneTimer = window.setTimeout(() => {
+      setPhase('idle')
+    }, 330)
+
+    return () => {
+      window.clearTimeout(mountTimer)
+      window.clearTimeout(fadeTimer)
+      window.clearTimeout(doneTimer)
+    }
+  }, [activeKey])
+
+  const showSkeleton = loading || phase !== 'idle'
+  const hideContent = loading || phase === 'loading'
+  const content = typeof children === 'function' ? children(renderedKey) : children
+
+  return (
+    <div className={cn('relative', showSkeleton && 'min-h-[340px]', className)}>
+      <div
+        className={cn(
+          'transition-opacity duration-120 ease-[cubic-bezier(0.16,1,0.3,1)]',
+          hideContent ? 'pointer-events-none select-none opacity-0' : 'opacity-100',
+          contentClassName,
+        )}
+      >
+        {content}
+      </div>
+
+      {showSkeleton && (
+        <div
+          aria-hidden={!loading}
+          className={cn(
+            'pointer-events-none absolute inset-0 z-10 overflow-hidden bg-background transition-opacity duration-120 ease-[cubic-bezier(0.16,1,0.3,1)]',
+            !loading && phase === 'fading' ? 'opacity-0' : 'opacity-100',
+          )}
+        >
+          <TabPanelSkeleton variant={variant} rows={rows} label={label} />
+        </div>
+      )}
+    </div>
+  )
+}
