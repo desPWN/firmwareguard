@@ -12,7 +12,6 @@ const SIZE_MAP: Record<PixelLoaderSize, { box: string; cell: string; gap: string
   lg: { box: 'size-5', cell: 'size-[5px]', gap: 'gap-[2.5px]' },
 }
 
-// Perimeter clockwise trail order around 3x3 grid (center cell pulses softly)
 const TRAIL_STEP: Record<number, number> = {
   0: 0,
   1: 1,
@@ -107,9 +106,15 @@ export function PixelSkeleton({ className }: { className?: string }) {
   return <div aria-hidden="true" className={cn('cr-skeleton', className)} />
 }
 
-export function PageLoadingSkeleton({ label = 'Loading.' }: { label?: string }) {
+export function PageLoadingSkeleton({
+  label = 'Loading.',
+  className,
+}: {
+  label?: string
+  className?: string
+}) {
   return (
-    <div className="space-y-6" aria-busy="true" aria-label={label}>
+    <div className={cn('space-y-6', className)} aria-busy="true" aria-label={label}>
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-2">
           <PixelSkeleton className="h-6 w-52" />
@@ -140,7 +145,7 @@ export function PageLoadingSkeleton({ label = 'Loading.' }: { label?: string }) 
           <PixelLoader size="xs" label={label} className="text-xs text-muted-foreground" />
         </div>
         <div className="divide-y divide-border/70 p-4 space-y-3">
-          {Array.from({ length: 4 }).map((_, i) => (
+          {Array.from({ length: 5 }).map((_, i) => (
             <div key={i} className="flex items-center justify-between gap-4 pt-3 first:pt-0">
               <div className="space-y-1.5 flex-1">
                 <PixelSkeleton className="h-4 w-48" />
@@ -151,6 +156,159 @@ export function PageLoadingSkeleton({ label = 'Loading.' }: { label?: string }) 
           ))}
         </div>
       </div>
+    </div>
+  )
+}
+
+export function SplitWorkbenchSkeleton({
+  fullBleed = true,
+  label = 'Loading workspace.',
+  className,
+}: {
+  fullBleed?: boolean
+  label?: string
+  className?: string
+}) {
+  return (
+    <div
+      aria-busy="true"
+      aria-label={label}
+      className={cn(
+        'flex flex-col bg-background',
+        fullBleed ? '-m-6 h-[calc(100vh-4rem-2px)]' : 'h-full w-full',
+        className,
+      )}
+    >
+      {/* Top action strip skeleton */}
+      <div className="flex items-center justify-between gap-4 border-b border-border px-6 py-3.5">
+        <div className="flex items-center gap-3">
+          <PixelSkeleton className="h-5 w-36" />
+          <PixelSkeleton className="h-5 w-24 rounded-full" />
+        </div>
+        <div className="flex items-center gap-2">
+          <PixelSkeleton className="h-8 w-24 rounded-lg" />
+          <PixelSkeleton className="h-8 w-8 rounded-lg" />
+        </div>
+      </div>
+
+      {/* Two-column CodeRabbit split skeleton */}
+      <div className="flex flex-1 flex-col overflow-hidden lg:flex-row">
+        <div className="w-full shrink-0 border-b border-border p-5 space-y-4 lg:w-[360px] lg:border-b-0 lg:border-r">
+          <div className="space-y-2">
+            <PixelSkeleton className="h-3 w-20" />
+            <PixelSkeleton className="h-9 w-full rounded-lg" />
+          </div>
+          <PixelSkeleton className="h-9 w-full rounded-lg" />
+          <div className="space-y-2 pt-1">
+            <PixelSkeleton className="h-3 w-24" />
+            <PixelSkeleton className="h-9 w-full rounded-lg" />
+          </div>
+          <div className="divide-y divide-border border-y border-border">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="flex items-center justify-between py-3">
+                <PixelSkeleton className="h-3.5 w-36" />
+                <PixelSkeleton className="h-5 w-10 rounded-full" />
+              </div>
+            ))}
+          </div>
+          <div className="flex gap-2 pt-2">
+            <PixelSkeleton className="h-9 flex-1 rounded-lg" />
+            <PixelSkeleton className="h-9 flex-1 rounded-lg" />
+          </div>
+        </div>
+
+        <div className="flex-1 p-6 space-y-5 overflow-hidden">
+          <div className="rounded-xl border border-border bg-card p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <PixelSkeleton className="h-4 w-44" />
+              <PixelLoader size="xs" label={label} className="text-xs text-muted-foreground" />
+            </div>
+            <div className="divide-y divide-border/70">
+              {Array.from({ length: 4 }).map((_, i) => (
+                <div key={i} className="flex items-center justify-between gap-4 py-3.5 first:pt-1 last:pb-0">
+                  <div className="space-y-2 flex-1">
+                    <PixelSkeleton className="h-3.5 w-44" />
+                    <PixelSkeleton className="h-3 w-72 max-w-full" />
+                  </div>
+                  <PixelSkeleton className="h-6 w-14 rounded-full" />
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-border bg-card p-5 space-y-3">
+            <PixelSkeleton className="h-4 w-28" />
+            <PixelSkeleton className="h-3 w-3/4" />
+            <PixelSkeleton className="h-3 w-1/2" />
+            <PixelSkeleton className="h-3 w-2/3" />
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+export function GraphCanvasSkeleton({
+  fullBleed = true,
+  label = 'Building component map.',
+  className,
+}: {
+  fullBleed?: boolean
+  label?: string
+  className?: string
+}) {
+  return (
+    <div
+      aria-busy="true"
+      aria-label={label}
+      className={cn(
+        'cr-dot-matrix relative flex flex-col items-center justify-center overflow-hidden',
+        fullBleed ? '-m-6 h-[calc(100vh-4rem-2px)]' : 'h-full w-full',
+        className,
+      )}
+    >
+      <div className="grid grid-cols-3 gap-8 opacity-65">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div
+            key={i}
+            className="w-36 rounded-xl border border-border bg-card p-3 space-y-2"
+          >
+            <PixelSkeleton className="h-3.5 w-20" />
+            <PixelSkeleton className="h-2.5 w-28" />
+          </div>
+        ))}
+      </div>
+      <div className="mt-6 rounded-lg border border-border bg-card/95 px-4 py-2 elevation-cui-low">
+        <PixelLoader size="sm" tone="accent" label={label} className="text-xs text-muted-foreground" />
+      </div>
+    </div>
+  )
+}
+
+export function RouteSkeleton({
+  pathname,
+  inMain = false,
+}: {
+  pathname: string
+  inMain?: boolean
+}) {
+  if (pathname.includes('/map')) {
+    return <GraphCanvasSkeleton fullBleed={inMain} />
+  }
+  if (
+    pathname.includes('/explore') ||
+    pathname.includes('/findings') ||
+    pathname.includes('/emulation') ||
+    pathname.includes('/fuzzing') ||
+    pathname.includes('/hardware')
+  ) {
+    return <SplitWorkbenchSkeleton fullBleed={inMain} />
+  }
+  return inMain ? (
+    <PageLoadingSkeleton />
+  ) : (
+    <div className="p-6">
+      <PageLoadingSkeleton />
     </div>
   )
 }

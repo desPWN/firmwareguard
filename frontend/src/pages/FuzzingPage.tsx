@@ -18,7 +18,7 @@ import {
   ChevronUp,
   FileText,
 } from 'lucide-react'
-import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
+import { SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatDate } from '@/utils/format'
@@ -277,7 +277,7 @@ export default function FuzzingPage() {
   }
 
   if (loading) {
-    return <CenteredPixelLoader label="Loading fuzzing campaigns." className="h-full" />
+    return <SplitWorkbenchSkeleton label="Loading fuzzing campaigns." />
   }
 
   return (

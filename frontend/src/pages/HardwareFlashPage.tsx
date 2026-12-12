@@ -36,7 +36,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
-import { PixelLoader } from '@/components/ui/coderabbit-loader'
+import { PixelLoader, SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatFileSize } from '@/utils/format'
 import type {
@@ -326,6 +326,10 @@ export default function HardwareFlashPage() {
 
   const booleanOptions = (selectedPreset?.options ?? []).filter((o) => o.type === 'boolean')
   const fieldOptions = (selectedPreset?.options ?? []).filter((o) => o.type !== 'boolean')
+
+  if (loadingStatus && !status) {
+    return <SplitWorkbenchSkeleton label="Connecting to hardware bridge." />
+  }
 
   return (
     <TooltipProvider delayDuration={200}>

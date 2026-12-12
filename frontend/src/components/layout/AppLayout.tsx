@@ -1,5 +1,5 @@
-import { Suspense, useEffect, useMemo, useState } from 'react'
-import { Outlet, useNavigate, useParams } from 'react-router-dom'
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Outlet, useLocation, useNavigate, useParams } from 'react-router-dom'
 import {
   Bug,
   Cpu,
@@ -18,7 +18,7 @@ import {
 } from 'lucide-react'
 import Sidebar from './Sidebar'
 import Header from './Header'
-import { PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
+import { RouteSkeleton } from '@/components/ui/coderabbit-loader'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { useProjectStore } from '@/stores/projectStore'
 
@@ -158,8 +158,12 @@ function QuickJumpDialog({
 }
 
 export default function AppLayout() {
+  const { pathname } = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
+  const [routeLoading, setRouteLoading] = useState(false)
+  const [skeletonFading, setSkeletonFading] = useState(false)
+  const prevPathRef = useRef(pathname)
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -172,6 +176,34 @@ export default function AppLayout() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  // Show a crisp, layout-matched CodeRabbit skeleton on tab switches while the target view hydrates
+  useEffect(() => {
+    if (prevPathRef.current === pathname) return
+    prevPathRef.current = pathname
+
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    if (reduceMotion) {
+      setRouteLoading(false)
+      setSkeletonFading(false)
+      return
+    }
+
+    setRouteLoading(true)
+    setSkeletonFading(false)
+    const fadeTimer = window.setTimeout(() => setSkeletonFading(true), 220)
+    const doneTimer = window.setTimeout(() => {
+      setRouteLoading(false)
+      setSkeletonFading(false)
+    }, 340)
+
+    return () => {
+      window.clearTimeout(fadeTimer)
+      window.clearTimeout(doneTimer)
+    }
+  }, [pathname])
+
   return (
     <div className="flex h-screen overflow-hidden bg-sidebar text-foreground">
       <Sidebar
@@ -181,11 +213,24 @@ export default function AppLayout() {
       />
       <div className="my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background">
         <Header />
-        <main className="flex-1 overflow-auto bg-background p-6">
-          <Suspense fallback={<PageLoadingSkeleton />}>
-            <Outlet />
-          </Suspense>
-        </main>
+        <div className="relative flex flex-1 flex-col overflow-hidden">
+          <main className="flex-1 overflow-auto bg-background p-6">
+            <Suspense fallback={<RouteSkeleton pathname={pathname} inMain />}>
+              <Outlet />
+            </Suspense>
+          </main>
+
+          {routeLoading && (
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 z-20 overflow-hidden bg-background transition-opacity duration-120 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                skeletonFading ? 'opacity-0' : 'opacity-100'
+              }`}
+            >
+              <RouteSkeleton pathname={pathname} />
+            </div>
+          )}
+        </div>
       </div>
       <QuickJumpDialog open={searchOpen} onOpenChange={setSearchOpen} />
     </div>

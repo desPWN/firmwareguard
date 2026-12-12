@@ -20,7 +20,7 @@ import {
 } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
-import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
+import { SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatDate } from '@/utils/format'
@@ -336,7 +336,7 @@ export default function EmulationPage() {
   }
 
   if (loading) {
-    return <CenteredPixelLoader label="Loading emulation sessions." className="h-full" />
+    return <SplitWorkbenchSkeleton label="Loading emulation sessions." />
   }
 
   return (

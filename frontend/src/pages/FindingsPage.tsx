@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react'
 import { useParams } from 'react-router-dom'
 import { ShieldAlert } from 'lucide-react'
-import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
+import { SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
 import { listFindings, updateFinding, deleteFinding } from '@/api/findings'
 import type { Finding, FindingUpdate, Severity, FindingStatus, FindingSource } from '@/types'
 import FindingsList from '@/components/findings/FindingsList'
@@ -66,7 +66,7 @@ export default function FindingsPage() {
   const selectedFinding = findings.find((f) => f.id === selectedId) ?? null
 
   if (loading) {
-    return <CenteredPixelLoader label="Loading findings." />
+    return <SplitWorkbenchSkeleton label="Loading findings." />
   }
 
   return (

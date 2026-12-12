@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useParams } from 'react-router-dom'
 import { AlertTriangle } from 'lucide-react'
-import { CenteredPixelLoader } from '@/components/ui/coderabbit-loader'
+import { GraphCanvasSkeleton } from '@/components/ui/coderabbit-loader'
 import { getComponentMap } from '@/api/componentMap'
 import type { ComponentGraph } from '@/types'
 import ComponentMap from '@/components/component-map/ComponentMap'
@@ -39,16 +39,7 @@ export default function ComponentMapPage() {
   }, [projectId])
 
   if (loading) {
-    return (
-      <div className="-m-6 flex h-[calc(100vh-4rem-2px)] items-center justify-center">
-        <div className="flex flex-col items-center gap-2 text-muted-foreground">
-          <CenteredPixelLoader label="Building component map." className="min-h-0" />
-          <div className="text-xs text-[var(--cui-text-tertiary)]">
-            This may take a few seconds on first load
-          </div>
-        </div>
-      </div>
-    )
+    return <GraphCanvasSkeleton label="Building component map." />
   }
 
   if (error) {
