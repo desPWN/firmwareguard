@@ -145,57 +145,16 @@ export default function FindingsPage() {
   const critCount = findings.filter((f) => f.severity === 'critical').length
   const highCount = findings.filter((f) => f.severity === 'high').length
   const openCount = findings.filter((f) => f.status === 'open').length
-  const confirmedCount = findings.filter((f) => f.status === 'confirmed').length
-  const fixedCount = findings.filter((f) => f.status === 'fixed').length
 
-  const summaryCells = [
-    {
-      label: 'Total findings',
-      value: String(findings.length),
-      meta: `${confirmedCount} confirmed · ${openCount} open`,
-      dot: 'bg-[#52565e]',
-      active: !hasFilters,
-      onClick: clearFilters,
-    },
-    {
-      label: 'Critical / High',
-      value: String(critCount + highCount),
-      meta: `${critCount} critical · ${highCount} high`,
-      dot:
-        critCount > 0
-          ? 'bg-rose-400/80'
-          : highCount > 0
-            ? 'bg-[var(--cui-accent)]'
-            : 'bg-[#52565e]',
-      active: severityFilter === 'critical' || severityFilter === 'high',
-      onClick: () => {
-        const target: Severity = critCount > 0 ? 'critical' : 'high'
-        setSeverityFilter((prev) => (prev === target ? 'all' : target))
-      },
-    },
-    {
-      label: 'Open triage',
-      value: String(openCount),
-      meta: `${openCount} open · ${fixedCount} fixed`,
-      dot: openCount > 0 ? 'bg-[var(--cui-accent)]' : 'bg-emerald-400/80',
-      active: statusFilter === 'open',
-      onClick: () => setStatusFilter((prev) => (prev === 'open' ? 'all' : 'open')),
-    },
-    {
-      label: 'Confirmed / Fixed',
-      value: String(confirmedCount + fixedCount),
-      meta: `${confirmedCount} confirmed · ${fixedCount} resolved`,
-      dot: confirmedCount > 0 ? 'bg-rose-400/80' : fixedCount > 0 ? 'bg-emerald-400/80' : 'bg-[#52565e]',
-      active: statusFilter === 'confirmed' || statusFilter === 'fixed',
-      onClick: () => {
-        const target: FindingStatus = confirmedCount > 0 ? 'confirmed' : 'fixed'
-        setStatusFilter((prev) => (prev === target ? 'all' : target))
-      },
-    },
-  ]
+  const summaryParts = [
+    `${findings.length} ${findings.length === 1 ? 'finding' : 'findings'}`,
+    critCount > 0 ? `${critCount} critical` : null,
+    highCount > 0 ? `${highCount} high` : null,
+    findings.length > 0 ? `${openCount} open` : null,
+  ].filter(Boolean)
 
   return (
-    <div className="mx-auto max-w-6xl space-y-6">
+    <div className="mx-auto max-w-6xl space-y-5">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="min-w-0 space-y-1">
@@ -203,39 +162,14 @@ export default function FindingsPage() {
             Security findings
           </h1>
           <p className="text-xs text-muted-foreground">
-            Recorded vulnerabilities, exposed credentials, and triage evidence for this firmware target.
+            {findings.length > 0
+              ? summaryParts.join(' · ')
+              : 'Recorded vulnerabilities, exposed credentials, and triage evidence for this firmware target.'}
           </p>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
           {projectId && <ReportExport projectId={projectId} />}
-        </div>
-      </div>
-
-      {/* Unified Calm Summary Strip */}
-      <div className="overflow-hidden rounded-xl border border-border bg-border">
-        <div className="grid grid-cols-2 gap-px lg:grid-cols-4">
-          {summaryCells.map((cell) => (
-            <button
-              key={cell.label}
-              type="button"
-              onClick={cell.onClick}
-              className={`flex flex-col justify-between gap-2 px-5 py-4 text-left transition-colors duration-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cui-accent)]/50 cursor-pointer ${
-                cell.active ? 'bg-[var(--cui-tint)]' : 'bg-card hover:bg-[var(--cui-tint)]/60'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-xs font-medium text-muted-foreground">
-                  {cell.label}
-                </span>
-                <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${cell.dot}`} />
-              </div>
-              <div className="text-2xl font-semibold tracking-tight tabular-nums text-foreground">
-                {cell.value}
-              </div>
-              <div className="truncate text-xs text-[var(--cui-text-tertiary)]">{cell.meta}</div>
-            </button>
-          ))}
         </div>
       </div>
 
@@ -362,9 +296,9 @@ export default function FindingsPage() {
         </div>
       ) : (
         <section className="overflow-hidden rounded-xl border border-border bg-card">
-          <div className="grid grid-cols-1 lg:grid-cols-12 lg:min-h-[540px]">
+          <div className="grid grid-cols-1 lg:grid-cols-12 lg:min-h-[600px]">
             {/* Left list pane */}
-            <div className="flex flex-col border-b border-border lg:col-span-5 lg:border-b-0 lg:border-r lg:max-h-[680px]">
+            <div className="flex flex-col border-b border-border lg:col-span-5 lg:border-b-0 lg:border-r lg:max-h-[calc(100vh-14.5rem)]">
               <div className="flex items-center justify-between border-b border-border bg-[var(--cui-base-0)]/55 px-4 py-2.5 text-xs text-muted-foreground">
                 <span className="font-medium text-foreground">Findings</span>
                 <span className="font-mono tabular-nums">
@@ -384,7 +318,7 @@ export default function FindingsPage() {
             </div>
 
             {/* Right detail pane */}
-            <div className="flex flex-col lg:col-span-7 lg:max-h-[680px]">
+            <div className="flex flex-col lg:col-span-7 lg:max-h-[calc(100vh-14.5rem)]">
               {selectedFinding ? (
                 <div className="flex-1 overflow-y-auto p-6">
                   <FindingDetail
