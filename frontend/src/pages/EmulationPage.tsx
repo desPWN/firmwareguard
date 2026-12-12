@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useParams, useSearchParams } from 'react-router-dom'
 import {
   Play,
@@ -13,6 +13,8 @@ import {
   Save,
   Search,
   X,
+  RotateCcw,
+  ArrowUpRight,
 } from 'lucide-react'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
@@ -23,7 +25,7 @@ import {
 } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { formatDate } from '@/utils/format'
+import { formatDate, formatFileSize } from '@/utils/format'
 import {
   startEmulation,
   stopEmulation,
@@ -57,7 +59,33 @@ const STATUS_META: Record<EmulationStatus, { label: string; dot: string; text: s
   error: { label: 'Error', dot: 'bg-rose-400/90', text: 'text-rose-300' },
 }
 
+const INTERESTING_BINARIES = [
+  'httpd',
+  'uhttpd',
+  'lighttpd',
+  'boa',
+  'busybox',
+  'hostapd',
+  'wpa_supplicant',
+  'dropbear',
+  'sshd',
+  'telnetd',
+  'dnsmasq',
+  'miniupnpd',
+  'iptables',
+]
+
 type ConsoleView = 'terminal' | 'logs'
+
+function isPrunedLogMessage(logs: string | null): boolean {
+  if (!logs) return true
+  const trimmed = logs.trim().toLowerCase()
+  return (
+    trimmed.length === 0 ||
+    trimmed === '(no log available)' ||
+    trimmed.includes('container has been removed')
+  )
+}
 
 export default function EmulationPage() {
   const { projectId } = useParams<{ projectId: string }>()
@@ -89,17 +117,16 @@ export default function EmulationPage() {
   const [presetDescription, setPresetDescription] = useState('')
   const [savingPreset, setSavingPreset] = useState(false)
 
-  // Active / inspected session + right-hand console
+  // Active / inspected session + right-hand console (only auto-selected when live/running)
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
   const [consoleView, setConsoleView] = useState<ConsoleView>('terminal')
   const [sessionLogs, setSessionLogs] = useState<string | null>(null)
   const [logsLoading, setLogsLoading] = useState(false)
 
-  // Binary picker dropdown (user mode)
+  // Unpacked ELF executables (loaded upfront for both picker and quick-launch suggestions)
   const [pickerOpen, setPickerOpen] = useState(false)
   const [binaries, setBinaries] = useState<BinaryHardeningRecord[]>([])
   const [binariesLoading, setBinariesLoading] = useState(false)
-  const [binariesLoaded, setBinariesLoaded] = useState(false)
   const [pickerFilter, setPickerFilter] = useState('')
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null
@@ -120,36 +147,21 @@ export default function EmulationPage() {
     [projectId],
   )
 
-  const handleTogglePicker = async () => {
-    const nextOpen = !pickerOpen
-    setPickerOpen(nextOpen)
-    if (nextOpen && !binariesLoaded && projectId) {
-      setBinariesLoading(true)
-      try {
-        const res = await getBinaryHardening(projectId)
-        const execs = res.binaries
-          .filter((b) => b.binary_type === 'executable')
-          .sort((a, b) => a.path.localeCompare(b.path))
-        setBinaries(execs)
-        setBinariesLoaded(true)
-      } catch {
-        setError('Could not load firmware executables. Make sure firmware is unpacked.')
-      } finally {
-        setBinariesLoading(false)
-      }
+  const loadBinaries = useCallback(async () => {
+    if (!projectId) return
+    setBinariesLoading(true)
+    try {
+      const res = await getBinaryHardening(projectId)
+      const execs = res.binaries
+        .filter((b) => b.binary_type === 'executable')
+        .sort((a, b) => a.path.localeCompare(b.path))
+      setBinaries(execs)
+    } catch {
+      // firmware may not be unpacked yet
+    } finally {
+      setBinariesLoading(false)
     }
-  }
-
-  const handlePickBinary = (path: string) => {
-    setBinaryPath(path)
-    setPickerOpen(false)
-    setPickerFilter('')
-  }
-
-  const filteredBinaries = binaries.filter((b) => {
-    const q = pickerFilter.trim().toLowerCase()
-    return !q || b.path.toLowerCase().includes(q) || b.filename.toLowerCase().includes(q)
-  })
+  }, [projectId])
 
   const loadSessions = useCallback(async () => {
     if (!projectId) return
@@ -157,11 +169,11 @@ export default function EmulationPage() {
       const data = await listSessions(projectId)
       setSessions(data)
 
+      // Only auto-attach an actively running or starting session — never open a dead removed container
       setActiveSessionId((prev) => {
         if (prev && data.some((s) => s.id === prev)) return prev
-        const running = data.find((s) => s.status === 'running')
-        if (running) return running.id
-        return data[0]?.id ?? null
+        const live = data.find((s) => s.status === 'running' || s.status === 'starting')
+        return live?.id ?? null
       })
     } catch {
       // ignore
@@ -190,9 +202,10 @@ export default function EmulationPage() {
   }, [searchParams, setSearchParams])
 
   useEffect(() => {
-    loadSessions()
-    loadPresets()
-  }, [loadSessions, loadPresets])
+    void loadSessions()
+    void loadPresets()
+    void loadBinaries()
+  }, [loadSessions, loadPresets, loadBinaries])
 
   useEffect(() => {
     if (!projectId) return
@@ -207,7 +220,6 @@ export default function EmulationPage() {
       .catch(() => {})
   }, [projectId])
 
-  // Load logs automatically when viewing a stopped/errored session or logs tab
   useEffect(() => {
     if (!activeSession) {
       setSessionLogs(null)
@@ -221,7 +233,6 @@ export default function EmulationPage() {
     }
   }, [activeSession?.id, activeSession?.status, consoleView, fetchLogsForSession])
 
-  // Poll for status updates while any session is active
   useEffect(() => {
     if (!projectId) return
     const hasActive = sessions.some((s) => s.status === 'running' || s.status === 'starting')
@@ -231,9 +242,41 @@ export default function EmulationPage() {
     return () => clearInterval(interval)
   }, [projectId, sessions, loadSessions])
 
-  const handleStart = async () => {
+  const suggestedBinaries = useMemo(() => {
+    if (binaries.length === 0) return []
+    const scoreOf = (b: BinaryHardeningRecord) => {
+      const name = b.filename.toLowerCase()
+      const idx = INTERESTING_BINARIES.findIndex((kw) => name === kw || name.includes(kw))
+      return idx >= 0 ? idx : 100
+    }
+    return binaries
+      .filter((b) => !/\.so(\.|$)/i.test(b.filename))
+      .sort((a, b) => {
+        const diff = scoreOf(a) - scoreOf(b)
+        if (diff !== 0) return diff
+        return b.size - a.size
+      })
+      .slice(0, 6)
+  }, [binaries])
+
+  const filteredBinaries = useMemo(() => {
+    const q = pickerFilter.trim().toLowerCase()
+    return binaries.filter(
+      (b) => !q || b.path.toLowerCase().includes(q) || b.filename.toLowerCase().includes(q),
+    )
+  }, [binaries, pickerFilter])
+
+  const launchEmulation = async (overrides?: {
+    mode?: EmulationMode
+    binaryPath?: string
+    args?: string
+  }) => {
     if (!projectId) return
-    if (mode === 'user' && !binaryPath.trim()) {
+    const targetMode = overrides?.mode ?? mode
+    const targetBin = (overrides?.binaryPath ?? binaryPath).trim()
+    const targetArgs = (overrides?.args ?? arguments_).trim()
+
+    if (targetMode === 'user' && !targetBin) {
       setError('Binary path is required for user-mode emulation.')
       return
     }
@@ -243,14 +286,15 @@ export default function EmulationPage() {
 
     try {
       const session = await startEmulation(projectId, {
-        mode,
-        binary_path: mode === 'user' ? binaryPath.trim() : undefined,
-        arguments: mode === 'user' && arguments_.trim() ? arguments_.trim() : undefined,
-        port_forwards: mode === 'system' && portForwards.length > 0 ? portForwards : undefined,
-        kernel_name: mode === 'system' && kernelName ? kernelName : undefined,
-        init_path: mode === 'system' && initPath.trim() ? initPath.trim() : undefined,
-        pre_init_script: mode === 'system' && preInitScript.trim() ? preInitScript.trim() : undefined,
-        stub_profile: mode === 'system' && stubProfile !== 'none' ? stubProfile : undefined,
+        mode: targetMode,
+        binary_path: targetMode === 'user' ? targetBin : undefined,
+        arguments: targetMode === 'user' && targetArgs ? targetArgs : undefined,
+        port_forwards: targetMode === 'system' && portForwards.length > 0 ? portForwards : undefined,
+        kernel_name: targetMode === 'system' && kernelName ? kernelName : undefined,
+        init_path: targetMode === 'system' && initPath.trim() ? initPath.trim() : undefined,
+        pre_init_script:
+          targetMode === 'system' && preInitScript.trim() ? preInitScript.trim() : undefined,
+        stub_profile: targetMode === 'system' && stubProfile !== 'none' ? stubProfile : undefined,
       })
       setActiveSessionId(session.id)
       setConsoleView(session.status === 'running' ? 'terminal' : 'logs')
@@ -266,6 +310,18 @@ export default function EmulationPage() {
     } finally {
       setStarting(false)
     }
+  }
+
+  const handleRerunSession = async (session: EmulationSession) => {
+    setMode(session.mode)
+    if (session.mode === 'user' && session.binary_path) {
+      setBinaryPath(session.binary_path)
+    }
+    await launchEmulation({
+      mode: session.mode,
+      binaryPath: session.binary_path ?? '',
+      args: '',
+    })
   }
 
   const handleStop = async (sessionId: string) => {
@@ -287,20 +343,25 @@ export default function EmulationPage() {
     try {
       const updated = await getSessionStatus(projectId, session.id)
       setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)))
-      const nextView =
-        preferredView ?? (updated.status === 'running' ? 'terminal' : 'logs')
+      const nextView = preferredView ?? (updated.status === 'running' ? 'terminal' : 'logs')
       setConsoleView(nextView)
       if (nextView === 'logs') {
         void fetchLogsForSession(updated.id)
       }
     } catch {
-      const nextView =
-        preferredView ?? (session.status === 'running' ? 'terminal' : 'logs')
+      const nextView = preferredView ?? (session.status === 'running' ? 'terminal' : 'logs')
       setConsoleView(nextView)
       if (nextView === 'logs') {
         void fetchLogsForSession(session.id)
       }
     }
+  }
+
+  const handlePickBinary = (path: string) => {
+    setMode('user')
+    setBinaryPath(path)
+    setPickerOpen(false)
+    setPickerFilter('')
   }
 
   const addPortForward = () => {
@@ -372,6 +433,12 @@ export default function EmulationPage() {
 
   const runningCount = sessions.filter((s) => s.status === 'running').length
   const activeMeta = activeSession ? STATUS_META[activeSession.status] ?? STATUS_META.stopped : null
+  const logsPruned =
+    activeSession != null &&
+    activeSession.status !== 'running' &&
+    !activeSession.error_message &&
+    !logsLoading &&
+    isPrunedLogMessage(sessionLogs)
 
   return (
     <div className="w-full space-y-5">
@@ -398,8 +465,9 @@ export default function EmulationPage() {
 
       {/* Main 12-Column Workbench Grid */}
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 items-start">
-        {/* Left Column: Launch Configuration + Saved Presets */}
+        {/* Left Column: Launch Session + Sessions History + Presets */}
         <div className="space-y-5 lg:col-span-4">
+          {/* Launch Configuration Card */}
           <section className="overflow-hidden rounded-xl border border-border bg-card">
             <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
               <h2 className="text-sm font-semibold text-foreground">Launch session</h2>
@@ -445,8 +513,8 @@ export default function EmulationPage() {
                 </div>
                 <p className="text-xs text-[var(--cui-text-tertiary)]">
                   {mode === 'user'
-                    ? 'Execute one ELF binary inside a chroot. Fast for isolating single daemons or CLI tools.'
-                    : 'Boot the full root filesystem with a QEMU kernel for multi-service and network testing.'}
+                    ? 'Execute a single ELF binary inside a chroot for quick CLI or daemon testing.'
+                    : 'Boot the full root filesystem with a QEMU kernel for multi-service and network analysis.'}
                 </p>
               </div>
 
@@ -463,14 +531,14 @@ export default function EmulationPage() {
                         type="text"
                         value={binaryPath}
                         onChange={(e) => setBinaryPath(e.target.value)}
-                        placeholder="/usr/sbin/httpd"
+                        placeholder="/bin/busybox"
                         className="h-8 flex-1 bg-[var(--cui-base-0)] font-mono text-xs"
                       />
                       <Button
                         type="button"
                         variant="outline"
                         size="sm"
-                        onClick={handleTogglePicker}
+                        onClick={() => setPickerOpen((v) => !v)}
                         title="Browse unpacked ELF executables"
                         aria-label="Browse unpacked ELF executables"
                       >
@@ -707,7 +775,7 @@ export default function EmulationPage() {
 
               <Button
                 type="button"
-                onClick={handleStart}
+                onClick={() => void launchEmulation()}
                 disabled={starting}
                 className="w-full"
               >
@@ -715,6 +783,89 @@ export default function EmulationPage() {
                 {starting ? 'Starting session...' : 'Start emulation'}
               </Button>
             </div>
+          </section>
+
+          {/* Sessions History Card (in Left Column for instant visibility & balance) */}
+          <section className="overflow-hidden rounded-xl border border-border bg-card">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+              <h2 className="text-sm font-semibold text-foreground">Sessions</h2>
+              <span className="font-mono text-xs text-muted-foreground tabular-nums">
+                {sessions.length}
+              </span>
+            </div>
+
+            {sessions.length === 0 ? (
+              <div className="px-5 py-6 text-center text-xs text-muted-foreground">
+                No sessions started yet.
+              </div>
+            ) : (
+              <div className="max-h-[340px] overflow-y-auto divide-y divide-border/70">
+                {sessions.map((session) => {
+                  const meta = STATUS_META[session.status] ?? STATUS_META.stopped
+                  const isSelected = activeSessionId === session.id
+                  return (
+                    <div
+                      key={session.id}
+                      onClick={() => void handleSelectSession(session)}
+                      className={`px-5 py-3 transition-colors duration-100 cursor-pointer ${
+                        isSelected ? 'bg-[var(--cui-tint)]' : 'hover:bg-[var(--cui-tint)]/55'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
+                          <span className="truncate font-mono text-xs font-medium text-foreground">
+                            {session.binary_path || 'System boot'}
+                          </span>
+                        </div>
+
+                        <div
+                          className="flex items-center gap-1 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {session.status === 'running' ? (
+                            <Button
+                              type="button"
+                              variant="destructive"
+                              size="xs"
+                              onClick={() => void handleStop(session.id)}
+                            >
+                              <Square className="h-2.5 w-2.5" />
+                              Stop
+                            </Button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => void handleRerunSession(session)}
+                              disabled={starting}
+                              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--cui-base-2)] hover:text-foreground disabled:opacity-50 cursor-pointer"
+                              title="Re-run this session"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              Re-run
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--cui-text-tertiary)]">
+                        <span className={meta.text}>{meta.label}</span>
+                        <span>·</span>
+                        <span>{session.mode === 'user' ? 'User' : 'System'}</span>
+                        {session.architecture && (
+                          <>
+                            <span>·</span>
+                            <span>{session.architecture}</span>
+                          </>
+                        )}
+                        <span>·</span>
+                        <span>{formatDate(session.created_at)}</span>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
           </section>
 
           {/* Saved Presets */}
@@ -770,100 +921,145 @@ export default function EmulationPage() {
           )}
         </div>
 
-        {/* Right Column: Console / Log Workspace + Sessions History */}
+        {/* Right Column: Active Console / Session Inspector OR Interactive Quick-Launch Workspace */}
         <div className="space-y-5 lg:col-span-8 min-w-0">
-          {/* Interactive Console & Logs Card */}
-          <section className="flex min-h-[420px] flex-col overflow-hidden rounded-xl border border-border bg-card lg:min-h-[480px]">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-[var(--cui-base-0)]/65 px-5 py-3">
-              <div className="flex min-w-0 items-center gap-3">
-                <TerminalSquare className="h-4 w-4 shrink-0 text-muted-foreground" />
-                {activeSession && activeMeta ? (
-                  <div className="flex min-w-0 flex-wrap items-center gap-2.5 text-xs">
-                    <span className="truncate font-medium text-foreground">
-                      {activeSession.binary_path || `${activeSession.mode} session`}
-                    </span>
-                    <span className="text-[var(--cui-text-tertiary)]">·</span>
-                    <span className={`inline-flex items-center gap-1.5 font-medium ${activeMeta.text}`}>
-                      <span className={`h-1.5 w-1.5 rounded-full ${activeMeta.dot}`} />
-                      {activeMeta.label}
-                    </span>
-                    {activeSession.architecture && (
-                      <>
-                        <span className="text-[var(--cui-text-tertiary)]">·</span>
-                        <span className="text-muted-foreground">{activeSession.architecture}</span>
-                      </>
-                    )}
-                  </div>
-                ) : (
-                  <span className="text-xs font-medium text-muted-foreground">QEMU console</span>
-                )}
-              </div>
-
-              {activeSession && (
-                <div className="flex items-center gap-2 shrink-0">
-                  {activeSession.status === 'running' && (
-                    <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setConsoleView('terminal')}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                          consoleView === 'terminal'
-                            ? 'bg-[var(--cui-tint)] text-foreground'
-                            : 'text-muted-foreground hover:text-foreground'
-                        }`}
-                      >
-                        Terminal
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setConsoleView('logs')
-                          void fetchLogsForSession(activeSession.id)
-                        }}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                          consoleView === 'logs'
-                            ? 'bg-[var(--cui-tint)] text-foreground'
-                            : 'text-muted-foreground hover:text-foreground'
-                        }`}
-                      >
-                        Logs
-                      </button>
-                    </div>
+          {activeSession && projectId ? (
+            <section className="flex min-h-[520px] flex-col overflow-hidden rounded-xl border border-border bg-card lg:min-h-[600px]">
+              {/* Console Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-[var(--cui-base-0)]/65 px-5 py-3">
+                <div className="flex min-w-0 items-center gap-2.5 text-xs">
+                  <TerminalSquare className="h-4 w-4 shrink-0 text-muted-foreground" />
+                  <span className="truncate font-mono font-medium text-foreground">
+                    {activeSession.binary_path || 'System boot'}
+                  </span>
+                  {activeMeta && (
+                    <>
+                      <span className="text-[var(--cui-text-tertiary)]">·</span>
+                      <span className={`inline-flex items-center gap-1.5 font-medium ${activeMeta.text}`}>
+                        <span className={`h-1.5 w-1.5 rounded-full ${activeMeta.dot}`} />
+                        {activeMeta.label}
+                      </span>
+                    </>
                   )}
-
-                  {consoleView === 'logs' && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="xs"
-                      onClick={() => fetchLogsForSession(activeSession.id)}
-                      disabled={logsLoading}
-                    >
-                      <RefreshCw className={`h-3 w-3 ${logsLoading ? 'animate-spin' : ''}`} />
-                      Reload
-                    </Button>
-                  )}
-
-                  {activeSession.status === 'running' && (
-                    <Button
-                      type="button"
-                      variant="destructive"
-                      size="xs"
-                      onClick={() => handleStop(activeSession.id)}
-                    >
-                      <Square className="h-3 w-3" />
-                      Stop
-                    </Button>
+                  {activeSession.architecture && (
+                    <>
+                      <span className="text-[var(--cui-text-tertiary)]">·</span>
+                      <span className="text-muted-foreground">{activeSession.architecture}</span>
+                    </>
                   )}
                 </div>
-              )}
-            </div>
 
-            {/* Console Body */}
-            <div className="flex flex-1 flex-col bg-[var(--cui-canvas)]">
-              {activeSession && projectId ? (
-                activeSession.status === 'running' && consoleView === 'terminal' ? (
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeSession.status === 'running' ? (
+                    <>
+                      <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
+                        <button
+                          type="button"
+                          onClick={() => setConsoleView('terminal')}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                            consoleView === 'terminal'
+                              ? 'bg-[var(--cui-tint)] text-foreground'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          Terminal
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConsoleView('logs')
+                            void fetchLogsForSession(activeSession.id)
+                          }}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                            consoleView === 'logs'
+                              ? 'bg-[var(--cui-tint)] text-foreground'
+                              : 'text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          Logs
+                        </button>
+                      </div>
+                      <Button
+                        type="button"
+                        variant="destructive"
+                        size="xs"
+                        onClick={() => void handleStop(activeSession.id)}
+                      >
+                        <Square className="h-3 w-3" />
+                        Stop
+                      </Button>
+                    </>
+                  ) : (
+                    <>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => void handleRerunSession(activeSession)}
+                        disabled={starting}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Re-run
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => void fetchLogsForSession(activeSession.id)}
+                        disabled={logsLoading}
+                      >
+                        <RefreshCw className={`h-3 w-3 ${logsLoading ? 'animate-spin' : ''}`} />
+                        Reload
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-xs"
+                        onClick={() => setActiveSessionId(null)}
+                        title="Close session view"
+                        aria-label="Close session view"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </Button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Console Body */}
+              <div className="flex flex-1 flex-col bg-[var(--cui-canvas)]">
+                {activeSession.status === 'running' && consoleView === 'terminal' ? (
                   <EmulationTerminal projectId={projectId} session={activeSession} />
+                ) : logsPruned ? (
+                  <div className="flex flex-1 items-center justify-center">
+                    <DotMatrixEmpty
+                      icon={<FileText className="h-5 w-5" />}
+                      title="Session container removed"
+                      description="Stopped emulation containers are cleaned up automatically, so past console logs are no longer available. Re-run this target to start a fresh shell."
+                      action={
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <Button
+                            type="button"
+                            size="sm"
+                            onClick={() => void handleRerunSession(activeSession)}
+                            disabled={starting}
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            {starting ? 'Starting...' : 'Re-run session'}
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setActiveSessionId(null)}
+                          >
+                            Back to targets
+                          </Button>
+                        </div>
+                      }
+                      className="h-full w-full rounded-none border-none py-16"
+                    />
+                  </div>
                 ) : (
                   <div className="flex-1 space-y-4 overflow-y-auto p-5">
                     {activeSession.error_message && (
@@ -881,7 +1077,7 @@ export default function EmulationPage() {
                     )}
 
                     {logsLoading ? (
-                      <div className="py-12 flex justify-center">
+                      <div className="flex justify-center py-12">
                         <PixelLoader
                           size="sm"
                           label="Loading session logs."
@@ -890,116 +1086,124 @@ export default function EmulationPage() {
                       </div>
                     ) : (
                       <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground/90">
-                        {sessionLogs || 'No console output recorded for this session.'}
+                        {sessionLogs}
                       </pre>
                     )}
                   </div>
-                )
-              ) : (
-                <div className="flex flex-1 items-center justify-center p-8">
-                  <DotMatrixEmpty
-                    icon={<TerminalSquare className="h-5 w-5" />}
-                    title="No active emulation session"
-                    description="Pick a binary on the left and start user-mode or system-mode QEMU emulation. Live shell I/O and startup logs will stream here."
-                    className="w-full max-w-lg border-none bg-transparent py-10"
-                  />
-                </div>
-              )}
-            </div>
-          </section>
-
-          {/* Sessions History Card */}
-          <section className="overflow-hidden rounded-xl border border-border bg-card">
-            <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
-              <h2 className="text-sm font-semibold text-foreground">Sessions</h2>
-              <span className="font-mono text-xs text-muted-foreground tabular-nums">
-                {sessions.length} {sessions.length === 1 ? 'session' : 'sessions'}
-              </span>
-            </div>
-
-            {sessions.length === 0 ? (
-              <div className="px-5 py-8 text-center text-xs text-muted-foreground">
-                No emulation sessions have been started yet.
+                )}
               </div>
-            ) : (
-              <div className="divide-y divide-border/70">
-                {sessions.map((session) => {
-                  const meta = STATUS_META[session.status] ?? STATUS_META.stopped
-                  const isSelected = activeSessionId === session.id
-                  return (
-                    <div
-                      key={session.id}
-                      onClick={() => void handleSelectSession(session)}
-                      className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors duration-100 cursor-pointer ${
-                        isSelected ? 'bg-[var(--cui-tint)]' : 'hover:bg-[var(--cui-tint)]/55'
-                      }`}
+            </section>
+          ) : (
+            <section className="overflow-hidden rounded-xl border border-border bg-card">
+              {/* Flush Dot-Matrix Ready Hero */}
+              <DotMatrixEmpty
+                icon={<TerminalSquare className="h-5 w-5" />}
+                title="QEMU emulation ready"
+                description="Launch a firmware binary in user mode or boot the full filesystem to open an interactive shell here."
+                action={
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setMode('user')
+                        setPickerOpen(true)
+                      }}
                     >
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-2 text-xs">
-                            <span className="truncate font-mono font-medium text-foreground">
-                              {session.binary_path || `${session.mode} mode`}
-                            </span>
-                            <span className="text-[var(--cui-text-tertiary)]">·</span>
-                            <span className={meta.text}>{meta.label}</span>
-                          </div>
-                          <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--cui-text-tertiary)]">
-                            <span>{session.mode === 'user' ? 'User mode' : 'System mode'}</span>
-                            {session.architecture && (
-                              <>
-                                <span>·</span>
-                                <span>{session.architecture}</span>
-                              </>
-                            )}
-                            <span>·</span>
-                            <span>{formatDate(session.created_at)}</span>
-                          </div>
+                      <Search className="h-3.5 w-3.5" />
+                      Browse {binaries.length > 0 ? `${binaries.length} executables` : 'executables'}
+                    </Button>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setMode('system')}
+                    >
+                      <TerminalSquare className="h-3.5 w-3.5" />
+                      Configure system boot
+                    </Button>
+                  </div>
+                }
+                className="rounded-none border-none py-14"
+              />
+
+              {/* Quick-Launch Firmware Executables */}
+              {suggestedBinaries.length > 0 && (
+                <div className="border-t border-border">
+                  <div className="flex items-center justify-between gap-2 bg-[var(--cui-base-0)]/55 px-5 py-2.5 text-xs">
+                    <span className="font-medium text-foreground">Quick-launch binaries</span>
+                    <span className="text-[var(--cui-text-tertiary)]">
+                      Click to run in user-mode QEMU
+                    </span>
+                  </div>
+                  <div className="divide-y divide-border/70">
+                    {suggestedBinaries.map((b) => (
+                      <div
+                        key={b.path}
+                        className="flex items-center justify-between gap-3 px-5 py-2.5 text-xs transition-colors hover:bg-[var(--cui-tint)]/55"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handlePickBinary(b.path)}
+                          className="flex min-w-0 flex-1 items-center gap-3 text-left cursor-pointer"
+                          title="Load binary path into launch form"
+                        >
+                          <span className="truncate font-mono font-medium text-foreground">
+                            {b.path}
+                          </span>
+                          <span className="hidden sm:inline shrink-0 text-[11px] text-[var(--cui-text-tertiary)]">
+                            {b.architecture} · {formatFileSize(b.size)}
+                          </span>
+                        </button>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handlePickBinary(b.path)}
+                            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
+                          >
+                            Load
+                            <ArrowUpRight className="h-3 w-3" />
+                          </button>
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            disabled={starting}
+                            onClick={() => {
+                              setMode('user')
+                              setBinaryPath(b.path)
+                              void launchEmulation({ mode: 'user', binaryPath: b.path })
+                            }}
+                          >
+                            <Play className="h-2.5 w-2.5" />
+                            Run
+                          </Button>
                         </div>
                       </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
-                      <div
-                        className="flex items-center gap-1.5 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {session.status === 'running' && (
-                          <>
-                            <Button
-                              type="button"
-                              variant="outline"
-                              size="xs"
-                              onClick={() => void handleSelectSession(session, 'terminal')}
-                            >
-                              <TerminalSquare className="h-3 w-3" />
-                              Connect
-                            </Button>
-                            <Button
-                              type="button"
-                              variant="destructive"
-                              size="xs"
-                              onClick={() => void handleStop(session.id)}
-                            >
-                              <Square className="h-3 w-3" />
-                              Stop
-                            </Button>
-                          </>
-                        )}
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="xs"
-                          onClick={() => void handleSelectSession(session, 'logs')}
-                        >
-                          <FileText className="h-3 w-3" />
-                          Logs
-                        </Button>
-                      </div>
-                    </div>
-                  )
-                })}
+              {/* Concise Mode Comparison Strip */}
+              <div className="grid grid-cols-1 gap-px border-t border-border bg-border sm:grid-cols-2">
+                <div className="bg-[var(--cui-base-0)]/65 px-5 py-4 space-y-1">
+                  <p className="text-xs font-medium text-foreground">User-mode chroot</p>
+                  <p className="text-[11px] leading-relaxed text-[var(--cui-text-tertiary)]">
+                    Fast single-binary execution inside the extracted rootfs. Ideal for inspecting CLI utilities, parsers, and standalone daemons.
+                  </p>
+                </div>
+                <div className="bg-[var(--cui-base-0)]/65 px-5 py-4 space-y-1">
+                  <p className="text-xs font-medium text-foreground">Full system boot</p>
+                  <p className="text-[11px] leading-relaxed text-[var(--cui-text-tertiary)]">
+                    Boots Linux in QEMU with custom kernels, LD_PRELOAD hardware stubs, pre-init hooks, and host-to-guest port forwards.
+                  </p>
+                </div>
               </div>
-            )}
-          </section>
+            </section>
+          )}
         </div>
       </div>
     </div>
@@ -1168,5 +1372,5 @@ function EmulationTerminal({
     return () => observer.disconnect()
   }, [])
 
-  return <div ref={containerRef} className="min-h-[420px] flex-1 p-2" />
+  return <div ref={containerRef} className="min-h-[480px] flex-1 p-2" />
 }
