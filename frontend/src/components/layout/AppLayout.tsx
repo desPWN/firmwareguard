@@ -18,6 +18,7 @@ import {
 } from 'lucide-react'
 import Sidebar from './Sidebar'
 import Header from './Header'
+import ErrorBoundary from '@/components/ErrorBoundary'
 import { RouteSkeleton } from '@/components/ui/coderabbit-loader'
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog'
 import { useProjectStore } from '@/stores/projectStore'
@@ -42,9 +43,10 @@ function QuickJumpDialog({
   const projects = useProjectStore((s) => s.projects)
   const [query, setQuery] = useState('')
 
-  useEffect(() => {
-    if (!open) setQuery('')
-  }, [open])
+  const handleOpenChange = (next: boolean) => {
+    if (!next) setQuery('')
+    onOpenChange(next)
+  }
 
   const items = useMemo<QuickJumpItem[]>(() => {
     const list: QuickJumpItem[] = [
@@ -96,12 +98,12 @@ function QuickJumpDialog({
   }, [projectId, projects, query])
 
   const handleSelect = (to: string) => {
-    onOpenChange(false)
+    handleOpenChange(false)
     navigate(to)
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
         showCloseButton={false}
         className="max-w-lg gap-0 overflow-hidden p-0"
@@ -161,8 +163,10 @@ export default function AppLayout() {
   const { pathname } = useLocation()
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [searchOpen, setSearchOpen] = useState(false)
-  const [routeLoading, setRouteLoading] = useState(false)
-  const [skeletonFading, setSkeletonFading] = useState(false)
+  const [routeTransition, setRouteTransition] = useState<{
+    active: boolean
+    fading: boolean
+  }>({ active: false, fading: false })
   const prevPathRef = useRef(pathname)
 
   useEffect(() => {
@@ -184,21 +188,20 @@ export default function AppLayout() {
     const reduceMotion =
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    if (reduceMotion) {
-      setRouteLoading(false)
-      setSkeletonFading(false)
-      return
-    }
+    if (reduceMotion) return
 
-    setRouteLoading(true)
-    setSkeletonFading(false)
-    const fadeTimer = window.setTimeout(() => setSkeletonFading(true), 220)
+    const startTimer = window.setTimeout(() => {
+      setRouteTransition({ active: true, fading: false })
+    }, 0)
+    const fadeTimer = window.setTimeout(() => {
+      setRouteTransition({ active: true, fading: true })
+    }, 220)
     const doneTimer = window.setTimeout(() => {
-      setRouteLoading(false)
-      setSkeletonFading(false)
+      setRouteTransition({ active: false, fading: false })
     }, 340)
 
     return () => {
+      window.clearTimeout(startTimer)
       window.clearTimeout(fadeTimer)
       window.clearTimeout(doneTimer)
     }
@@ -215,16 +218,18 @@ export default function AppLayout() {
         <Header />
         <div className="relative flex flex-1 flex-col overflow-hidden">
           <main className="flex-1 overflow-auto bg-background p-6">
-            <Suspense fallback={<RouteSkeleton pathname={pathname} inMain />}>
-              <Outlet />
-            </Suspense>
+            <ErrorBoundary resetKey={pathname}>
+              <Suspense fallback={<RouteSkeleton pathname={pathname} inMain />}>
+                <Outlet />
+              </Suspense>
+            </ErrorBoundary>
           </main>
 
-          {routeLoading && (
+          {routeTransition.active && (
             <div
               aria-hidden="true"
               className={`pointer-events-none absolute inset-0 z-20 overflow-hidden bg-background transition-opacity duration-120 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                skeletonFading ? 'opacity-0' : 'opacity-100'
+                routeTransition.fading ? 'opacity-0' : 'opacity-100'
               }`}
             >
               <RouteSkeleton pathname={pathname} />

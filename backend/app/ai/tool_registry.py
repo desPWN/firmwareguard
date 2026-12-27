@@ -1,11 +1,14 @@
-import traceback
+import os
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from uuid import UUID
 
+import jsonschema
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.utils.truncation import truncate_output
+
+DOCKER_STORAGE_ROOT = "/data/firmware"
 
 
 @dataclass
@@ -15,8 +18,20 @@ class ToolContext:
     extracted_path: str
     db: AsyncSession
     extraction_dir: str | None = None
-    review_id: UUID | None = None
-    review_agent_id: UUID | None = None
+    host_storage_root: str | None = None
+
+    def translate_path(self, path: str) -> str:
+        """Translate a Docker-internal storage path to the host-side path when configured."""
+        if not self.host_storage_root or not path:
+            return path
+        if path == DOCKER_STORAGE_ROOT:
+            return os.path.normpath(self.host_storage_root)
+        prefix = DOCKER_STORAGE_ROOT + "/"
+        if path.startswith(prefix):
+            rel = path[len(prefix):]
+            parts = [p for p in rel.split("/") if p]
+            return os.path.normpath(os.path.join(self.host_storage_root, *parts))
+        return path
 
     def resolve_path(self, path: str) -> str:
         """Resolve a virtual firmware path to a real filesystem path.
@@ -26,25 +41,32 @@ class ToolContext:
         against extracted_path for legacy (non-virtual) mode.
         """
         from app.services.file_service import FileService
+
         svc = FileService(self.extracted_path, extraction_dir=self.extraction_dir)
         return svc._resolve(path)
 
     def real_root_for(self, path: str) -> str:
         """Get the real filesystem root to use for relative path computation.
 
-        When virtual paths are active, paths inside /rootfs/ use extracted_path
-        as the base, while paths inside /jffs2-root/ etc. use the partition's
-        real directory.  Returns the appropriate base so that:
-            os.path.relpath(resolved_abs_path, real_root) → firmware-relative path
+        When virtual paths are active:
+        - "/" or "" maps to extraction_dir (the virtual top-level root).
+        - "/rootfs/..." maps to extracted_path.
+        - "/<partition>/..." maps to that partition's real directory.
+        Returns the appropriate base so relative path computation stays clean.
         """
-        import os
         from app.services.file_service import FileService
+
         if not self.extraction_dir:
             return os.path.realpath(self.extracted_path)
         svc = FileService(self.extracted_path, extraction_dir=self.extraction_dir)
-        clean = path.strip("/")
+        if not svc.extraction_dir:
+            return os.path.realpath(self.extracted_path)
+        clean = (path or "").strip("/")
+        # Virtual top-level root
+        if not clean:
+            return os.path.realpath(svc.extraction_dir)
         # Paths inside rootfs
-        if not clean or clean == svc.ROOTFS_VNAME or clean.startswith(svc.ROOTFS_VNAME + "/"):
+        if clean == svc.ROOTFS_VNAME or clean.startswith(svc.ROOTFS_VNAME + "/"):
             return os.path.realpath(self.extracted_path)
         # Paths inside a virtual partition — use the partition's real directory
         vmap = svc._build_virtual_map()
@@ -52,7 +74,64 @@ class ToolContext:
         if top_name in vmap:
             return os.path.realpath(vmap[top_name])
         # Fallback: use extraction_dir
-        return os.path.realpath(self.extraction_dir)
+        return os.path.realpath(svc.extraction_dir)
+
+    def to_virtual_path(self, abs_path: str) -> str:
+        """Convert a real filesystem path inside the firmware into a clean virtual POSIX path.
+
+        Prevents leaking raw host/container paths or broken '/../../...' paths when
+        virtual-root mode is active.
+        """
+        from app.services.file_service import FileService
+
+        real_target = os.path.realpath(abs_path)
+        real_rootfs = os.path.realpath(self.extracted_path)
+
+        def _under(root: str, target: str) -> str | None:
+            if target == root:
+                return ""
+            prefix = root if root.endswith(os.sep) else root + os.sep
+            if target.startswith(prefix):
+                return os.path.relpath(target, root).replace("\\", "/")
+            return None
+
+        if not self.extraction_dir:
+            rel = _under(real_rootfs, real_target)
+            if rel is not None:
+                return f"/{rel}" if rel else "/"
+            return "/" + os.path.basename(real_target)
+
+        svc = FileService(self.extracted_path, extraction_dir=self.extraction_dir)
+        if not svc.extraction_dir:
+            rel = _under(real_rootfs, real_target)
+            if rel is not None:
+                return f"/{rel}" if rel else "/"
+            return "/" + os.path.basename(real_target)
+
+        # Prefer rootfs first
+        rel = _under(real_rootfs, real_target)
+        if rel is not None:
+            return f"/{svc.ROOTFS_VNAME}/{rel}" if rel else f"/{svc.ROOTFS_VNAME}"
+
+        # Then virtual partitions (longest real path first to handle nested dirs)
+        vmap = svc._build_virtual_map()
+        sorted_vmap = sorted(
+            ((vname, os.path.realpath(vpath)) for vname, vpath in vmap.items()),
+            key=lambda item: len(item[1]),
+            reverse=True,
+        )
+        for vname, real_vpath in sorted_vmap:
+            rel = _under(real_vpath, real_target)
+            if rel is not None:
+                return f"/{vname}/{rel}" if rel else f"/{vname}"
+
+        # Finally extraction_dir directly
+        real_ext = os.path.realpath(svc.extraction_dir)
+        rel = _under(real_ext, real_target)
+        if rel is not None:
+            return f"/{rel}" if rel else "/"
+
+        return "/" + os.path.basename(real_target)
 
 
 @dataclass
@@ -99,12 +178,42 @@ class ToolRegistry:
             for t in self._tools.values()
         ]
 
-    async def execute(self, name: str, input: dict, context: ToolContext) -> str:
+    async def execute_with_status(
+        self, name: str, input: dict | None, context: ToolContext
+    ) -> tuple[str, bool]:
+        """Validate arguments, execute the named tool, and return (output, is_error)."""
         tool = self._tools.get(name)
         if tool is None:
-            return f"Error: unknown tool '{name}'"
+            return f"Error: unknown tool '{name}'", True
+
+        args = {} if input is None else input
+        if not isinstance(args, dict):
+            return f"Error: invalid arguments for '{name}': expected object", True
+
+        if isinstance(tool.input_schema, dict):
+            try:
+                jsonschema.validate(instance=args, schema=tool.input_schema)
+            except jsonschema.ValidationError as exc:
+                field_path = ".".join(str(p) for p in exc.absolute_path)
+                loc = f" ({field_path})" if field_path else ""
+                return f"Error: invalid arguments for '{name}'{loc}: {exc.message}", True
+            except jsonschema.SchemaError:
+                # Never break execution on a malformed custom schema
+                pass
+
         try:
-            result = await tool.handler(input, context)
+            result = await tool.handler(args, context)
         except Exception as exc:
-            return f"Error executing {name}: {exc}"
-        return truncate_output(result)
+            return f"Error executing {name}: {exc}", True
+
+        is_error = isinstance(result, str) and (
+            result.startswith("Error:") or result.startswith("Error ")
+        )
+        return truncate_output(result), is_error
+
+    async def execute(
+        self, name: str, input: dict | None, context: ToolContext
+    ) -> str:
+        """Execute a tool and return its truncated output string."""
+        text, _ = await self.execute_with_status(name, input, context)
+        return text

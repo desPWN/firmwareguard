@@ -4,10 +4,12 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.firmware import Firmware
+from app.models.project import Project
 from app.schemas.uart import (
     UARTCommandResponse,
     UARTConnectRequest,
@@ -31,11 +33,23 @@ router = APIRouter(
 )
 
 
+async def _ensure_project(
+    project_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Project:
+    res = await db.execute(select(Project).where(Project.id == project_id))
+    project = res.scalar_one_or_none()
+    if not project:
+        raise HTTPException(404, "Project not found")
+    return project
+
+
 async def _resolve_firmware(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ) -> Firmware:
     """Resolve project -> firmware."""
+    await _ensure_project(project_id, db)
     svc = FirmwareService(db)
     firmware = await svc.get_by_project(project_id)
     if not firmware:
@@ -172,15 +186,18 @@ async def uart_status(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ):
-    """Get UART connection status."""
+    """Get project-scoped UART connection status."""
+    await _ensure_project(project_id, db)
     svc = UARTService(db)
     result = await svc.get_status(project_id=project_id)
+    session_data = result.get("session")
     return UARTStatusResponse(
         connected=result.get("connected", False),
         device=result.get("device"),
         baudrate=result.get("baudrate", 0),
         buffer_bytes=result.get("buffer_bytes", 0),
         transcript_path=result.get("transcript_path"),
+        session=UARTSessionResponse.model_validate(session_data) if session_data else None,
     )
 
 
@@ -191,6 +208,7 @@ async def uart_transcript(
     db: AsyncSession = Depends(get_db),
 ):
     """Get recent UART transcript entries."""
+    await _ensure_project(project_id, db)
     svc = UARTService(db)
     try:
         result = await svc.get_transcript(
@@ -213,5 +231,6 @@ async def list_sessions(
     db: AsyncSession = Depends(get_db),
 ):
     """List all UART sessions for this project."""
+    await _ensure_project(project_id, db)
     svc = UARTService(db)
     return await svc.list_sessions(project_id=project_id)

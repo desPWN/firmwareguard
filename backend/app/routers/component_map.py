@@ -5,6 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -53,13 +54,15 @@ async def get_component_map(
     The result is cached per firmware — first call may take 10-25 seconds
     while subsequent calls return instantly.
     """
-    # Check cache first
-    stmt = select(AnalysisCache).where(
-        AnalysisCache.firmware_id == firmware.id,
-        AnalysisCache.operation == "component_map",
+    stmt = (
+        select(AnalysisCache)
+        .where(
+            AnalysisCache.firmware_id == firmware.id,
+            AnalysisCache.operation == "component_map",
+        )
+        .order_by(AnalysisCache.created_at.desc())
     )
-    result = await db.execute(stmt)
-    cached = result.scalar_one_or_none()
+    cached = (await db.execute(stmt)).scalars().first()
 
     if cached and cached.result:
         data = cached.result
@@ -71,15 +74,12 @@ async def get_component_map(
             truncated=data.get("truncated", False),
         )
 
-    # Build graph (CPU-bound, run in thread)
     service = ComponentMapService(firmware.extracted_path)
-    loop = asyncio.get_event_loop()
     try:
-        graph = await loop.run_in_executor(None, service.build_graph)
-    except Exception as e:
-        raise HTTPException(500, f"Failed to build component map: {e}")
+        graph = await asyncio.to_thread(service.build_graph)
+    except Exception:
+        raise HTTPException(500, "Failed to build component map")
 
-    # Serialize for cache and response
     nodes_data = [
         {"id": n.id, "label": n.label, "type": n.type, "path": n.path, "size": n.size, "metadata": n.metadata}
         for n in graph.nodes
@@ -89,14 +89,24 @@ async def get_component_map(
         for e in graph.edges
     ]
 
-    # Store in cache (only if we found components — avoid caching empty results)
     if nodes_data:
-        cache_entry = AnalysisCache(
-            firmware_id=firmware.id,
-            operation="component_map",
-            result={"nodes": nodes_data, "edges": edges_data, "truncated": graph.truncated},
+        cache_sha = firmware.sha256 or ""
+        payload = {"nodes": nodes_data, "edges": edges_data, "truncated": graph.truncated}
+        upsert_stmt = (
+            pg_insert(AnalysisCache)
+            .values(
+                firmware_id=firmware.id,
+                binary_path="ROOTFS",
+                binary_sha256=cache_sha,
+                operation="component_map",
+                result=payload,
+            )
+            .on_conflict_do_update(
+                index_elements=["firmware_id", "binary_sha256", "operation"],
+                set_={"result": payload, "binary_path": "ROOTFS"},
+            )
         )
-        db.add(cache_entry)
+        await db.execute(upsert_stmt)
         await db.commit()
 
     return ComponentGraphResponse(

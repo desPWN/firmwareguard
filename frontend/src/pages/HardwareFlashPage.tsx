@@ -39,6 +39,7 @@ import { Switch } from '@/components/ui/switch'
 import { PixelLoader, SplitWorkbenchSkeleton } from '@/components/ui/coderabbit-loader'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatFileSize } from '@/utils/format'
+import { copyToClipboard } from '@/utils/clipboard'
 import type {
   ChipProbeResponse,
   FlashDumpJob,
@@ -89,7 +90,10 @@ function SettingRow({
 
 export default function HardwareFlashPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <HardwareFlashPageContent key={projectId} projectId={projectId} />
+}
 
+function HardwareFlashPageContent({ projectId }: { projectId: string | undefined }) {
   const [status, setStatus] = useState<HardwareBridgeStatus | null>(null)
   const [loadingStatus, setLoadingStatus] = useState(true)
   const [bridgeUrlInput, setBridgeUrlInput] = useState('')
@@ -120,6 +124,17 @@ export default function HardwareFlashPage() {
   const [copiedCmd, setCopiedCmd] = useState(false)
 
   const logEndRef = useRef<HTMLDivElement>(null)
+  const startPollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const stopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (startPollRef.current) clearInterval(startPollRef.current)
+      if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   const refreshStatus = useCallback(
     async (overrideUrl?: string) => {
@@ -158,20 +173,27 @@ export default function HardwareFlashPage() {
     setError(null)
   }, [selectedPreset?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    if (!projectId || !activeJob) return
-    if (activeJob.status !== 'running' && activeJob.status !== 'verifying') return
+  const activeJobId = activeJob?.job_id ?? null
+  const activeJobStatus = activeJob?.status ?? null
 
+  useEffect(() => {
+    if (!projectId || !activeJobId) return
+    if (activeJobStatus !== 'running' && activeJobStatus !== 'verifying') return
+
+    let cancelled = false
     const timer = setInterval(async () => {
       try {
-        const updated = await getFlashDumpJob(projectId, activeJob.job_id, activeBridgeUrl)
-        setActiveJob(updated)
+        const updated = await getFlashDumpJob(projectId, activeJobId, activeBridgeUrl)
+        if (!cancelled) setActiveJob(updated)
       } catch {
         // Keep polling transiently while bridge streams
       }
     }, 1200)
-    return () => clearInterval(timer)
-  }, [projectId, activeJob, activeBridgeUrl])
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [projectId, activeJobId, activeJobStatus, activeBridgeUrl])
 
   useEffect(() => {
     logEndRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -188,6 +210,10 @@ export default function HardwareFlashPage() {
 
   const handleStartBridge = () => {
     if (!projectId) return
+    if (startPollRef.current) {
+      clearInterval(startPollRef.current)
+      startPollRef.current = null
+    }
     setStartingBridge(true)
     setError(null)
 
@@ -205,6 +231,7 @@ export default function HardwareFlashPage() {
         setStatus(res)
         if (res.online) {
           clearInterval(poll)
+          if (startPollRef.current === poll) startPollRef.current = null
           setStartingBridge(false)
           return
         }
@@ -213,10 +240,12 @@ export default function HardwareFlashPage() {
       }
       if (attempts >= 12) {
         clearInterval(poll)
+        if (startPollRef.current === poll) startPollRef.current = null
         setStartingBridge(false)
         setError('Bridge did not respond. Use Manual CLI below if starting for the first time.')
       }
     }, 850)
+    startPollRef.current = poll
   }
 
   const handleStopBridge = async () => {
@@ -225,7 +254,8 @@ export default function HardwareFlashPage() {
     setError(null)
     try {
       await stopHardwareBridge(projectId, activeBridgeUrl)
-      setTimeout(() => {
+      if (stopTimerRef.current) clearTimeout(stopTimerRef.current)
+      stopTimerRef.current = setTimeout(() => {
         void refreshStatus(activeBridgeUrl)
         setStoppingBridge(false)
       }, 600)
@@ -311,13 +341,16 @@ export default function HardwareFlashPage() {
 
   const cliCommand =
     cliTab === 'windows'
-      ? 'python E:\\project\\firmwareguard\\scripts\\firmwareguard-flash-bridge.py'
-      : 'sudo apt install -y flashrom && python3 firmwareguard-flash-bridge.py --bind 0.0.0.0 --port 9998'
+      ? 'python scripts\\firmwareguard-flash-bridge.py'
+      : 'sudo apt install -y flashrom && python3 scripts/firmwareguard-flash-bridge.py --bind 0.0.0.0 --port 9998'
 
-  const copyCli = () => {
-    navigator.clipboard.writeText(cliCommand)
-    setCopiedCmd(true)
-    setTimeout(() => setCopiedCmd(false), 1600)
+  const copyCli = async () => {
+    const ok = await copyToClipboard(cliCommand)
+    if (ok) {
+      setCopiedCmd(true)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopiedCmd(false), 1600)
+    }
   }
 
   const isRunning = activeJob?.status === 'running' || activeJob?.status === 'verifying'

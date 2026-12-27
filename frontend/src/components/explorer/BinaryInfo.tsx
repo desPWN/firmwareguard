@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Cpu, Shield, ShieldAlert, ShieldCheck, Loader2 } from 'lucide-react'
+import axios from 'axios'
 import { useParams } from 'react-router-dom'
 import { getBinaryInfo } from '@/api/analysis'
 import type { FileInfo, BinaryProtections } from '@/types'
@@ -75,22 +76,37 @@ function ProtectionsPanel({ protections }: { protections: BinaryProtections }) {
 }
 
 export default function BinaryInfo({ fileInfo }: BinaryInfoProps) {
-  const elf = fileInfo.elf_info as Record<string, string> | null
+  const elf = fileInfo.elf_info as Record<string, string | number> | null
   const { projectId } = useParams<{ projectId: string }>()
-  const [protections, setProtections] = useState<BinaryProtections | null>(null)
-  const [loading, setLoading] = useState(false)
+  const requestKey = projectId && fileInfo.path && elf ? `${projectId}:${fileInfo.path}` : ''
+  const [result, setResult] = useState<{
+    key: string
+    protections: BinaryProtections | null
+  }>({ key: '', protections: null })
 
   useEffect(() => {
-    if (!projectId || !fileInfo.path || !elf) return
-    setLoading(true)
-    setProtections(null)
-    getBinaryInfo(projectId, fileInfo.path)
-      .then((resp) => setProtections(resp.protections))
-      .catch(() => {})
-      .finally(() => setLoading(false))
-  }, [projectId, fileInfo.path, elf])
+    if (!projectId || !fileInfo.path || !elf || !requestKey) return
+    const controller = new AbortController()
+    getBinaryInfo(projectId, fileInfo.path, controller.signal)
+      .then((resp) => {
+        if (!controller.signal.aborted) {
+          setResult({ key: requestKey, protections: resp.protections })
+        }
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted && !axios.isCancel(err)) {
+          setResult({ key: requestKey, protections: null })
+        }
+      })
+    return () => {
+      controller.abort()
+    }
+  }, [projectId, fileInfo.path, elf, requestKey])
 
   if (!elf) return null
+
+  const loading = Boolean(requestKey) && result.key !== requestKey
+  const protections = result.key === requestKey ? result.protections : null
 
   const fields = [
     { label: 'Type', value: elf.type },
@@ -99,7 +115,7 @@ export default function BinaryInfo({ fileInfo }: BinaryInfoProps) {
     { label: 'Endianness', value: elf.endianness },
     { label: 'Entry Point', value: elf.entry_point },
     { label: 'OS/ABI', value: elf.os_abi },
-  ].filter((f) => f.value)
+  ].filter((f) => f.value !== undefined && f.value !== null && f.value !== '')
 
   return (
     <div className="space-y-3">
@@ -113,7 +129,7 @@ export default function BinaryInfo({ fileInfo }: BinaryInfoProps) {
           {fields.map((f) => (
             <div key={f.label} className="contents">
               <dt className="text-muted-foreground">{f.label}</dt>
-              <dd className="font-mono">{f.value}</dd>
+              <dd className="font-mono">{String(f.value)}</dd>
             </div>
           ))}
         </dl>

@@ -12,30 +12,38 @@ interface Props {
 }
 
 export default function FirmwareMetadataCard({ projectId, firmwareId }: Props) {
-  const [metadata, setMetadata] = useState<FirmwareMetadata | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const requestKey = `${projectId}:${firmwareId}`
+  const [state, setState] = useState<{
+    key: string
+    metadata: FirmwareMetadata | null
+    error: string | null
+  }>({ key: '', metadata: null, error: null })
   const [expanded, setExpanded] = useState(false)
   const [envExpanded, setEnvExpanded] = useState(false)
 
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setError(null)
     getFirmwareMetadata(projectId, firmwareId)
       .then((data) => {
-        if (!cancelled) setMetadata(data)
+        if (!cancelled) setState({ key: requestKey, metadata: data, error: null })
       })
       .catch((e) => {
-        if (!cancelled) setError(e?.response?.data?.detail || e.message || 'Failed to load metadata')
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
+        if (!cancelled) {
+          setState({
+            key: requestKey,
+            metadata: null,
+            error: e?.response?.data?.detail || e.message || 'Failed to load metadata',
+          })
+        }
       })
     return () => {
       cancelled = true
     }
-  }, [projectId, firmwareId])
+  }, [projectId, firmwareId, requestKey])
+
+  const loading = state.key !== requestKey
+  const metadata = state.key === requestKey ? state.metadata : null
+  const error = state.key === requestKey ? state.error : null
 
   if (loading) {
     return (

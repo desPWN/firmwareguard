@@ -14,20 +14,46 @@
 
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.*;
-import ghidra.program.model.data.*;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.mem.*;
 import ghidra.program.model.symbol.*;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
 
 public class GlobalLayout extends GhidraScript {
 
     private static final int MAX_NEIGHBORS = 20;
+    private static final long MAX_ESTIMATED_SIZE = 4096L;
+
+    private String[] resolveScriptArgs() throws Exception {
+        String argsFile = System.getenv("FIRMWAREGUARD_SCRIPT_ARGS_FILE");
+        if (argsFile != null && !argsFile.isEmpty()) {
+            Path p = Paths.get(argsFile);
+            if (Files.isRegularFile(p)) {
+                List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
+                List<String> decoded = new ArrayList<>();
+                for (String line : lines) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        decoded.add(new String(
+                            Base64.getDecoder().decode(trimmed),
+                            StandardCharsets.UTF_8
+                        ));
+                    }
+                }
+                return decoded.toArray(new String[0]);
+            }
+        }
+        return getScriptArgs();
+    }
 
     @Override
     public void run() throws Exception {
-        String[] args = getScriptArgs();
+        String[] args = resolveScriptArgs();
         if (args.length < 1) {
             println("ERROR: Symbol name argument required");
             println("Usage: -postScript GlobalLayout.java <symbol_name>");
@@ -36,7 +62,6 @@ public class GlobalLayout extends GhidraScript {
 
         String targetName = args[0];
 
-        // Find the target symbol
         SymbolTable symTable = currentProgram.getSymbolTable();
         Symbol targetSymbol = null;
         SymbolIterator symIter = symTable.getSymbols(targetName);
@@ -49,7 +74,6 @@ public class GlobalLayout extends GhidraScript {
         }
 
         if (targetSymbol == null) {
-            // Try partial match
             SymbolIterator allSyms = symTable.getAllSymbols(true);
             while (allSyms.hasNext()) {
                 Symbol s = allSyms.next();
@@ -63,7 +87,6 @@ public class GlobalLayout extends GhidraScript {
 
         if (targetSymbol == null) {
             println("ERROR: Symbol '" + targetName + "' not found");
-            // List some data symbols as suggestions
             println("Available data symbols (first 30):");
             SymbolIterator allSyms = symTable.getAllSymbols(true);
             int count = 0;
@@ -90,20 +113,17 @@ public class GlobalLayout extends GhidraScript {
             return;
         }
 
-        // Get the section/block info
         String sectionName = block.getName();
         Address blockStart = block.getStart();
         Address blockEnd = block.getEnd();
 
-        // Collect all labeled data items in this block
         Listing listing = currentProgram.getListing();
         List<DataItem> allItems = new ArrayList<>();
+        Set<Address> seenAddresses = new HashSet<>();
 
-        // Scan for all defined data and labels in the block
         DataIterator dataIter = listing.getDefinedData(
             new AddressSet(blockStart, blockEnd), true);
 
-        Set<Address> seenAddresses = new HashSet<>();
         while (dataIter.hasNext()) {
             Data data = dataIter.next();
             Address addr = data.getAddress();
@@ -114,28 +134,30 @@ public class GlobalLayout extends GhidraScript {
             String typeName = data.getDataType().getDisplayName();
             int size = data.getLength();
 
-            // Try to get initial value for .data/.rodata sections
             String initValue = "";
-            if (!block.getName().toLowerCase().contains("bss")) {
+            if (block.isInitialized() && !block.getName().toLowerCase().contains("bss")) {
                 try {
                     if (size <= 8 && data.isPointer()) {
-                        initValue = data.getValue().toString();
+                        Object val = data.getValue();
+                        if (val != null) {
+                            initValue = val.toString();
+                        }
                     } else if (size <= 64) {
                         byte[] bytes = new byte[Math.min(size, 32)];
                         memory.getBytes(addr, bytes);
                         initValue = bytesToDisplayString(bytes, typeName);
                     }
                 } catch (Exception e) {
-                    // ignore
+                    // ignore unreadable bytes
                 }
             }
 
             allItems.add(new DataItem(
                 addr, size, name, typeName, initValue,
-                addr.equals(targetAddr)));
+                addr.equals(targetAddr), false));
         }
 
-        // Also scan for labels without defined data (common in BSS)
+        // Collect unlabeled/undefined BSS labels first (sizes computed after sorting)
         SymbolIterator blockSyms = symTable.getSymbols(
             new AddressSet(blockStart, blockEnd), SymbolType.LABEL, true);
         while (blockSyms.hasNext()) {
@@ -144,17 +166,15 @@ public class GlobalLayout extends GhidraScript {
             if (seenAddresses.contains(addr)) continue;
             seenAddresses.add(addr);
 
-            // Estimate size from gap to next symbol/data
-            int size = estimateSize(addr, blockEnd, seenAddresses);
             allItems.add(new DataItem(
-                addr, size, s.getName(), "undefined",
-                "", addr.equals(targetAddr)));
+                addr, 0, s.getName(), "undefined",
+                "", addr.equals(targetAddr), true));
         }
 
-        // Sort by address
+        // Sort all items by address ascending
         allItems.sort((a, b) -> a.address.compareTo(b.address));
 
-        // Find the target's index and extract neighbors
+        // Ensure target item is present
         int targetIdx = -1;
         for (int i = 0; i < allItems.size(); i++) {
             if (allItems.get(i).isTarget) {
@@ -162,19 +182,18 @@ public class GlobalLayout extends GhidraScript {
                 break;
             }
         }
-
-        // If target wasn't in the items list, add it
         if (targetIdx == -1) {
             Data targetData = listing.getDefinedDataAt(targetAddr);
-            int targetSize = 4;
+            int targetSize = 0;
             String targetType = "undefined";
+            boolean needsEst = true;
             if (targetData != null) {
                 targetSize = targetData.getLength();
                 targetType = targetData.getDataType().getDisplayName();
+                needsEst = false;
             }
-            DataItem targetItem = new DataItem(
-                targetAddr, targetSize, targetName, targetType, "", true);
-            allItems.add(targetItem);
+            allItems.add(new DataItem(
+                targetAddr, targetSize, targetName, targetType, "", true, needsEst));
             allItems.sort((a, b) -> a.address.compareTo(b.address));
             for (int i = 0; i < allItems.size(); i++) {
                 if (allItems.get(i).isTarget) {
@@ -184,7 +203,24 @@ public class GlobalLayout extends GhidraScript {
             }
         }
 
-        // Extract ~MAX_NEIGHBORS centered on target
+        // Compute deterministic sizes for undefined BSS items from the next sorted neighbor
+        for (int i = 0; i < allItems.size(); i++) {
+            DataItem item = allItems.get(i);
+            if (!item.needsEstimate) continue;
+
+            long gap;
+            if (i + 1 < allItems.size()) {
+                gap = allItems.get(i + 1).address.subtract(item.address);
+            } else {
+                gap = blockEnd.subtract(item.address) + 1;
+            }
+            if (gap > 0 && gap <= MAX_ESTIMATED_SIZE) {
+                item.size = (int) gap;
+            } else {
+                item.size = 4;
+            }
+        }
+
         int halfWindow = MAX_NEIGHBORS / 2;
         int startIdx = Math.max(0, targetIdx - halfWindow);
         int endIdx = Math.min(allItems.size(), startIdx + MAX_NEIGHBORS);
@@ -194,14 +230,13 @@ public class GlobalLayout extends GhidraScript {
 
         List<DataItem> neighbors = allItems.subList(startIdx, endIdx);
 
-        // Build JSON output
         StringBuilder json = new StringBuilder();
         json.append("{");
         json.append("\"target_symbol\":\"").append(escapeJson(targetName)).append("\",");
-        json.append("\"target_address\":\"").append(targetAddr.toString()).append("\",");
+        json.append("\"target_address\":\"").append(escapeJson(targetAddr.toString())).append("\",");
         json.append("\"section\":\"").append(escapeJson(sectionName)).append("\",");
-        json.append("\"section_range\":[\"").append(blockStart).append("\",\"")
-            .append(blockEnd).append("\"],");
+        json.append("\"section_range\":[\"").append(escapeJson(blockStart.toString())).append("\",\"")
+            .append(escapeJson(blockEnd.toString())).append("\"],");
 
         json.append("\"neighbors\":[");
         boolean first = true;
@@ -209,7 +244,7 @@ public class GlobalLayout extends GhidraScript {
             if (!first) json.append(",");
             first = false;
             json.append("{");
-            json.append("\"address\":\"").append(item.address).append("\",");
+            json.append("\"address\":\"").append(escapeJson(item.address.toString())).append("\",");
             json.append("\"size\":").append(item.size).append(",");
             json.append("\"name\":\"").append(escapeJson(item.name)).append("\",");
             json.append("\"type\":\"").append(escapeJson(item.type)).append("\"");
@@ -222,7 +257,6 @@ public class GlobalLayout extends GhidraScript {
             json.append("}");
         }
         json.append("]");
-
         json.append("}");
 
         println("===GLOBAL_LAYOUT_START===");
@@ -240,38 +274,16 @@ public class GlobalLayout extends GhidraScript {
                 return s.getName();
             }
         }
-        // Fall back to any non-default label
         for (Symbol s : symbols) {
             if (!s.isDynamic()) {
                 return s.getName();
             }
         }
-        // Fall back to auto-generated name
         return "DAT_" + addr.toString();
-    }
-
-    private int estimateSize(Address addr, Address blockEnd,
-                             Set<Address> knownAddresses) {
-        // Find the next known address after this one
-        Address next = addr.add(1);
-        int maxSearch = 4096;
-        int size = 4; // default assumption
-
-        for (Address known : knownAddresses) {
-            if (known.compareTo(addr) > 0) {
-                long gap = known.subtract(addr);
-                if (gap > 0 && gap < maxSearch) {
-                    size = (int) gap;
-                    break;
-                }
-            }
-        }
-        return size;
     }
 
     private String bytesToDisplayString(byte[] bytes, String typeName) {
         if (typeName.contains("char") || typeName.contains("string")) {
-            // Try to interpret as string
             StringBuilder sb = new StringBuilder();
             for (byte b : bytes) {
                 if (b == 0) break;
@@ -283,7 +295,6 @@ public class GlobalLayout extends GhidraScript {
             }
             return sb.toString();
         }
-        // Hex representation for other types
         StringBuilder sb = new StringBuilder();
         for (int i = 0; i < Math.min(bytes.length, 16); i++) {
             sb.append(String.format("%02x", bytes[i] & 0xFF));
@@ -294,14 +305,28 @@ public class GlobalLayout extends GhidraScript {
 
     private String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':  sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        return sb.toString();
     }
 
-    // Helper class for data items
     private static class DataItem {
         Address address;
         int size;
@@ -309,15 +334,17 @@ public class GlobalLayout extends GhidraScript {
         String type;
         String initValue;
         boolean isTarget;
+        boolean needsEstimate;
 
         DataItem(Address address, int size, String name, String type,
-                 String initValue, boolean isTarget) {
+                 String initValue, boolean isTarget, boolean needsEstimate) {
             this.address = address;
             this.size = size;
             this.name = name;
             this.type = type;
             this.initValue = initValue;
             this.isTarget = isTarget;
+            this.needsEstimate = needsEstimate;
         }
     }
 }

@@ -7,8 +7,8 @@ from sqlalchemy import select
 from app.ai.tool_registry import ToolContext, ToolRegistry
 from app.models.analysis_cache import AnalysisCache
 from app.services.component_map_service import ComponentMapService
-from app.services.file_service import FileService
-from app.utils.sandbox import safe_walk, validate_path
+from app.services.file_service import MAX_READ_SIZE, FileService
+from app.utils.sandbox import safe_walk
 
 MAX_FIND_RESULTS = 100
 
@@ -52,6 +52,12 @@ def _matches_type(filepath: str, name: str, file_type: str) -> bool:
     _, ext = os.path.splitext(name)
     ext = ext.lower()
 
+    # Database: match known extensions first, fall back to SQLite magic bytes
+    if file_type == "database":
+        if ext in TYPE_EXTENSIONS["database"]:
+            return True
+        return _check_type_magic(filepath, "database")
+
     # Extension-based types
     if file_type in TYPE_EXTENSIONS:
         return ext in TYPE_EXTENSIONS[file_type]
@@ -74,7 +80,9 @@ def _matches_type(filepath: str, name: str, file_type: str) -> bool:
     return False
 
 
-def _find_files_by_type(search_root: str, real_root: str, file_type: str) -> str:
+def _find_files_by_type(
+    search_root: str, context: ToolContext, file_type: str
+) -> str:
     """Walk filesystem and find files matching the requested type."""
     if file_type not in VALID_TYPES:
         return f"Error: unknown file type '{file_type}'. Valid types: {', '.join(sorted(VALID_TYPES))}"
@@ -85,8 +93,7 @@ def _find_files_by_type(search_root: str, real_root: str, file_type: str) -> str
         for name in files:
             abs_path = os.path.join(dirpath, name)
             if _matches_type(abs_path, name, file_type):
-                rel_path = "/" + os.path.relpath(abs_path, real_root)
-                matches.append(rel_path)
+                matches.append(context.to_virtual_path(abs_path))
                 if len(matches) >= MAX_FIND_RESULTS:
                     break
         if len(matches) >= MAX_FIND_RESULTS:
@@ -127,11 +134,23 @@ async def _handle_list_directory(input: dict, context: ToolContext) -> str:
 
 
 async def _handle_read_file(input: dict, context: ToolContext) -> str:
+    offset = int(input.get("offset", 0))
+    if offset < 0:
+        return "Error: offset must be >= 0."
+
+    length = input.get("length")
+    if length is not None:
+        length = int(length)
+        if length < 1:
+            return "Error: length must be >= 1."
+        if length > MAX_READ_SIZE:
+            length = MAX_READ_SIZE
+
     svc = FileService(context.extracted_path, extraction_dir=context.extraction_dir)
     content = svc.read_file(
         path=input["path"],
-        offset=input.get("offset", 0),
-        length=input.get("length"),
+        offset=offset,
+        length=length,
     )
 
     header = f"File size: {content.size} bytes"
@@ -164,7 +183,8 @@ async def _handle_file_info(input: dict, context: ToolContext) -> str:
 
 async def _handle_search_files(input: dict, context: ToolContext) -> str:
     svc = FileService(context.extracted_path, extraction_dir=context.extraction_dir)
-    matches, truncated = svc.search_files(
+    matches, truncated = await asyncio.to_thread(
+        svc.search_files,
         pattern=input["pattern"],
         path=input.get("path", "/"),
     )
@@ -182,30 +202,34 @@ async def _handle_search_files(input: dict, context: ToolContext) -> str:
 async def _handle_find_files_by_type(input: dict, context: ToolContext) -> str:
     input_path = input.get("path") or "/"
     search_root = context.resolve_path(input_path)
-    real_root = context.real_root_for(input_path)
-    return _find_files_by_type(
-        search_root=search_root,
-        real_root=real_root,
-        file_type=input["file_type"],
+    return await asyncio.to_thread(
+        _find_files_by_type,
+        search_root,
+        context,
+        input["file_type"],
     )
 
 
 async def _handle_get_component_map(input: dict, context: ToolContext) -> str:
     """Return a text summary of the firmware component dependency graph."""
     # Try cached graph first
-    stmt = select(AnalysisCache).where(
-        AnalysisCache.firmware_id == context.firmware_id,
-        AnalysisCache.operation == "component_map",
+    stmt = (
+        select(AnalysisCache)
+        .where(
+            AnalysisCache.firmware_id == context.firmware_id,
+            AnalysisCache.operation == "component_map",
+        )
+        .order_by(AnalysisCache.created_at.desc())
     )
     result = await context.db.execute(stmt)
-    cached = result.scalar_one_or_none()
+    cached = result.scalars().first()
 
     if cached and cached.result:
         data = cached.result
     else:
         # Build graph (CPU-bound)
         service = ComponentMapService(context.extracted_path)
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         graph = await loop.run_in_executor(None, service.build_graph)
 
         data = {
@@ -220,9 +244,10 @@ async def _handle_get_component_map(input: dict, context: ToolContext) -> str:
             "truncated": graph.truncated,
         }
 
-        # Cache the result
+        # Cache the result with non-null sentinel binary_sha256=""
         cache_entry = AnalysisCache(
             firmware_id=context.firmware_id,
+            binary_sha256="",
             operation="component_map",
             result={**data, "nodes": [
                 {**n, "metadata": {}} for n in data["nodes"]
@@ -309,9 +334,10 @@ async def _handle_get_firmware_metadata(input: dict, context: ToolContext) -> st
     if not firmware or not firmware.storage_path:
         return "Error: firmware storage path not available."
 
+    storage_path = context.translate_path(firmware.storage_path)
     service = FirmwareMetadataService()
     metadata = await service.scan_firmware_image(
-        firmware.storage_path, context.firmware_id, context.db,
+        storage_path, context.firmware_id, context.db,
     )
 
     lines: list[str] = []
@@ -395,9 +421,10 @@ async def _handle_extract_bootloader_env(input: dict, context: ToolContext) -> s
     if not firmware or not firmware.storage_path:
         return "Error: firmware storage path not available."
 
+    storage_path = context.translate_path(firmware.storage_path)
     service = FirmwareMetadataService()
     metadata = await service.scan_firmware_image(
-        firmware.storage_path, context.firmware_id, context.db,
+        storage_path, context.firmware_id, context.db,
     )
 
     if not metadata.uboot_env:
@@ -435,7 +462,9 @@ def register_filesystem_tools(registry: ToolRegistry) -> None:
         name="read_file",
         description=(
             "Read contents of a file. Text files return UTF-8 content, "
-            "binary files return a hex dump. Max 50KB per read. "
+            "binary files return a hex dump. Reads up to 50KB (51200 bytes) per call; "
+            "final tool output is capped at 30KB (hex dumps expand ~4.8x, so pass "
+            "length <= 6000 when inspecting binary slices). "
             "Use offset and length for partial reads of large files."
         ),
         input_schema={
@@ -447,11 +476,15 @@ def register_filesystem_tools(registry: ToolRegistry) -> None:
                 },
                 "offset": {
                     "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
                     "description": "Byte offset to start reading from (default: 0)",
                 },
                 "length": {
                     "type": "integer",
-                    "description": "Number of bytes to read (default: up to 50KB)",
+                    "minimum": 1,
+                    "maximum": 51200,
+                    "description": "Number of bytes to read (1-51200, default: up to 50KB)",
                 },
             },
             "required": ["path"],

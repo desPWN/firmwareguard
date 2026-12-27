@@ -8,6 +8,9 @@ const apiClient = axios.create({
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
+    if (axios.isCancel(error)) {
+      return Promise.reject(error)
+    }
     if (error.response?.status === 401 && !String(error.config?.url || '').startsWith('/auth/')) {
       window.dispatchEvent(new Event('fg:unauthorized'))
     }

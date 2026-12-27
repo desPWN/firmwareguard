@@ -102,6 +102,8 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
   const [editing, setEditing] = useState(false)
   const [editDesc, setEditDesc] = useState(finding.description ?? '')
   const [editEvidence, setEditEvidence] = useState(finding.evidence ?? '')
+  const [saving, setSaving] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [showAllCves, setShowAllCves] = useState(false)
   const [showRawEvidence, setShowRawEvidence] = useState(false)
 
@@ -117,15 +119,47 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
   const SrcIcon = srcConfig?.icon
 
   const handleStatusChange = async (status: FindingStatus) => {
-    await onUpdate(finding.id, { status })
+    setActionError(null)
+    try {
+      await onUpdate(finding.id, { status })
+    } catch (err) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (err instanceof Error ? err.message : 'Failed to update finding status')
+      setActionError(msg)
+    }
   }
 
   const handleSaveEdit = async () => {
-    await onUpdate(finding.id, {
-      description: editDesc || undefined,
-      evidence: editEvidence || undefined,
-    })
-    setEditing(false)
+    setSaving(true)
+    setActionError(null)
+    try {
+      await onUpdate(finding.id, {
+        description: editDesc.trim() ? editDesc : null,
+        evidence: editEvidence.trim() ? editEvidence : null,
+      })
+      setEditing(false)
+    } catch (err) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (err instanceof Error ? err.message : 'Failed to save changes')
+      setActionError(msg)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const handleDeleteClick = async () => {
+    if (!window.confirm('Delete this finding?')) return
+    setActionError(null)
+    try {
+      await onDelete(finding.id)
+    } catch (err) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (err instanceof Error ? err.message : 'Failed to delete finding')
+      setActionError(msg)
+    }
   }
 
   const handleCancelEdit = () => {
@@ -184,9 +218,7 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
             type="button"
             variant="ghost"
             size="icon-xs"
-            onClick={() => {
-              if (window.confirm('Delete this finding?')) onDelete(finding.id)
-            }}
+            onClick={() => void handleDeleteClick()}
             title="Delete finding"
             aria-label="Delete finding"
             className="text-muted-foreground hover:text-rose-400"
@@ -195,6 +227,15 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
           </Button>
         </div>
       </div>
+
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300"
+        >
+          {actionError}
+        </div>
+      )}
 
       {/* Status + File Path */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-y border-border/70 py-3.5">
@@ -429,11 +470,11 @@ export default function FindingDetail({ finding, onUpdate, onDelete }: FindingDe
       {/* Edit actions */}
       {editing && (
         <div className="flex items-center gap-2 pt-1">
-          <Button type="button" size="sm" onClick={handleSaveEdit}>
+          <Button type="button" size="sm" onClick={() => void handleSaveEdit()} disabled={saving}>
             <Check className="h-3.5 w-3.5" />
-            Save changes
+            {saving ? 'Saving...' : 'Save changes'}
           </Button>
-          <Button type="button" size="sm" variant="outline" onClick={handleCancelEdit}>
+          <Button type="button" size="sm" variant="outline" onClick={handleCancelEdit} disabled={saving}>
             <X className="h-3.5 w-3.5" />
             Cancel
           </Button>

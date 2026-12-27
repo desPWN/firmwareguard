@@ -26,7 +26,11 @@ class SbomComponentResponse(BaseModel):
     detection_source: str
     detection_confidence: str | None
     file_paths: list[str] | None
-    metadata: dict = Field(alias="metadata_", default={})
+    metadata: dict = Field(
+        validation_alias="metadata_",
+        serialization_alias="metadata",
+        default_factory=dict,
+    )
     vulnerability_count: int = 0
     created_at: datetime
 
@@ -77,10 +81,6 @@ class SbomVulnerabilityResponse(BaseModel):
 class VulnerabilityUpdateRequest(BaseModel):
     resolution_status: VulnerabilityResolutionStatus | None = None
     resolution_justification: str | None = None
-
-
-class VulnerabilityScanRequest(BaseModel):
-    force_rescan: bool = False
 
 
 class VulnerabilityScanResponse(BaseModel):

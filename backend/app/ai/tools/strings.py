@@ -1,20 +1,27 @@
 """String analysis AI tools for firmware reverse engineering."""
 
 import asyncio
+import hashlib
+import hmac
 import logging
 import math
 import os
 import re
+import warnings
 from collections import Counter
 
 from app.ai.tool_registry import ToolContext, ToolRegistry
-from app.utils.sandbox import safe_walk, validate_path
+from app.utils.sandbox import is_within_root, safe_walk
 
 logger = logging.getLogger(__name__)
 
 MAX_STRINGS = 200
 MAX_GREP_RESULTS = 100
 MAX_CRED_RESULTS = 100
+MAX_EXTRACT_FILE_BYTES = 20 * 1024 * 1024  # 20MB cap for fallback extraction
+MAX_STRINGS_STDOUT_BYTES = 4 * 1024 * 1024  # 4MB stdout cap for `strings`
+
+_ITOA64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 # Hash type identification for /etc/shadow analysis
 _HASH_TYPES = {
@@ -71,34 +78,218 @@ _CREDENTIAL_PATTERNS = [
 
 
 # ---------------------------------------------------------------------------
+# Pure-Python Unix crypt verifiers (MD5 $1$, SHA-256 $5$, SHA-512 $6$)
+# Works on Windows and Python 3.13+ where stdlib `crypt` is unavailable.
+# ---------------------------------------------------------------------------
+
+
+def _b64_from_24bit(b2: int, b1: int, b0: int, n: int) -> str:
+    w = (b2 << 16) | (b1 << 8) | b0
+    out = []
+    for _ in range(n):
+        out.append(_ITOA64[w & 0x3F])
+        w >>= 6
+    return "".join(out)
+
+
+def _extend_bytes(src: bytes, length: int) -> bytes:
+    if not src or length <= 0:
+        return b""
+    reps = (length // len(src)) + 1
+    return (src * reps)[:length]
+
+
+def _md5_crypt(password: str, salt: str) -> str:
+    pw = password.encode("utf-8")
+    salt_b = salt.encode("utf-8")[:8]
+    magic = b"$1$"
+
+    b = hashlib.md5(pw + salt_b + pw).digest()
+    a_ctx = hashlib.md5(pw + magic + salt_b)
+    a_ctx.update(_extend_bytes(b, len(pw)))
+
+    n = len(pw)
+    while n > 0:
+        a_ctx.update(b"\x00" if (n & 1) else pw[:1])
+        n >>= 1
+    a = a_ctx.digest()
+
+    for i in range(1000):
+        c_ctx = hashlib.md5()
+        c_ctx.update(pw if (i & 1) else a)
+        if i % 3:
+            c_ctx.update(salt_b)
+        if i % 7:
+            c_ctx.update(pw)
+        c_ctx.update(a if (i & 1) else pw)
+        a = c_ctx.digest()
+
+    encoded = (
+        _b64_from_24bit(a[0], a[6], a[12], 4)
+        + _b64_from_24bit(a[1], a[7], a[13], 4)
+        + _b64_from_24bit(a[2], a[8], a[14], 4)
+        + _b64_from_24bit(a[3], a[9], a[15], 4)
+        + _b64_from_24bit(a[4], a[10], a[5], 4)
+        + _b64_from_24bit(0, 0, a[11], 2)
+    )
+    return f"$1${salt_b.decode('utf-8')}${encoded}"
+
+
+def _sha_crypt(password: str, salt: str, algo: str, rounds: int | None) -> str:
+    pw = password.encode("utf-8")
+    salt_b = salt.encode("utf-8")[:16]
+    hash_fn = hashlib.sha256 if algo == "5" else hashlib.sha512
+
+    custom_rounds = rounds is not None
+    r = 5000 if rounds is None else max(1000, min(rounds, 999_999_999))
+
+    b = hash_fn(pw + salt_b + pw).digest()
+    a_ctx = hash_fn(pw + salt_b)
+    a_ctx.update(_extend_bytes(b, len(pw)))
+    n = len(pw)
+    while n > 0:
+        a_ctx.update(b if (n & 1) else pw)
+        n >>= 1
+    a = a_ctx.digest()
+
+    dp = hash_fn(pw * len(pw)).digest()
+    p = _extend_bytes(dp, len(pw))
+
+    ds = hash_fn(salt_b * (16 + a[0])).digest()
+    s = _extend_bytes(ds, len(salt_b))
+
+    for i in range(r):
+        c_ctx = hash_fn()
+        c_ctx.update(p if (i & 1) else a)
+        if i % 3:
+            c_ctx.update(s)
+        if i % 7:
+            c_ctx.update(p)
+        c_ctx.update(a if (i & 1) else p)
+        a = c_ctx.digest()
+
+    if algo == "5":
+        order = (
+            (0, 10, 20, 4), (21, 1, 11, 4), (12, 22, 2, 4), (3, 13, 23, 4),
+            (24, 4, 14, 4), (15, 25, 5, 4), (6, 16, 26, 4), (27, 7, 17, 4),
+            (18, 28, 8, 4), (9, 19, 29, 4), (None, 31, 30, 3),
+        )
+    else:
+        order = (
+            (0, 21, 42, 4), (22, 43, 1, 4), (44, 2, 23, 4), (3, 24, 45, 4),
+            (25, 46, 4, 4), (47, 5, 26, 4), (6, 27, 48, 4), (28, 49, 7, 4),
+            (50, 8, 29, 4), (9, 30, 51, 4), (31, 52, 10, 4), (53, 11, 32, 4),
+            (12, 33, 54, 4), (34, 55, 13, 4), (56, 14, 35, 4), (15, 36, 57, 4),
+            (37, 58, 16, 4), (59, 17, 38, 4), (18, 39, 60, 4), (40, 61, 19, 4),
+            (62, 20, 41, 4), (None, None, 63, 2),
+        )
+
+    encoded = "".join(
+        _b64_from_24bit(
+            0 if i2 is None else a[i2],
+            0 if i1 is None else a[i1],
+            a[i0],
+            cnt,
+        )
+        for i2, i1, i0, cnt in order
+    )
+    rounds_part = f"rounds={r}$" if custom_rounds else ""
+    return f"${algo}${rounds_part}{salt_b.decode('utf-8')}${encoded}"
+
+
+def _verify_unix_crypt(password: str, pw_hash: str) -> bool:
+    """Verify a password against a Unix shadow hash (pure-Python for $1$/$5$/$6$)."""
+    if pw_hash.startswith("$1$"):
+        parts = pw_hash.split("$")
+        if len(parts) >= 4:
+            computed = _md5_crypt(password, parts[2])
+            return hmac.compare_digest(computed, pw_hash)
+        return False
+
+    if pw_hash.startswith(("$5$", "$6$")):
+        algo = pw_hash[1]
+        parts = pw_hash.split("$")
+        if len(parts) == 4:
+            computed = _sha_crypt(password, parts[2], algo, rounds=None)
+            return hmac.compare_digest(computed, pw_hash)
+        if len(parts) >= 5 and parts[2].startswith("rounds="):
+            try:
+                rounds = int(parts[2].split("=", 1)[1])
+            except ValueError:
+                return False
+            computed = _sha_crypt(password, parts[3], algo, rounds=rounds)
+            return hmac.compare_digest(computed, pw_hash)
+        return False
+
+    # Fallback to stdlib crypt (for legacy DES / bcrypt / yescrypt on Linux <3.13)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            import crypt
+        computed = crypt.crypt(password, pw_hash)
+        return computed is not None and hmac.compare_digest(computed, pw_hash)
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
 
 
-async def _run_subprocess(
-    args: list[str], cwd: str, timeout: int = 30
-) -> tuple[str, str]:
-    """Run a subprocess asynchronously with timeout.
+async def _run_bounded_subprocess_lines(
+    args: list[str],
+    cwd: str,
+    timeout: int = 30,
+    max_lines: int | None = None,
+    max_bytes: int = MAX_STRINGS_STDOUT_BYTES,
+) -> tuple[list[str], bool]:
+    """Run a subprocess asynchronously, streaming stdout with line/byte caps.
 
-    Returns (stdout, stderr) as strings.
+    Terminates the subprocess early once max_lines or max_bytes is reached.
+    Returns (lines, was_capped).
     """
     proc = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
         cwd=cwd,
     )
+    lines: list[str] = []
+    total_bytes = 0
+    capped = False
+
+    async def _collect() -> None:
+        nonlocal total_bytes, capped
+        assert proc.stdout is not None
+        while True:
+            raw = await proc.stdout.readline()
+            if not raw:
+                break
+            total_bytes += len(raw)
+            if total_bytes > max_bytes:
+                capped = True
+                break
+            lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+            if max_lines is not None and len(lines) >= max_lines:
+                capped = True
+                break
+
     try:
-        stdout, stderr = await asyncio.wait_for(
-            proc.communicate(), timeout=timeout
-        )
+        await asyncio.wait_for(_collect(), timeout=timeout)
     except asyncio.TimeoutError:
         proc.kill()
-        await proc.communicate()
+        await proc.wait()
         raise TimeoutError(f"Command timed out after {timeout}s: {args[0]}")
-    return stdout.decode("utf-8", errors="replace"), stderr.decode(
-        "utf-8", errors="replace"
-    )
+    finally:
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+
+    return lines, capped
 
 
 def _categorize_strings(lines: list[str]) -> dict[str, list[str]]:
@@ -165,6 +356,24 @@ def _is_text_file(path: str) -> bool:
         return False
 
 
+def _extract_strings_python(path: str, min_length: int) -> tuple[list[str], bool]:
+    """Pure-Python bounded ASCII string extraction fallback."""
+    capped = False
+    with open(path, "rb") as f:
+        data = f.read(MAX_EXTRACT_FILE_BYTES + 1)
+    if len(data) > MAX_EXTRACT_FILE_BYTES:
+        data = data[:MAX_EXTRACT_FILE_BYTES]
+        capped = True
+    pat = re.compile(rb"[ -~]{" + str(min_length).encode() + rb",}")
+    lines: list[str] = []
+    for m in pat.finditer(data):
+        lines.append(m.group(0).decode("utf-8", errors="replace"))
+        if len(lines) >= 50_000:
+            capped = True
+            break
+    return lines, capped
+
+
 # ---------------------------------------------------------------------------
 # Tool handlers
 # ---------------------------------------------------------------------------
@@ -173,28 +382,37 @@ def _is_text_file(path: str) -> bool:
 async def _handle_extract_strings(input: dict, context: ToolContext) -> str:
     """Extract and categorize interesting strings from a file."""
     path = context.resolve_path(input["path"])
-    min_length = input.get("min_length", 6)
+    min_length = int(input.get("min_length", 6))
+
+    if min_length < 1:
+        return "Error: min_length must be >= 1."
+    min_length = min(min_length, 1024)
 
     if not os.path.isfile(path):
         return f"Error: '{input['path']}' is not a file."
 
+    capped = False
     try:
-        stdout, _ = await _run_subprocess(
+        lines, capped = await _run_bounded_subprocess_lines(
             ["strings", "-n", str(min_length), path],
             cwd=context.extracted_path,
+            timeout=30,
+            max_lines=50_000,
+            max_bytes=MAX_STRINGS_STDOUT_BYTES,
         )
-        lines = stdout.splitlines()
+    except TimeoutError as exc:
+        return f"Error: {exc}"
     except (FileNotFoundError, OSError):
-        with open(path, "rb") as f:
-            data = f.read()
-        pat = re.compile(rb"[ -~]{" + str(min_length).encode() + rb",}")
-        lines = [m.group(0).decode("utf-8", errors="replace") for m in pat.finditer(data)]
+        lines, capped = await asyncio.to_thread(
+            _extract_strings_python, path, min_length
+        )
+
     total_count = len(lines)
     categories = _categorize_strings(lines)
 
-    # Build output
+    cap_suffix = "+" if capped else ""
     parts: list[str] = [
-        f"Extracted strings from {input['path']} ({total_count} total, min length {min_length}):",
+        f"Extracted strings from {input['path']} ({total_count}{cap_suffix} total, min length {min_length}):",
         "",
     ]
 
@@ -211,10 +429,56 @@ async def _handle_extract_strings(input: dict, context: ToolContext) -> str:
             shown += 1
         parts.append("")
         if shown >= MAX_STRINGS:
-            parts.append(f"... [truncated: showing {MAX_STRINGS} of {total_count} strings]")
+            parts.append(f"... [truncated: showing {MAX_STRINGS} of {total_count}{cap_suffix} strings]")
             break
 
     return "\n".join(parts)
+
+
+def _search_strings_python(
+    search_path: str,
+    containment_root: str,
+    pattern: str,
+    context: ToolContext,
+) -> tuple[list[str], bool]:
+    """Pure-Python sandboxed regex search across firmware text files."""
+    rgx = re.compile(pattern)
+    results: list[str] = []
+    truncated = False
+
+    if os.path.isfile(search_path):
+        if is_within_root(containment_root, search_path) and _is_text_file(search_path):
+            vpath = context.to_virtual_path(search_path)
+            try:
+                with open(search_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for lno, line in enumerate(f, start=1):
+                        if rgx.search(line):
+                            if len(results) >= MAX_GREP_RESULTS:
+                                truncated = True
+                                break
+                            results.append(f"{vpath}:{lno}:{line.strip()[:300]}")
+            except OSError:
+                pass
+        return results, truncated
+
+    for root, _dirs, files in safe_walk(search_path):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            if not is_within_root(containment_root, fpath):
+                continue
+            if not _is_text_file(fpath):
+                continue
+            vpath = context.to_virtual_path(fpath)
+            try:
+                with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                    for lno, line in enumerate(f, start=1):
+                        if rgx.search(line):
+                            if len(results) >= MAX_GREP_RESULTS:
+                                return results, True
+                            results.append(f"{vpath}:{lno}:{line.strip()[:300]}")
+            except OSError:
+                continue
+    return results, truncated
 
 
 async def _handle_search_strings(input: dict, context: ToolContext) -> str:
@@ -222,76 +486,76 @@ async def _handle_search_strings(input: dict, context: ToolContext) -> str:
     pattern = input["pattern"]
     input_path = input.get("path", "/")
     search_path = context.resolve_path(input_path)
-    real_root = context.real_root_for(input_path)
+    containment_root = os.path.realpath(context.extraction_dir or context.extracted_path)
+
+    results: list[str] = []
+    truncated = False
 
     try:
-        stdout, _ = await _run_subprocess(
+        raw_lines, capped = await _run_bounded_subprocess_lines(
             [
                 "grep", "-rn",
                 "--binary-files=without-match",
-                "--max-count=100",
-                "-E", pattern,
+                f"--max-count={MAX_GREP_RESULTS}",
+                "-E", "--", pattern,
                 search_path,
             ],
             cwd=context.extracted_path,
             timeout=30,
+            max_lines=MAX_GREP_RESULTS + 1,
+            max_bytes=2 * 1024 * 1024,
         )
-        lines = stdout.strip().splitlines() if stdout.strip() else []
+        truncated = capped or len(raw_lines) > MAX_GREP_RESULTS
+        for line in raw_lines[:MAX_GREP_RESULTS]:
+            # Format: <abs_path>:<lineno>:<text> (or <lineno>:<text> if single file)
+            if os.path.isfile(search_path):
+                vpath = context.to_virtual_path(search_path)
+                results.append(f"{vpath}:{line[:300]}")
+            else:
+                parts = line.split(":", 2)
+                if len(parts) == 3:
+                    matched_file, lno, text = parts
+                    if not is_within_root(containment_root, matched_file):
+                        continue
+                    vpath = context.to_virtual_path(matched_file)
+                    results.append(f"{vpath}:{lno}:{text[:300]}")
+                else:
+                    results.append(line[:300])
     except TimeoutError:
-        return f"Search timed out after 30s. Try a more specific pattern or path."
+        return "Error: search timed out after 30s. Try a more specific pattern or path."
     except (FileNotFoundError, OSError):
-        lines = []
         try:
-            rgx = re.compile(pattern)
+            re.compile(pattern)
         except re.error as exc:
-            return f"Invalid regex pattern '{pattern}': {exc}"
-        for root, _, files in os.walk(search_path):
-            for fname in files:
-                fpath = os.path.join(root, fname)
-                if not _is_text_file(fpath):
-                    continue
-                try:
-                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
-                        for lno, line in enumerate(f, start=1):
-                            if rgx.search(line):
-                                lines.append(f"{fpath}:{lno}:{line.strip()}")
-                                if len(lines) >= MAX_GREP_RESULTS:
-                                    break
-                except Exception:
-                    continue
-                if len(lines) >= MAX_GREP_RESULTS:
-                    break
-            if len(lines) >= MAX_GREP_RESULTS:
-                break
+            return f"Error: invalid regex pattern '{pattern}': {exc}"
+        try:
+            results, truncated = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _search_strings_python,
+                    search_path,
+                    containment_root,
+                    pattern,
+                    context,
+                ),
+                timeout=30,
+            )
+        except asyncio.TimeoutError:
+            return "Error: search timed out after 30s. Try a more specific pattern or path."
 
-    if not lines:
+    if not results:
         return f"No matches found for pattern '{pattern}'."
 
-    # Convert absolute paths to firmware-relative paths
-    results: list[str] = []
-    norm_root = real_root.replace("\\", "/")
-    for line in lines[:MAX_GREP_RESULTS]:
-        norm_line = line.replace("\\", "/")
-        if norm_line.startswith(norm_root):
-            norm_line = norm_line[len(norm_root):]
-            if not norm_line.startswith("/"):
-                norm_line = "/" + norm_line
-        results.append(norm_line)
-
     header = f"Found {len(results)} match(es) for '{pattern}'"
-    if len(lines) > MAX_GREP_RESULTS:
+    if truncated:
         header += f" (showing first {MAX_GREP_RESULTS})"
     header += ":\n"
 
     return header + "\n".join(results)
 
 
-async def _handle_find_crypto_material(input: dict, context: ToolContext) -> str:
-    """Find cryptographic keys, certificates, and related files."""
-    input_path = input.get("path", "/")
-    search_path = context.resolve_path(input_path)
-    real_root = context.real_root_for(input_path)
-
+def _scan_crypto_material(
+    search_path: str, containment_root: str, context: ToolContext
+) -> dict[str, list[str]]:
     findings: dict[str, list[str]] = {
         "private_keys": [],
         "certificates": [],
@@ -303,21 +567,21 @@ async def _handle_find_crypto_material(input: dict, context: ToolContext) -> str
     for dirpath, _dirs, files in safe_walk(search_path):
         for name in files:
             abs_path = os.path.join(dirpath, name)
-            rel_path = "/" + os.path.relpath(abs_path, real_root)
+            if not is_within_root(containment_root, abs_path):
+                continue
+            rel_path = context.to_virtual_path(abs_path)
 
             _, ext = os.path.splitext(name)
             ext = ext.lower()
 
-            # Check SSH key filenames
             if name in _SSH_KEY_NAMES:
                 findings["ssh_keys"].append(rel_path)
                 continue
 
-            # Try PEM header detection for text files
             pem_matched = False
-            if os.path.isfile(abs_path) and os.path.getsize(abs_path) <= 1_000_000:
-                if _is_text_file(abs_path):
-                    try:
+            try:
+                if os.path.isfile(abs_path) and os.path.getsize(abs_path) <= 1_000_000:
+                    if _is_text_file(abs_path):
                         with open(abs_path, "r", errors="replace") as f:
                             header = f.read(4096)
                         match = _PEM_HEADER_RE.search(header)
@@ -330,14 +594,25 @@ async def _handle_find_crypto_material(input: dict, context: ToolContext) -> str
                                 findings["certificates"].append(rel_path)
                             elif "PUBLIC" in kind:
                                 findings["public_keys"].append(rel_path)
-                    except (OSError, PermissionError):
-                        pass
+            except (OSError, PermissionError):
+                pass
 
-            # Fall back to extension-based detection
             if not pem_matched and ext in _CRYPTO_EXTENSIONS:
                 findings["crypto_files"].append(f"{rel_path} ({ext})")
 
-    # Build output
+    return findings
+
+
+async def _handle_find_crypto_material(input: dict, context: ToolContext) -> str:
+    """Find cryptographic keys, certificates, and related files."""
+    input_path = input.get("path", "/")
+    search_path = context.resolve_path(input_path)
+    containment_root = os.path.realpath(context.extraction_dir or context.extracted_path)
+
+    findings = await asyncio.to_thread(
+        _scan_crypto_material, search_path, containment_root, context
+    )
+
     total = sum(len(v) for v in findings.values())
     if total == 0:
         return "No cryptographic material found."
@@ -362,7 +637,6 @@ def _identify_hash_type(pw_hash: str) -> tuple[str, str]:
     for prefix, (name, strength) in _HASH_TYPES.items():
         if pw_hash.startswith(prefix):
             return (name, strength)
-    # No known prefix — likely DES (traditional crypt, 13 chars)
     if len(pw_hash) == 13 and pw_hash.isascii():
         return ("DES", "WEAK")
     return ("unknown", "UNKNOWN")
@@ -370,14 +644,9 @@ def _identify_hash_type(pw_hash: str) -> tuple[str, str]:
 
 def _try_common_passwords(pw_hash: str) -> str | None:
     """Try cracking a hash against common default passwords."""
-    try:
-        import crypt
-    except ImportError:
-        return None
-
     for password in _COMMON_PASSWORDS:
         try:
-            if crypt.crypt(password, pw_hash) == pw_hash:
+            if _verify_unix_crypt(password, pw_hash):
                 return password
         except Exception:
             continue
@@ -414,7 +683,7 @@ def _analyze_shadow_file(
                     continue
 
                 if pw_hash in ("*", "!!", "x", "NP", "LK"):
-                    continue  # Properly locked account
+                    continue
 
                 hash_type, strength = _identify_hash_type(pw_hash)
 
@@ -431,7 +700,6 @@ def _analyze_shadow_file(
                         "category": "shadow_weak_hash",
                     })
 
-                # Try common passwords
                 cracked = _try_common_passwords(pw_hash)
                 if cracked:
                     issues.append(
@@ -467,7 +735,6 @@ def _analyze_passwd_file(
                 uid = parts[2]
                 shell = parts[6]
 
-                # Flag uid=0 non-root accounts
                 if uid == "0" and user != "root":
                     issues.append(
                         f"  [HIGH] {display_path}:{line_num}: "
@@ -481,7 +748,6 @@ def _analyze_passwd_file(
                         "category": "passwd_uid0",
                     })
 
-                # Flag empty password field with login shell
                 no_login_shells = {
                     "/bin/false", "/usr/bin/false", "/sbin/nologin",
                     "/usr/sbin/nologin", "/bin/sync",
@@ -503,29 +769,31 @@ def _analyze_passwd_file(
     return issues
 
 
-async def _handle_find_hardcoded_credentials(
-    input: dict, context: ToolContext
-) -> str:
-    """Find hardcoded passwords, API keys, tokens, and other credentials."""
-    input_path = input.get("path", "/")
-    search_path = context.resolve_path(input_path)
-    real_root = context.real_root_for(input_path)
-
+def _scan_hardcoded_credentials(
+    search_path: str,
+    containment_root: str,
+    rootfs_root: str,
+    context: ToolContext,
+) -> tuple[list[dict[str, str]], list[str]]:
     results: list[dict[str, str]] = []
     auth_issues: list[str] = []
 
-    # Check /etc/shadow and /etc_ro/shadow for password security
-    for shadow_rel in ["etc/shadow", "etc_ro/shadow"]:
-        shadow_path = os.path.join(real_root, shadow_rel)
-        if os.path.isfile(shadow_path):
-            issues = _analyze_shadow_file(shadow_path, f"/{shadow_rel}", results)
+    # Check /etc/shadow and /etc_ro/shadow with strict symlink containment
+    for shadow_rel in ("etc/shadow", "etc_ro/shadow"):
+        shadow_path = os.path.join(rootfs_root, shadow_rel)
+        if is_within_root(containment_root, shadow_path) and os.path.isfile(shadow_path):
+            issues = _analyze_shadow_file(
+                shadow_path, context.to_virtual_path(shadow_path), results
+            )
             auth_issues.extend(issues)
 
-    # Check /etc/passwd and /etc_ro/passwd for account issues
-    for passwd_rel in ["etc/passwd", "etc_ro/passwd"]:
-        passwd_path = os.path.join(real_root, passwd_rel)
-        if os.path.isfile(passwd_path):
-            issues = _analyze_passwd_file(passwd_path, f"/{passwd_rel}", results)
+    # Check /etc/passwd and /etc_ro/passwd with strict symlink containment
+    for passwd_rel in ("etc/passwd", "etc_ro/passwd"):
+        passwd_path = os.path.join(rootfs_root, passwd_rel)
+        if is_within_root(containment_root, passwd_path) and os.path.isfile(passwd_path):
+            issues = _analyze_passwd_file(
+                passwd_path, context.to_virtual_path(passwd_path), results
+            )
             auth_issues.extend(issues)
 
     # Walk filesystem for credential patterns
@@ -537,14 +805,19 @@ async def _handle_find_hardcoded_credentials(
                 break
 
             abs_path = os.path.join(dirpath, name)
+            if not is_within_root(containment_root, abs_path):
+                continue
             if not os.path.isfile(abs_path):
                 continue
-            if os.path.getsize(abs_path) > 1_000_000:
+            try:
+                if os.path.getsize(abs_path) > 1_000_000:
+                    continue
+            except OSError:
                 continue
             if not _is_text_file(abs_path):
                 continue
 
-            rel_path = "/" + os.path.relpath(abs_path, real_root)
+            rel_path = context.to_virtual_path(abs_path)
 
             try:
                 with open(abs_path, "r", errors="replace") as f:
@@ -567,19 +840,36 @@ async def _handle_find_hardcoded_credentials(
             except (OSError, PermissionError):
                 continue
 
+    return results, auth_issues
+
+
+async def _handle_find_hardcoded_credentials(
+    input: dict, context: ToolContext
+) -> str:
+    """Find hardcoded passwords, API keys, tokens, and other credentials."""
+    input_path = input.get("path", "/")
+    search_path = context.resolve_path(input_path)
+    containment_root = os.path.realpath(context.extraction_dir or context.extracted_path)
+    rootfs_root = os.path.realpath(context.extracted_path)
+
+    results, auth_issues = await asyncio.to_thread(
+        _scan_hardcoded_credentials,
+        search_path,
+        containment_root,
+        rootfs_root,
+        context,
+    )
+
     if not results and not auth_issues:
         return "No hardcoded credentials found."
 
-    # Build output
     parts: list[str] = [f"Found {len(results)} potential credential(s):", ""]
 
-    # Authentication issues section (shadow/passwd analysis)
     if auth_issues:
         parts.append(f"## Authentication Issues ({len(auth_issues)})")
         parts.extend(auth_issues)
         parts.append("")
 
-    # Separate remaining results by entropy
     pattern_results = [r for r in results if r.get("category") == "credential_pattern"]
 
     high_entropy: list[dict[str, str]] = []
@@ -635,7 +925,10 @@ def register_string_tools(registry: ToolRegistry) -> None:
                 },
                 "min_length": {
                     "type": "integer",
-                    "description": "Minimum string length (default: 6)",
+                    "minimum": 1,
+                    "maximum": 1024,
+                    "default": 6,
+                    "description": "Minimum string length (1-1024, default: 6)",
                 },
             },
             "required": ["path"],

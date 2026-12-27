@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import logging
 import os
 import re
@@ -265,21 +266,172 @@ PROGRAMMER_PRESETS: list[ProgrammerPresetResponse] = [
 ]
 
 
+_BLOCKED_INTERNAL_HOSTS: frozenset[str] = frozenset({
+    "postgres",
+    "redis",
+    "backend",
+    "frontend",
+    "firmwareguard-postgres",
+    "firmwareguard-redis",
+    "firmwareguard-backend-1",
+    "firmwareguard-frontend",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+})
+
+_TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+_IPV4_LINK_LOCAL = ipaddress.ip_network("169.254.0.0/16")
+
+
+def _parse_allowed_bridge_hosts(raw: str) -> tuple[set[str], list[ipaddress.IPv4Network | ipaddress.IPv6Network]]:
+    """Parse comma-separated FLASH_BRIDGE_ALLOWED_HOSTS into hostnames and IP/CIDR networks."""
+    hosts: set[str] = set()
+    nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in (raw or "").split(","):
+        entry = item.strip().lower()
+        if not entry:
+            continue
+        # Strip optional scheme/port if a user pasted a host:port
+        if "://" in entry:
+            parsed = urlparse(entry)
+            entry = (parsed.hostname or "").lower()
+        elif ":" in entry and "/" not in entry and entry.count(":") == 1:
+            entry = entry.split(":", 1)[0]
+        if not entry:
+            continue
+        try:
+            if "/" in entry:
+                nets.append(ipaddress.ip_network(entry, strict=False))
+            else:
+                ip = ipaddress.ip_address(entry)
+                nets.append(ipaddress.ip_network(f"{ip}/{ip.max_prefixlen}", strict=False))
+        except ValueError:
+            hosts.add(entry)
+    return hosts, nets
+
+
+def _host_in_allowlist(
+    host: str,
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None,
+    allowed_hosts: set[str],
+    allowed_nets: list[ipaddress.IPv4Network | ipaddress.IPv6Network],
+) -> bool:
+    if host in allowed_hosts:
+        return True
+    for pattern in allowed_hosts:
+        if pattern.startswith("*.") and host.endswith(pattern[1:]) and len(host) > len(pattern) - 1:
+            return True
+    if ip_obj is not None:
+        return any(ip_obj in net for net in allowed_nets)
+    return False
+
+
+def _resolve_bridge_target(override_url: str | None = None) -> tuple[str, bool]:
+    """Resolve and strictly validate a Flash Bridge base URL and whether to send X-Bridge-Token.
+
+    Returns ``(base_url, send_token)``.
+    Allows default configured bridge, ``host.docker.internal``, loopback, RFC 1918 LAN,
+    Tailscale CGNAT (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net), and entries in
+    ``FLASH_BRIDGE_ALLOWED_HOSTS``. Blocks cloud metadata (169.254.0.0/16), internal Docker
+    service names, non-empty URL paths/queries/fragments/userinfo, and arbitrary public hosts.
+    Only transmits ``X-Bridge-Token`` to the configured default bridge or hosts explicitly
+    listed in ``FLASH_BRIDGE_ALLOWED_HOSTS``.
+    """
+    settings = get_settings()
+    default_host = (settings.flash_bridge_host or "host.docker.internal").strip().lower()
+    default_port = int(settings.flash_bridge_port)
+    default_url = f"http://{default_host}:{default_port}"
+
+    if not override_url or not override_url.strip():
+        return default_url, True
+
+    candidate = override_url.strip()
+    if "://" not in candidate:
+        candidate = f"http://{candidate}"
+    parsed = urlparse(candidate)
+
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Invalid bridge URL — expected http://<host>:<port>")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid bridge URL — userinfo credentials are not permitted")
+    if parsed.path not in ("", "/") or parsed.params or parsed.query or parsed.fragment:
+        raise ValueError("Invalid bridge URL — paths, query parameters, and fragments are not permitted")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid bridge URL — port must be between 1 and 65535") from exc
+
+    host = parsed.hostname.lower().rstrip(".")
+    effective_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+
+    allowed_hosts, allowed_nets = _parse_allowed_bridge_hosts(
+        str(getattr(settings, "flash_bridge_allowed_hosts", "") or "")
+    )
+
+    try:
+        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | None = ipaddress.ip_address(host)
+    except ValueError:
+        ip_obj = None
+
+    explicitly_allowed = _host_in_allowlist(host, ip_obj, allowed_hosts, allowed_nets)
+    matches_default_host = host == default_host
+    matches_default = matches_default_host and effective_port == default_port
+
+    if not explicitly_allowed and not matches_default_host:
+        if host in _BLOCKED_INTERNAL_HOSTS:
+            raise ValueError(f"Bridge URL host '{host}' is blocked (internal service)")
+
+        if ip_obj is not None:
+            if (
+                ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_unspecified
+                or (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _IPV4_LINK_LOCAL)
+            ):
+                raise ValueError(f"Bridge URL IP '{host}' is blocked (link-local/metadata/special range)")
+
+            is_tailscale = (
+                (isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _TAILSCALE_IPV4_NET)
+                or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _TAILSCALE_IPV6_NET)
+            )
+            is_private_or_loopback = ip_obj.is_private or ip_obj.is_loopback
+            if not (is_private_or_loopback or is_tailscale):
+                raise ValueError(
+                    f"Bridge URL IP '{host}' is not allowed. Use a local/LAN/Tailscale IP or "
+                    "add it to FLASH_BRIDGE_ALLOWED_HOSTS."
+                )
+        else:
+            is_local_or_tailscale_name = (
+                host in ("localhost", "host.docker.internal")
+                or host.endswith(".ts.net")
+                or host.endswith(".local")
+                or host.endswith(".lan")
+                or host.endswith(".home.arpa")
+            )
+            if not is_local_or_tailscale_name:
+                raise ValueError(
+                    f"Bridge URL host '{host}' is not allowed. Use host.docker.internal, "
+                    "a LAN/Tailscale host, or add it to FLASH_BRIDGE_ALLOWED_HOSTS."
+                )
+
+    formatted_host = f"[{host}]" if (ip_obj is not None and ip_obj.version == 6) else host
+    canonical = f"{parsed.scheme}://{formatted_host}:{port}" if port is not None else f"{parsed.scheme}://{formatted_host}"
+    send_token = matches_default or explicitly_allowed
+    return canonical, send_token
+
+
 def resolve_bridge_url(override_url: str | None = None) -> str:
     """Resolve and validate the target Hardware Flash Bridge base URL."""
-    settings = get_settings()
-    if override_url and override_url.strip():
-        candidate = override_url.strip().rstrip("/")
-        if "://" not in candidate:
-            candidate = f"http://{candidate}"
-        parsed = urlparse(candidate)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("Invalid bridge URL — expected http://<host>:<port>")
-        return candidate
-    return f"http://{settings.flash_bridge_host}:{settings.flash_bridge_port}"
+    url, _ = _resolve_bridge_target(override_url)
+    return url
 
 
-def _bridge_headers() -> dict[str, str]:
+def _bridge_headers(*, send_token: bool = True) -> dict[str, str]:
+    if not send_token:
+        return {}
     token = get_settings().flash_bridge_token
     return {"X-Bridge-Token": token} if token else {}
 
@@ -292,10 +444,10 @@ class HardwareFlashService:
         self.settings = get_settings()
 
     async def get_status(self, bridge_url: str | None = None) -> HardwareBridgeStatusResponse:
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(f"{url}/health", headers=_bridge_headers())
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                resp = await client.get(f"{url}/health", headers=_bridge_headers(send_token=send_token))
                 resp.raise_for_status()
                 data = resp.json()
             tools_raw = data.get("tools") or {}
@@ -332,10 +484,12 @@ class HardwareFlashService:
             )
 
     async def stop_bridge(self, bridge_url: str | None = None) -> dict[str, bool]:
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
-                resp = await client.post(f"{url}/shutdown", json={}, headers=_bridge_headers())
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                resp = await client.post(
+                    f"{url}/shutdown", json={}, headers=_bridge_headers(send_token=send_token)
+                )
         except httpx.RequestError as exc:
             raise ConnectionError(f"Hardware Flash Bridge unreachable at {url}: {exc}") from exc
         if resp.status_code >= 400:
@@ -349,13 +503,13 @@ class HardwareFlashService:
         options: dict[str, Any] | None = None,
         bridge_url: str | None = None,
     ) -> ChipProbeResponse:
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         try:
-            async with httpx.AsyncClient(timeout=50.0) as client:
+            async with httpx.AsyncClient(timeout=50.0, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{url}/probe",
                     json={"programmer": programmer, "chip": chip, "options": options or {}},
-                    headers=_bridge_headers(),
+                    headers=_bridge_headers(send_token=send_token),
                 )
         except httpx.RequestError as exc:
             raise ConnectionError(f"Hardware Flash Bridge unreachable at {url}: {exc}") from exc
@@ -384,9 +538,9 @@ class HardwareFlashService:
         options: dict[str, Any] | None = None,
         bridge_url: str | None = None,
     ) -> FlashDumpJobResponse:
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
                 resp = await client.post(
                     f"{url}/dump",
                     json={
@@ -395,7 +549,7 @@ class HardwareFlashService:
                         "verify_double_read": verify_double_read,
                         "options": options or {},
                     },
-                    headers=_bridge_headers(),
+                    headers=_bridge_headers(send_token=send_token),
                 )
         except httpx.RequestError as exc:
             raise ConnectionError(f"Hardware Flash Bridge unreachable at {url}: {exc}") from exc
@@ -406,12 +560,14 @@ class HardwareFlashService:
         return FlashDumpJobResponse.model_validate(resp.json())
 
     async def get_job(self, job_id: str, bridge_url: str | None = None) -> FlashDumpJobResponse:
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         if not re.match(r"^[a-f0-9]+$", job_id):
             raise ValueError("Invalid job ID")
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.get(f"{url}/jobs/{job_id}", headers=_bridge_headers())
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                resp = await client.get(
+                    f"{url}/jobs/{job_id}", headers=_bridge_headers(send_token=send_token)
+                )
         except httpx.RequestError as exc:
             raise ConnectionError(f"Hardware Flash Bridge unreachable at {url}: {exc}") from exc
 
@@ -422,17 +578,36 @@ class HardwareFlashService:
         return FlashDumpJobResponse.model_validate(resp.json())
 
     async def cancel_job(self, job_id: str, bridge_url: str | None = None) -> FlashDumpJobResponse:
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         if not re.match(r"^[a-f0-9]+$", job_id):
             raise ValueError("Invalid job ID")
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(f"{url}/jobs/{job_id}/cancel", headers=_bridge_headers())
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                resp = await client.post(
+                    f"{url}/jobs/{job_id}/cancel",
+                    json={},
+                    headers=_bridge_headers(send_token=send_token),
+                )
         except httpx.RequestError as exc:
             raise ConnectionError(f"Hardware Flash Bridge unreachable at {url}: {exc}") from exc
         if resp.status_code >= 400:
             raise ValueError(self._extract_error(resp))
         return FlashDumpJobResponse.model_validate(resp.json())
+
+    async def delete_job(self, job_id: str, bridge_url: str | None = None) -> bool:
+        """Best-effort cleanup of a completed/imported dump job on the bridge."""
+        url, send_token = _resolve_bridge_target(bridge_url)
+        if not re.match(r"^[a-f0-9]+$", job_id):
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
+                resp = await client.delete(
+                    f"{url}/jobs/{job_id}", headers=_bridge_headers(send_token=send_token)
+                )
+                return resp.status_code < 400
+        except Exception as exc:
+            logger.debug("Best-effort cleanup of bridge job %s failed: %s", job_id, exc)
+            return False
 
     async def import_job_dump(
         self,
@@ -451,7 +626,7 @@ class HardwareFlashService:
         if job.status != "completed":
             raise ValueError(f"Dump job is not completed yet (status: {job.status})")
 
-        url = resolve_bridge_url(bridge_url)
+        url, send_token = _resolve_bridge_target(bridge_url)
         firmware_id = uuid.uuid4()
         firmware_dir = os.path.join(
             self.settings.storage_root,
@@ -474,9 +649,11 @@ class HardwareFlashService:
         file_size = 0
 
         try:
-            async with httpx.AsyncClient(timeout=300.0) as client:
+            async with httpx.AsyncClient(timeout=300.0, follow_redirects=False) as client:
                 async with client.stream(
-                    "GET", f"{url}/jobs/{job_id}/download", headers=_bridge_headers()
+                    "GET",
+                    f"{url}/jobs/{job_id}/download",
+                    headers=_bridge_headers(send_token=send_token),
                 ) as resp:
                     if resp.status_code >= 400:
                         raise ValueError(f"Bridge download failed ({resp.status_code})")
@@ -503,7 +680,7 @@ class HardwareFlashService:
         firmware = Firmware(
             id=firmware_id,
             project_id=project_id,
-            original_filename=raw_filename,
+            original_filename=safe_filename,
             sha256=digest,
             file_size=file_size,
             storage_path=storage_path,

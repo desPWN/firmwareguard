@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -30,8 +31,48 @@ router = APIRouter(
     tags=["hardware"],
 )
 
-# In-memory tracker for auto-import / auto-unpack metadata per bridge job_id
+# In-memory tracker for auto-import / auto-unpack metadata per bridge job_id (TTL-bounded)
+_JOB_META_TTL_SECONDS = 3600.0
+_JOB_META_MAX_ENTRIES = 500
 _JOB_META: dict[str, dict] = {}
+_JOB_LOCKS: dict[str, asyncio.Lock] = {}
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _prune_job_meta() -> None:
+    now = time.monotonic()
+    expired = [
+        jid
+        for jid, meta in _JOB_META.items()
+        if (now - float(meta.get("created_at", now))) > _JOB_META_TTL_SECONDS
+    ]
+    for jid in expired:
+        _JOB_META.pop(jid, None)
+        lock = _JOB_LOCKS.get(jid)
+        if lock is not None and not lock.locked():
+            _JOB_LOCKS.pop(jid, None)
+
+    if len(_JOB_META) > _JOB_META_MAX_ENTRIES:
+        oldest = sorted(_JOB_META.items(), key=lambda kv: float(kv[1].get("created_at", 0.0)))
+        for jid, _ in oldest[: len(_JOB_META) - _JOB_META_MAX_ENTRIES]:
+            _JOB_META.pop(jid, None)
+            lock = _JOB_LOCKS.get(jid)
+            if lock is not None and not lock.locked():
+                _JOB_LOCKS.pop(jid, None)
+
+
+def _get_job_lock(job_id: str) -> asyncio.Lock:
+    lock = _JOB_LOCKS.get(job_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _JOB_LOCKS[job_id] = lock
+    return lock
+
+
+def _spawn_unpack_task(project_id: uuid.UUID, firmware_id: uuid.UUID, storage_path: str) -> None:
+    task = asyncio.create_task(_run_unpack_background(project_id, firmware_id, storage_path))
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
 
 
 async def _ensure_project(project_id: uuid.UUID, db: AsyncSession) -> Project:
@@ -118,6 +159,7 @@ async def hardware_start_dump(
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
+    _prune_job_meta()
     _JOB_META[job.job_id] = {
         "project_id": project_id,
         "bridge_url": body.bridge_url,
@@ -126,6 +168,7 @@ async def hardware_start_dump(
         "version_label": body.version_label,
         "imported_firmware_id": None,
         "unpack_started": False,
+        "created_at": time.monotonic(),
     }
     return job
 
@@ -139,6 +182,7 @@ async def hardware_get_job(
 ):
     """Poll hardware dump job progress; automatically imports & unpacks on completion if requested."""
     project = await _ensure_project(project_id, db)
+    _prune_job_meta()
     meta = _JOB_META.get(job_id)
     effective_url = bridge_url or (meta.get("bridge_url") if meta else None)
 
@@ -154,24 +198,29 @@ async def hardware_get_job(
 
     if meta and meta.get("project_id") == project_id:
         if job.status == "completed" and meta.get("auto_import") and not meta.get("imported_firmware_id"):
-            try:
-                fw = await svc.import_job_dump(
-                    project_id,
-                    job_id,
-                    bridge_url=effective_url,
-                    version_label=meta.get("version_label"),
-                )
-                meta["imported_firmware_id"] = fw.id
-                if meta.get("auto_unpack") and project.status != "unpacking":
-                    project.status = "unpacking"
-                    await db.commit()
-                    asyncio.create_task(_run_unpack_background(project_id, fw.id, fw.storage_path))
-                    meta["unpack_started"] = True
-                else:
-                    await db.commit()
-            except Exception as exc:
-                logger.exception("Auto-import failed for hardware dump job %s", job_id)
-                job.error = f"Dump succeeded, but project import failed: {exc}"
+            async with _get_job_lock(job_id):
+                # Re-check inside per-job lock to prevent duplicate imports on concurrent polls
+                if not meta.get("imported_firmware_id"):
+                    try:
+                        fw = await svc.import_job_dump(
+                            project_id,
+                            job_id,
+                            bridge_url=effective_url,
+                            version_label=meta.get("version_label"),
+                        )
+                        meta["imported_firmware_id"] = fw.id
+                        if meta.get("auto_unpack") and project.status != "unpacking":
+                            project.status = "unpacking"
+                            await db.commit()
+                            _spawn_unpack_task(project_id, fw.id, fw.storage_path)
+                            meta["unpack_started"] = True
+                        else:
+                            await db.commit()
+                        # Clean up temp dump files on the bridge once persisted to FirmwareGuard
+                        await svc.delete_job(job_id, bridge_url=effective_url)
+                    except Exception as exc:
+                        logger.exception("Auto-import failed for hardware dump job %s", job_id)
+                        job.error = f"Dump succeeded, but project import failed: {exc}"
 
         job.imported_firmware_id = meta.get("imported_firmware_id")
         job.unpack_started = bool(meta.get("unpack_started"))
@@ -208,44 +257,49 @@ async def hardware_import_dump(
 ):
     """Import a completed hardware dump into the project as a Firmware image and optionally unpack it."""
     project = await _ensure_project(project_id, db)
+    _prune_job_meta()
     meta = _JOB_META.get(job_id) or {}
     effective_url = body.bridge_url or meta.get("bridge_url")
 
     svc = HardwareFlashService(db)
-    try:
-        fw = await svc.import_job_dump(
-            project_id,
-            job_id,
-            bridge_url=effective_url,
-            filename=body.filename,
-            version_label=body.version_label,
-        )
-        job = await svc.get_job(job_id, bridge_url=effective_url)
-    except ConnectionError as exc:
-        raise HTTPException(503, str(exc))
-    except LookupError as exc:
-        raise HTTPException(404, str(exc))
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
+    async with _get_job_lock(job_id):
+        try:
+            fw = await svc.import_job_dump(
+                project_id,
+                job_id,
+                bridge_url=effective_url,
+                filename=body.filename,
+                version_label=body.version_label,
+            )
+            job = await svc.get_job(job_id, bridge_url=effective_url)
+        except ConnectionError as exc:
+            raise HTTPException(503, str(exc))
+        except LookupError as exc:
+            raise HTTPException(404, str(exc))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
 
-    unpack_started = False
-    if body.auto_unpack and project.status != "unpacking":
-        project.status = "unpacking"
-        await db.commit()
-        asyncio.create_task(_run_unpack_background(project_id, fw.id, fw.storage_path))
-        unpack_started = True
-    else:
-        await db.commit()
+        unpack_started = False
+        if body.auto_unpack and project.status != "unpacking":
+            project.status = "unpacking"
+            await db.commit()
+            _spawn_unpack_task(project_id, fw.id, fw.storage_path)
+            unpack_started = True
+        else:
+            await db.commit()
 
-    _JOB_META[job_id] = {
-        "project_id": project_id,
-        "bridge_url": effective_url,
-        "auto_import": True,
-        "auto_unpack": body.auto_unpack,
-        "version_label": body.version_label,
-        "imported_firmware_id": fw.id,
-        "unpack_started": unpack_started,
-    }
-    job.imported_firmware_id = fw.id
-    job.unpack_started = unpack_started
-    return job
+        await svc.delete_job(job_id, bridge_url=effective_url)
+
+        _JOB_META[job_id] = {
+            "project_id": project_id,
+            "bridge_url": effective_url,
+            "auto_import": True,
+            "auto_unpack": body.auto_unpack,
+            "version_label": body.version_label,
+            "imported_firmware_id": fw.id,
+            "unpack_started": unpack_started,
+            "created_at": time.monotonic(),
+        }
+        job.imported_firmware_id = fw.id
+        job.unpack_started = unpack_started
+        return job

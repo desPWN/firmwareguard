@@ -4,6 +4,7 @@ import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -208,6 +209,37 @@ async def get_crash_detail(
     if crash.crash_input:
         resp.crash_input_hex = crash.crash_input.hex()
     return resp
+
+
+class CrashFindingLinkRequest(BaseModel):
+    finding_id: uuid.UUID | None = None
+
+
+@router.patch(
+    "/campaigns/{campaign_id}/crashes/{crash_id}/finding",
+    response_model=FuzzingCrashResponse,
+)
+async def link_crash_finding(
+    project_id: uuid.UUID,
+    campaign_id: uuid.UUID,
+    crash_id: uuid.UUID,
+    request: CrashFindingLinkRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist or clear the finding_id link on a fuzzing crash."""
+    svc = FuzzingService(db)
+    try:
+        crash = await svc.link_crash_finding(
+            campaign_id=campaign_id,
+            crash_id=crash_id,
+            project_id=project_id,
+            finding_id=request.finding_id,
+        )
+        await db.commit()
+    except ValueError as exc:
+        status_code = 404 if "not found" in str(exc).lower() else 400
+        raise HTTPException(status_code, str(exc))
+    return crash
 
 
 @router.post(

@@ -8,6 +8,8 @@ __pycache__/
 *.egg-info/
 .venv/
 .pytest_cache/
+.coverage
+htmlcov/
 dist/
 build/
 
@@ -15,6 +17,14 @@ build/
 /data/
 backend/data/
 /*.bin
+firmwareguard_flash_dumps/
+
+# Local project documents & reports in repo root
+/*.docx
+/*.pdf
+
+# Logs
+*.log
 
 # Agent / workspace scratch
 .agents/
@@ -35,6 +45,7 @@ Thumbs.db
 # Node (frontend)
 node_modules/
 frontend/dist/
+frontend/.eslintcache
 
 # MkDocs
 site/

@@ -49,6 +49,7 @@ export default function MapControls({
   const [searchQuery, setSearchQuery] = useState('')
   const [filterOpen, setFilterOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
+  const [exportError, setExportError] = useState<string | null>(null)
 
   const handleSearch = (value: string) => {
     setSearchQuery(value)
@@ -69,16 +70,23 @@ export default function MapControls({
     const opts = getExportOptions()
     if (!opts) return
     const { el, viewport } = opts
+    setExportError(null)
     toPng(el, {
       backgroundColor: '#09090b',
       width: IMAGE_WIDTH,
       height: IMAGE_HEIGHT,
+      skipFonts: true,
       style: {
         width: `${IMAGE_WIDTH}px`,
         height: `${IMAGE_HEIGHT}px`,
         transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
       },
-    }).then((dataUrl) => downloadDataUrl(dataUrl, 'component-map.png'))
+    })
+      .then((dataUrl) => downloadDataUrl(dataUrl, 'component-map.png'))
+      .catch((err) => {
+        console.error('PNG export failed:', err)
+        setExportError('Failed to export PNG image.')
+      })
     setExportOpen(false)
   }, [getExportOptions])
 
@@ -86,16 +94,23 @@ export default function MapControls({
     const opts = getExportOptions()
     if (!opts) return
     const { el, viewport } = opts
+    setExportError(null)
     toSvg(el, {
       backgroundColor: '#09090b',
       width: IMAGE_WIDTH,
       height: IMAGE_HEIGHT,
+      skipFonts: true,
       style: {
         width: `${IMAGE_WIDTH}px`,
         height: `${IMAGE_HEIGHT}px`,
         transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})`,
       },
-    }).then((dataUrl) => downloadDataUrl(dataUrl, 'component-map.svg'))
+    })
+      .then((dataUrl) => downloadDataUrl(dataUrl, 'component-map.svg'))
+      .catch((err) => {
+        console.error('SVG export failed:', err)
+        setExportError('Failed to export SVG image.')
+      })
     setExportOpen(false)
   }, [getExportOptions])
 
@@ -135,30 +150,36 @@ export default function MapControls({
           Filter
         </button>
         <button
+          type="button"
           onClick={() => fitView({ padding: 0.1, duration: 300 })}
-          className="flex items-center gap-1 rounded-md border border-border bg-background/95 px-2 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur hover:text-foreground"
+          className="flex items-center gap-1 rounded-md border border-border bg-background/95 px-2 py-1.5 text-xs text-muted-foreground shadow-sm backdrop-blur hover:text-foreground cursor-pointer"
           title="Fit to view"
+          aria-label="Fit to view"
         >
           <Maximize className="h-3.5 w-3.5" />
         </button>
         {showClusterToggle && (
           <button
+            type="button"
             onClick={onToggleClustering}
-            className={`flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs shadow-sm backdrop-blur ${
+            className={`flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs shadow-sm backdrop-blur cursor-pointer ${
               clusteringEnabled ? 'bg-accent text-accent-foreground' : 'bg-background/95 text-muted-foreground hover:text-foreground'
             }`}
             title={clusteringEnabled ? 'Disable clustering' : 'Cluster by directory'}
+            aria-label={clusteringEnabled ? 'Disable clustering' : 'Cluster by directory'}
           >
             <Layers className="h-3.5 w-3.5" />
           </button>
         )}
         <div className="relative">
           <button
+            type="button"
             onClick={() => setExportOpen((v) => !v)}
-            className={`flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs shadow-sm backdrop-blur ${
+            className={`flex items-center gap-1 rounded-md border border-border px-2 py-1.5 text-xs shadow-sm backdrop-blur cursor-pointer ${
               exportOpen ? 'bg-accent text-accent-foreground' : 'bg-background/95 text-muted-foreground hover:text-foreground'
             }`}
             title="Export"
+            aria-label="Export map"
           >
             <Download className="h-3.5 w-3.5" />
           </button>
@@ -192,6 +213,15 @@ export default function MapControls({
           )}
         </div>
       </div>
+
+      {exportError && (
+        <div
+          role="alert"
+          className="rounded-md border border-destructive/40 bg-destructive/15 px-2.5 py-1.5 text-xs text-rose-300 shadow-sm backdrop-blur"
+        >
+          {exportError}
+        </div>
+      )}
 
       {/* Filter panel */}
       {filterOpen && (

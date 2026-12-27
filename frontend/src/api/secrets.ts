@@ -50,9 +50,12 @@ export async function exportSecretsToFindings(
   firmwareId?: string,
   minSeverity: string = 'medium',
 ): Promise<ExportSecretsFindingsResponse> {
+  const params: Record<string, string> = {}
+  if (firmwareId) params.firmware_id = firmwareId
   const { data } = await apiClient.post<ExportSecretsFindingsResponse>(
     `/projects/${projectId}/secrets/export-findings`,
     { firmware_id: firmwareId, min_severity: minSeverity },
+    { params },
   )
   return data
 }

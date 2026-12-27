@@ -1,9 +1,10 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
-import { Lock } from 'lucide-react'
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react'
+import { AlertCircle, Lock, RefreshCw } from 'lucide-react'
 import apiClient from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { PixelLoader } from '@/components/ui/coderabbit-loader'
+import { AuthContext } from './authContext'
 
 interface AuthStatus {
   auth_enabled: boolean
@@ -12,22 +13,54 @@ interface AuthStatus {
 
 export default function AuthGate({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthStatus | null>(null)
+  const [checkError, setCheckError] = useState<string | null>(null)
+  const [checking, setChecking] = useState(true)
   const [password, setPassword] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+
+  const checkAuthStatus = useCallback(async () => {
+    setChecking(true)
+    setCheckError(null)
+    try {
+      const res = await apiClient.get<AuthStatus>('/auth/status')
+      setStatus(res.data)
+    } catch (err) {
+      const detail =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (err instanceof Error ? err.message : 'Unable to reach FirmwareGuard backend')
+      setCheckError(detail)
+      setStatus(null)
+    } finally {
+      setChecking(false)
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
     apiClient
       .get<AuthStatus>('/auth/status')
       .then((res) => {
-        if (active) setStatus(res.data)
+        if (active) {
+          setStatus(res.data)
+          setCheckError(null)
+        }
       })
-      .catch(() => {
-        if (active) setStatus({ auth_enabled: false, authenticated: true })
+      .catch((err) => {
+        if (active) {
+          const detail =
+            (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+            (err instanceof Error ? err.message : 'Unable to reach FirmwareGuard backend')
+          setCheckError(detail)
+          setStatus(null)
+        }
+      })
+      .finally(() => {
+        if (active) setChecking(false)
       })
 
     const handleUnauthorized = () => {
+      setCheckError(null)
       setStatus({ auth_enabled: true, authenticated: false })
     }
     window.addEventListener('fg:unauthorized', handleUnauthorized)
@@ -37,16 +70,76 @@ export default function AuthGate({ children }: { children: ReactNode }) {
     }
   }, [])
 
-  if (status === null) {
+  const logout = useCallback(async () => {
+    try {
+      await apiClient.post('/auth/logout')
+    } catch {
+      // Even if request fails, force local re-authentication when auth is enabled
+    }
+    setPassword('')
+    setError(null)
+    setStatus({ auth_enabled: true, authenticated: false })
+  }, [])
+
+  if (checking && status === null && !checkError) {
     return (
       <div className="flex h-screen items-center justify-center bg-background text-foreground">
-        <PixelLoader size="md" label="Loading." />
+        <PixelLoader size="md" label="Connecting to FirmwareGuard." />
       </div>
     )
   }
 
-  if (!status.auth_enabled || status.authenticated) {
-    return <>{children}</>
+  if (checkError && status === null) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background p-6 text-foreground">
+        <div className="w-full max-w-sm rounded-xl border border-border bg-card p-6 space-y-4 elevation-cui-med">
+          <div className="flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-destructive/35 bg-destructive/10 text-rose-400">
+              <AlertCircle className="h-4 w-4" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <h1 className="text-base font-semibold tracking-tight text-foreground">
+                Backend unreachable
+              </h1>
+              <p className="text-xs leading-relaxed text-muted-foreground">
+                Could not verify authentication status with the FirmwareGuard API.
+              </p>
+            </div>
+          </div>
+
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 font-mono text-xs text-rose-300 break-words"
+          >
+            {checkError}
+          </div>
+
+          <Button
+            type="button"
+            className="w-full"
+            onClick={() => void checkAuthStatus()}
+            disabled={checking}
+          >
+            {checking ? (
+              <PixelLoader size="xs" label="Retrying..." />
+            ) : (
+              <>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry connection
+              </>
+            )}
+          </Button>
+        </div>
+      </div>
+    )
+  }
+
+  if (!status || !status.auth_enabled || status.authenticated) {
+    return (
+      <AuthContext.Provider value={{ authEnabled: Boolean(status?.auth_enabled), logout }}>
+        {children}
+      </AuthContext.Provider>
+    )
   }
 
   const handleSubmit = async (e: FormEvent) => {

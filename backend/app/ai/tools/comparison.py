@@ -1,6 +1,8 @@
 """MCP tools for firmware version comparison."""
 
+import asyncio
 import difflib
+import os
 import uuid
 
 from sqlalchemy import select
@@ -8,9 +10,26 @@ from sqlalchemy import select
 from app.ai.tool_registry import ToolContext, ToolRegistry
 from app.models.firmware import Firmware
 from app.services.comparison_service import diff_binary, diff_filesystems
+from app.services.file_service import FileService
 from app.services.ghidra_service import get_analysis_cache
-from app.utils.sandbox import validate_path
-from app.utils.truncation import truncate_output
+
+
+def _resolve_firmware_binary(
+    fw: Firmware, binary_path: str, context: ToolContext
+) -> str | None:
+    """Resolve a virtual or rootfs-relative binary path against a specific firmware."""
+    extracted = context.translate_path(fw.extracted_path or "")
+    extraction_dir = (
+        context.translate_path(fw.extraction_dir) if fw.extraction_dir else None
+    )
+    svc = FileService(extracted, extraction_dir=extraction_dir)
+    try:
+        resolved = svc._resolve(binary_path)
+    except Exception:
+        return None
+    if not os.path.isfile(resolved):
+        return None
+    return resolved
 
 
 async def _handle_list_firmware_versions(input: dict, context: ToolContext) -> str:
@@ -58,7 +77,14 @@ async def _handle_diff_firmware(input: dict, context: ToolContext) -> str:
     if isinstance(fw_b, str):
         return fw_b
 
-    result = diff_filesystems(fw_a.extracted_path, fw_b.extracted_path)
+    path_a = context.translate_path(fw_a.extracted_path)
+    path_b = context.translate_path(fw_b.extracted_path)
+    if not os.path.isdir(path_a):
+        return f"Error: extracted filesystem for firmware A not found on disk."
+    if not os.path.isdir(path_b):
+        return f"Error: extracted filesystem for firmware B not found on disk."
+
+    result = await asyncio.to_thread(diff_filesystems, path_a, path_b)
 
     lines: list[str] = []
     fw_a_label = fw_a.version_label or fw_a.original_filename or str(fw_a.id)
@@ -109,7 +135,7 @@ async def _handle_diff_firmware(input: dict, context: ToolContext) -> str:
         if len(result.permissions_changed) > 30:
             lines.append(f"  ... and {len(result.permissions_changed) - 30} more")
 
-    return truncate_output("\n".join(lines))
+    return "\n".join(lines)
 
 
 async def _handle_diff_binary(input: dict, context: ToolContext) -> str:
@@ -131,17 +157,15 @@ async def _handle_diff_binary(input: dict, context: ToolContext) -> str:
     if isinstance(fw_b, str):
         return fw_b
 
-    try:
-        path_a = validate_path(fw_a.extracted_path, binary_path)
-    except Exception:
+    path_a = _resolve_firmware_binary(fw_a, binary_path, context)
+    if path_a is None:
         return f"Error: binary not found in firmware A: {binary_path}"
 
-    try:
-        path_b = validate_path(fw_b.extracted_path, binary_path)
-    except Exception:
+    path_b = _resolve_firmware_binary(fw_b, binary_path, context)
+    if path_b is None:
         return f"Error: binary not found in firmware B: {binary_path}"
 
-    result = diff_binary(path_a, path_b, binary_path)
+    result = await asyncio.to_thread(diff_binary, path_a, path_b, binary_path)
 
     lines: list[str] = []
     fw_a_label = fw_a.version_label or fw_a.original_filename or str(fw_a.id)
@@ -180,7 +204,7 @@ async def _handle_diff_binary(input: dict, context: ToolContext) -> str:
         lines.append("No function-level differences detected.")
         lines.append("(Note: only symbol table functions are compared; stripped binaries may show no differences)")
 
-    return truncate_output("\n".join(lines))
+    return "\n".join(lines)
 
 
 async def _handle_diff_decompilation(input: dict, context: ToolContext) -> str:
@@ -196,7 +220,7 @@ async def _handle_diff_decompilation(input: dict, context: ToolContext) -> str:
     if not binary_path or not function_name:
         return "Error: binary_path and function_name are required."
 
-    context_lines = input.get("context_lines", 5)
+    context_lines = max(0, min(int(input.get("context_lines", 5)), 50))
 
     fw_a = await _get_firmware(fw_a_id, context)
     if isinstance(fw_a, str):
@@ -205,14 +229,12 @@ async def _handle_diff_decompilation(input: dict, context: ToolContext) -> str:
     if isinstance(fw_b, str):
         return fw_b
 
-    try:
-        path_a = validate_path(fw_a.extracted_path, binary_path)
-    except Exception:
+    path_a = _resolve_firmware_binary(fw_a, binary_path, context)
+    if path_a is None:
         return f"Error: binary not found in firmware A: {binary_path}"
 
-    try:
-        path_b = validate_path(fw_b.extracted_path, binary_path)
-    except Exception:
+    path_b = _resolve_firmware_binary(fw_b, binary_path, context)
+    if path_b is None:
         return f"Error: binary not found in firmware B: {binary_path}"
 
     # Decompile from both versions
@@ -259,7 +281,7 @@ async def _handle_diff_decompilation(input: dict, context: ToolContext) -> str:
         "",
     ]
     diff_text = "".join(diff)
-    return truncate_output("\n".join(header) + diff_text)
+    return "\n".join(header) + diff_text
 
 
 async def _get_firmware(firmware_id: uuid.UUID, context: ToolContext):
@@ -377,7 +399,10 @@ def register_comparison_tools(registry: ToolRegistry) -> None:
                 },
                 "context_lines": {
                     "type": "integer",
-                    "description": "Number of context lines around changes in the diff (default: 5)",
+                    "minimum": 0,
+                    "maximum": 50,
+                    "default": 5,
+                    "description": "Number of context lines around changes in the diff (0-50, default: 5)",
                 },
             },
             "required": ["firmware_a_id", "firmware_b_id", "binary_path", "function_name"],

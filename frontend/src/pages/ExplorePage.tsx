@@ -16,7 +16,14 @@ export default function ExplorePage() {
   const [terminalOpen, setTerminalOpen] = useState(false)
   const [terminalHeight, setTerminalHeight] = useState(250)
   const draggingRef = useRef(false)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+    }
+  }, [])
 
   useEffect(() => {
     if (projectId) {
@@ -41,6 +48,7 @@ export default function ExplorePage() {
   // Vertical resize drag handler for terminal panel
   const handleDragStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault()
+    dragCleanupRef.current?.()
     draggingRef.current = true
 
     const startY = e.clientY
@@ -53,18 +61,22 @@ export default function ExplorePage() {
       setTerminalHeight(newHeight)
     }
 
-    const onMouseUp = () => {
+    const cleanup = () => {
       draggingRef.current = false
       document.removeEventListener('mousemove', onMouseMove)
-      document.removeEventListener('mouseup', onMouseUp)
+      document.removeEventListener('mouseup', cleanup)
       document.body.style.cursor = ''
       document.body.style.userSelect = ''
+      if (dragCleanupRef.current === cleanup) {
+        dragCleanupRef.current = null
+      }
     }
 
+    dragCleanupRef.current = cleanup
     document.body.style.cursor = 'row-resize'
     document.body.style.userSelect = 'none'
     document.addEventListener('mousemove', onMouseMove)
-    document.addEventListener('mouseup', onMouseUp)
+    document.addEventListener('mouseup', cleanup)
   }, [terminalHeight])
 
   return (
@@ -80,8 +92,9 @@ export default function ExplorePage() {
             <button
               type="button"
               onClick={() => setTreeOpen(false)}
-              className="ml-auto rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+              className="ml-auto rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground cursor-pointer"
               title="Collapse panel"
+              aria-label="Collapse file tree"
             >
               <PanelLeftClose className="h-4 w-4" />
             </button>
@@ -94,9 +107,11 @@ export default function ExplorePage() {
       <div ref={containerRef} className="relative flex min-w-0 flex-1 flex-col">
         {!treeOpen && (
           <button
+            type="button"
             onClick={() => setTreeOpen(true)}
-            className="absolute left-2 top-2 z-10 rounded border border-border bg-background p-1 text-muted-foreground shadow-sm hover:bg-accent hover:text-accent-foreground"
+            className="absolute left-2 top-2 z-10 rounded border border-border bg-background p-1 text-muted-foreground shadow-sm hover:bg-accent hover:text-accent-foreground cursor-pointer"
             title="Show file tree"
+            aria-label="Show file tree"
           >
             <PanelLeftOpen className="h-4 w-4" />
           </button>
@@ -127,9 +142,11 @@ export default function ExplorePage() {
         {/* Terminal toggle — bottom-left */}
         {!terminalOpen && (
           <button
+            type="button"
             onClick={() => setTerminalOpen(true)}
-            className="absolute bottom-4 left-4 z-10 flex items-center gap-2 rounded-md border border-border bg-background px-3 py-2 text-sm font-medium text-muted-foreground shadow-sm hover:bg-accent hover:text-accent-foreground"
+            className="absolute bottom-4 left-4 z-10 flex items-center gap-2 rounded-md border border-border bg-background px-3 py-2 text-sm font-medium text-muted-foreground shadow-sm hover:bg-accent hover:text-accent-foreground cursor-pointer"
             title="Open terminal"
+            aria-label="Open terminal"
           >
             <TerminalSquare className="h-4 w-4" />
             Terminal

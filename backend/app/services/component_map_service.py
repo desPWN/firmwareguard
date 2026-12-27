@@ -90,8 +90,8 @@ class ComponentMapService:
         self._nodes_by_id: dict[str, ComponentNode] = {}
         self._nodes_by_label: dict[str, list[str]] = {}  # label -> list of node ids
         self._edges: list[ComponentEdge] = []
-        # Cache: library name -> resolved node id
-        self._lib_resolve_cache: dict[str, str | None] = {}
+        # Cache: (library name, rpath tuple) -> resolved node id
+        self._lib_resolve_cache: dict[tuple[str, tuple[str, ...]], str | None] = {}
         # Cache: library node id -> set of exported symbol names
         self._lib_exports_cache: dict[str, set[str]] = {}
 
@@ -100,7 +100,7 @@ class ComponentMapService:
 
     def _rel_path(self, abs_path: str) -> str:
         """Get path relative to extracted root, prefixed with /."""
-        return "/" + os.path.relpath(abs_path, self.extracted_root)
+        return "/" + os.path.relpath(abs_path, self.extracted_root).replace("\\", "/")
 
     def build_graph(self) -> ComponentGraph:
         """Build the full component dependency graph. Call from a thread executor."""
@@ -345,7 +345,7 @@ class ComponentMapService:
 
     def _resolve_library(self, lib_name: str, extra_paths: list[str] | None = None) -> str | None:
         """Resolve a library name (e.g. 'libc.so.6') to a node id in the graph."""
-        cache_key = lib_name
+        cache_key = (lib_name, tuple(extra_paths or ()))
         if cache_key in self._lib_resolve_cache:
             return self._lib_resolve_cache[cache_key]
 

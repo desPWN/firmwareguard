@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import shutil
@@ -130,13 +131,16 @@ async def delete_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_d
     emu_res = await db.execute(
         select(EmulationSession).where(
             EmulationSession.project_id == project_id,
-            EmulationSession.status.in_(("starting", "running")),
+            EmulationSession.status.in_(("starting", "running", "error")),
         )
     )
     emu_svc = EmulationService(db)
     for session in emu_res.scalars().all():
         try:
-            await emu_svc.stop_session(session.id)
+            try:
+                await emu_svc.stop_session(session.id, project_id=project_id)
+            except TypeError:
+                await emu_svc.stop_session(session.id)
         except Exception:
             logger.warning(
                 "Failed to stop emulation session %s during project deletion",
@@ -148,13 +152,13 @@ async def delete_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_d
     fuzz_res = await db.execute(
         select(FuzzingCampaign).where(
             FuzzingCampaign.project_id == project_id,
-            FuzzingCampaign.status.in_(("starting", "running")),
+            FuzzingCampaign.status.in_(("starting", "running", "error")),
         )
     )
     fuzz_svc = FuzzingService(db)
     for campaign in fuzz_res.scalars().all():
         try:
-            await fuzz_svc.stop_campaign(campaign.id)
+            await fuzz_svc.stop_campaign(campaign.id, project_id)
         except Exception:
             logger.warning(
                 "Failed to stop fuzzing campaign %s during project deletion",
@@ -162,11 +166,20 @@ async def delete_project(project_id: uuid.UUID, db: AsyncSession = Depends(get_d
                 exc_info=True,
             )
 
-    await db.delete(project)
-    await db.flush()
+    # Close any active UART session on the bridge before deleting DB rows
+    try:
+        from app.services.uart_service import UARTService
 
-    # Clean up project files on disk
+        await UARTService(db).disconnect(project_id=project_id)
+    except Exception:
+        # No active UART session or bridge offline — proceed with deletion
+        pass
+
+    await db.delete(project)
+    await db.commit()
+
+    # Clean up project files on disk only after DB commit succeeds
     settings = get_settings()
     project_storage_dir = os.path.join(settings.storage_root, "projects", str(project_id))
     if os.path.isdir(project_storage_dir):
-        shutil.rmtree(project_storage_dir, ignore_errors=True)
+        await asyncio.to_thread(shutil.rmtree, project_storage_dir, True)

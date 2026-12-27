@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class FirmwareUploadResponse(BaseModel):
@@ -16,7 +16,7 @@ class FirmwareUploadResponse(BaseModel):
 
 
 class FirmwareUpdate(BaseModel):
-    version_label: str | None = None
+    version_label: str | None = Field(default=None, max_length=100)
 
 
 class FirmwareDetailResponse(BaseModel):
@@ -107,7 +107,7 @@ class FirmwareDecryptRequest(BaseModel):
     key: str = ""
     key_format: str = "hex"  # "hex" | "utf8"
     iv: str = ""
-    offset: int = 0
+    offset: int = Field(default=0, ge=0)
     unpad: bool = False
     auto_unpack: bool = True
 

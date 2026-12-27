@@ -8,35 +8,36 @@ import ComponentMap from '@/components/component-map/ComponentMap'
 
 export default function ComponentMapPage() {
   const { projectId } = useParams<{ projectId: string }>()
-  const [graph, setGraph] = useState<ComponentGraph | null>(null)
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
+  const [state, setState] = useState<{
+    projectId: string | undefined
+    graph: ComponentGraph | null
+    error: string | null
+  }>({ projectId: undefined, graph: null, error: null })
 
   useEffect(() => {
     if (!projectId) return
 
     let cancelled = false
-    setLoading(true)
-    setError(null)
 
     getComponentMap(projectId)
       .then((data) => {
-        if (!cancelled) setGraph(data)
+        if (!cancelled) setState({ projectId, graph: data, error: null })
       })
       .catch((err) => {
         if (!cancelled) {
           const msg = err.response?.data?.detail ?? err.message ?? 'Failed to load component map'
-          setError(msg)
+          setState({ projectId, graph: null, error: msg })
         }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false)
       })
 
     return () => {
       cancelled = true
     }
   }, [projectId])
+
+  const loading = Boolean(projectId) && state.projectId !== projectId
+  const graph = state.projectId === projectId ? state.graph : null
+  const error = state.projectId === projectId ? state.error : null
 
   if (loading) {
     return <GraphCanvasSkeleton label="Building component map." />

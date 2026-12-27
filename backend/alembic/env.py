@@ -6,6 +6,7 @@ from alembic import context
 from sqlalchemy import pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
+from app.config import get_settings
 from app.database import Base
 from app.models import *  # noqa: F401, F403 - ensure all models are imported
 
@@ -13,11 +14,11 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Override sqlalchemy.url from DATABASE_URL env var if set (e.g., in Docker).
-# This avoids hardcoding the hostname in alembic.ini (localhost vs postgres).
-db_url = os.environ.get("DATABASE_URL")
+# Override sqlalchemy.url from DATABASE_URL env var or .env Settings.
+# Escape '%' as '%%' because ConfigParser treats '%' as interpolation syntax.
+db_url = os.environ.get("DATABASE_URL") or get_settings().database_url
 if db_url:
-    config.set_main_option("sqlalchemy.url", db_url)
+    config.set_main_option("sqlalchemy.url", db_url.replace("%", "%%"))
 
 target_metadata = Base.metadata
 

@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from enum import Enum
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field
 
 
 class Severity(str, Enum):
@@ -21,30 +21,30 @@ class FindingStatus(str, Enum):
 
 
 class FindingCreate(BaseModel):
-    title: str
+    title: str = Field(..., min_length=1, max_length=255)
     severity: Severity
     description: str | None = None
     evidence: str | None = None
-    file_path: str | None = None
-    line_number: int | None = None
+    file_path: str | None = Field(default=None, max_length=512)
+    line_number: int | None = Field(default=None, ge=1)
     cve_ids: list[str] | None = None
     cwe_ids: list[str] | None = None
     conversation_id: uuid.UUID | None = None
-    source: str = "manual"
+    source: str = Field(default="manual", max_length=50)
     component_id: uuid.UUID | None = None
 
 
 class FindingUpdate(BaseModel):
-    title: str | None = None
+    title: str | None = Field(default=None, min_length=1, max_length=255)
     severity: Severity | None = None
     description: str | None = None
     evidence: str | None = None
-    file_path: str | None = None
-    line_number: int | None = None
+    file_path: str | None = Field(default=None, max_length=512)
+    line_number: int | None = Field(default=None, ge=1)
     cve_ids: list[str] | None = None
     cwe_ids: list[str] | None = None
     status: FindingStatus | None = None
-    source: str | None = None
+    source: str | None = Field(default=None, max_length=50)
 
 
 class FindingResponse(BaseModel):

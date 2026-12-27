@@ -42,6 +42,7 @@ import {
 } from '@/components/ui/dropdown-menu'
 import { PageLoadingSkeleton, PixelLoader } from '@/components/ui/coderabbit-loader'
 import { formatFileSize, formatDate } from '@/utils/format'
+import { copyToClipboard } from '@/utils/clipboard'
 import FirmwareUpload from '@/components/projects/FirmwareUpload'
 import FirmwareDecryptDialog from '@/components/projects/FirmwareDecryptDialog'
 import FirmwareMetadataCard from '@/components/projects/FirmwareMetadataCard'
@@ -72,11 +73,16 @@ const SEV_LABEL: Record<'critical' | 'high' | 'medium', string> = {
 
 export default function ProjectDetailPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <ProjectDetailContent key={projectId} projectId={projectId} />
+}
+
+function ProjectDetailContent({ projectId }: { projectId: string | undefined }) {
   const navigate = useNavigate()
   const {
     currentProject: project,
     loading,
     unpacking,
+    error: storeError,
     fetchProject,
     removeProject,
     unpackFirmware,
@@ -93,30 +99,51 @@ export default function ProjectDetailPage() {
   const [showUpload, setShowUpload] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [exportError, setExportError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [editingVersionLabel, setEditingVersionLabel] = useState<string | null>(null)
   const [versionLabelDraft, setVersionLabelDraft] = useState('')
   const [copiedSha, setCopiedSha] = useState<string | null>(null)
   const [decryptTarget, setDecryptTarget] = useState<{ id: string; filename: string } | null>(null)
   const versionInputRef = useRef<HTMLInputElement>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   useEffect(() => {
-    if (projectId) fetchProject(projectId)
-    return () => clearCurrentProject()
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    let cancelled = false
+    if (projectId) {
+      void fetchProject(projectId)
+      listFirmware(projectId)
+        .then((list) => {
+          if (!cancelled) setFirmwareList(list)
+        })
+        .catch(() => {})
+    }
+    return () => {
+      cancelled = true
+      clearCurrentProject()
+    }
   }, [projectId, fetchProject, clearCurrentProject])
 
   useEffect(() => {
-    if (projectId && project) {
-      listFirmware(projectId).then(setFirmwareList).catch(() => {})
-    }
-  }, [project, projectId])
-
-  useEffect(() => {
     if (!projectId || project?.status !== 'unpacking') return
+    let cancelled = false
     const interval = setInterval(() => {
-      fetchProject(projectId)
-      listFirmware(projectId).then(setFirmwareList).catch(() => {})
+      void fetchProject(projectId, { silent: true })
+      listFirmware(projectId)
+        .then((list) => {
+          if (!cancelled) setFirmwareList(list)
+        })
+        .catch(() => {})
     }, 2000)
-    return () => clearInterval(interval)
+    return () => {
+      cancelled = true
+      clearInterval(interval)
+    }
   }, [projectId, project?.status, fetchProject])
 
   const hasUnpacked = firmwareList.some((fw) => fw.extracted_path)
@@ -124,7 +151,9 @@ export default function ProjectDetailPage() {
   useEffect(() => {
     if (!projectId || !hasUnpacked) return
     let cancelled = false
-    setTelemetryLoading(true)
+    const startTimer = window.setTimeout(() => {
+      if (!cancelled) setTelemetryLoading(true)
+    }, 0)
     Promise.all([
       getSecretsHarvest(projectId).catch(() => null),
       getBinaryHardening(projectId).catch(() => null),
@@ -139,15 +168,50 @@ export default function ProjectDetailPage() {
         setFindings(fnds)
       })
       .finally(() => {
+        window.clearTimeout(startTimer)
         if (!cancelled) setTelemetryLoading(false)
       })
     return () => {
       cancelled = true
+      window.clearTimeout(startTimer)
     }
   }, [projectId, hasUnpacked])
 
-  if (loading || !project) {
+  if (loading && !project) {
     return <PageLoadingSkeleton label="Loading firmware target." />
+  }
+
+  if (!project) {
+    return (
+      <div className="mx-auto max-w-md py-12">
+        <div
+          role="alert"
+          className="rounded-xl border border-destructive/35 bg-card p-6 space-y-4"
+        >
+          <div className="flex items-start gap-3">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+            <div className="space-y-1">
+              <h1 className="text-sm font-semibold text-foreground">
+                Failed to load project
+              </h1>
+              <p className="text-xs text-muted-foreground">
+                {storeError || 'The requested firmware project could not be found.'}
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {projectId && (
+              <Button type="button" size="sm" onClick={() => void fetchProject(projectId)}>
+                Retry
+              </Button>
+            )}
+            <Button type="button" size="sm" variant="outline" asChild>
+              <Link to="/projects">Back to projects</Link>
+            </Button>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   const firmware = project.firmware ?? []
@@ -156,19 +220,30 @@ export default function ProjectDetailPage() {
   const primaryFw = firmware[0]
 
   const handleDelete = async () => {
-    if (window.confirm('Delete this project and all its data? This cannot be undone.')) {
+    if (!window.confirm('Delete this project and all its data? This cannot be undone.')) return
+    setActionError(null)
+    try {
       await removeProject(project.id)
       navigate('/projects')
+    } catch (err) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (err instanceof Error ? err.message : 'Failed to delete project')
+      setActionError(msg)
     }
   }
 
   const handleUnpack = async (firmwareId: string) => {
     if (projectId) {
+      setActionError(null)
       try {
         await unpackFirmware(projectId, firmwareId)
         listFirmware(projectId).then(setFirmwareList).catch(() => {})
-      } catch {
-        // error shown via store
+      } catch (err) {
+        const msg =
+          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+          (err instanceof Error ? err.message : 'Failed to start unpack')
+        setActionError(msg)
       }
     }
   }
@@ -176,12 +251,16 @@ export default function ProjectDetailPage() {
   const handleDeleteFirmware = async (firmwareId: string) => {
     if (!projectId) return
     if (!window.confirm('Delete this firmware version? This cannot be undone.')) return
+    setActionError(null)
     try {
       await deleteFirmware(projectId, firmwareId)
-      fetchProject(projectId)
+      void fetchProject(projectId, { silent: true })
       listFirmware(projectId).then(setFirmwareList).catch(() => {})
-    } catch {
-      // ignore
+    } catch (err) {
+      const msg =
+        (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (err instanceof Error ? err.message : 'Failed to delete firmware')
+      setActionError(msg)
     }
   }
 
@@ -218,7 +297,7 @@ export default function ProjectDetailPage() {
     const label = versionLabelDraft.trim() || null
     try {
       await updateFirmware(projectId, fwId, { version_label: label })
-      fetchProject(projectId)
+      void fetchProject(projectId, { silent: true })
       listFirmware(projectId).then(setFirmwareList).catch(() => {})
     } catch {
       // ignore
@@ -229,15 +308,18 @@ export default function ProjectDetailPage() {
   const handleUploadComplete = () => {
     setShowUpload(false)
     if (projectId) {
-      fetchProject(projectId)
+      void fetchProject(projectId, { silent: true })
       listFirmware(projectId).then(setFirmwareList).catch(() => {})
     }
   }
 
-  const copySha = (sha: string) => {
-    navigator.clipboard.writeText(sha)
-    setCopiedSha(sha)
-    setTimeout(() => setCopiedSha(null), 1800)
+  const copySha = async (sha: string) => {
+    const ok = await copyToClipboard(sha)
+    if (ok) {
+      setCopiedSha(sha)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopiedSha(null), 1800)
+    }
   }
 
   const secSum = secretsData?.summary
@@ -443,6 +525,15 @@ export default function ProjectDetailPage() {
           className="rounded-lg border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-red-300"
         >
           Export failed: {exportError}
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/35 bg-destructive/10 px-3.5 py-2.5 text-xs text-red-300"
+        >
+          {actionError}
         </div>
       )}
 
@@ -830,7 +921,7 @@ export default function ProjectDetailPage() {
           firmwareId={decryptTarget.id}
           filename={decryptTarget.filename}
           onDecrypted={() => {
-            fetchProject(project.id)
+            void fetchProject(project.id, { silent: true })
             listFirmware(project.id).then(setFirmwareList).catch(() => {})
           }}
         />

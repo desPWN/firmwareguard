@@ -6,8 +6,8 @@
 //     -postScript DecompileFunction.java <function_name> \
 //     -deleteProject
 //
-// If function_name is "__all__", decompiles all functions (limited output).
-// Output is printed to stdout between markers for easy parsing.
+// Accepts arguments via FIRMWAREGUARD_SCRIPT_ARGS_FILE (preferred, immune to
+// HeadlessAnalyzer CLI flag parsing) or standard -postScript arguments.
 //
 // @category FirmwareGuard
 // @author FirmwareGuard AI
@@ -16,22 +16,48 @@ import ghidra.app.decompiler.DecompInterface;
 import ghidra.app.decompiler.DecompileOptions;
 import ghidra.app.decompiler.DecompileResults;
 import ghidra.app.script.GhidraScript;
+import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.Function;
 import ghidra.program.model.listing.FunctionIterator;
 import ghidra.program.model.listing.FunctionManager;
-import ghidra.program.model.symbol.Symbol;
-import ghidra.program.model.symbol.SymbolIterator;
-import ghidra.program.model.symbol.SymbolTable;
-import ghidra.program.model.symbol.SymbolType;
-import ghidra.program.model.address.Address;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
 
 public class DecompileFunction extends GhidraScript {
 
     private static final int DECOMPILE_TIMEOUT = 120; // seconds
 
+    private String[] resolveScriptArgs() throws Exception {
+        String argsFile = System.getenv("FIRMWAREGUARD_SCRIPT_ARGS_FILE");
+        if (argsFile != null && !argsFile.isEmpty()) {
+            Path p = Paths.get(argsFile);
+            if (Files.isRegularFile(p)) {
+                List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
+                List<String> decoded = new ArrayList<>();
+                for (String line : lines) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        decoded.add(new String(
+                            Base64.getDecoder().decode(trimmed),
+                            StandardCharsets.UTF_8
+                        ));
+                    }
+                }
+                return decoded.toArray(new String[0]);
+            }
+        }
+        return getScriptArgs();
+    }
+
     @Override
     public void run() throws Exception {
-        String[] args = getScriptArgs();
+        String[] args = resolveScriptArgs();
         if (args.length < 1) {
             println("ERROR: Function name argument required");
             println("Usage: -postScript DecompileFunction.java <function_name>");
@@ -40,7 +66,6 @@ public class DecompileFunction extends GhidraScript {
 
         String targetFunction = args[0];
 
-        // Set up the decompiler
         DecompInterface decompiler = new DecompInterface();
         DecompileOptions options = new DecompileOptions();
         decompiler.setOptions(options);
@@ -54,10 +79,8 @@ public class DecompileFunction extends GhidraScript {
             FunctionManager funcManager = currentProgram.getFunctionManager();
 
             if (targetFunction.equals("__all__")) {
-                // Decompile all functions (used for full analysis caching)
                 decompileAllFunctions(decompiler, funcManager);
             } else {
-                // Decompile a specific function
                 decompileNamedFunction(decompiler, funcManager, targetFunction);
             }
         } finally {
@@ -85,7 +108,6 @@ public class DecompileFunction extends GhidraScript {
 
         DecompileResults results = decompiler.decompileFunction(func, DECOMPILE_TIMEOUT, monitor);
 
-        // Use markers so the backend can parse the output reliably
         println("===DECOMPILE_START===");
         println("// Function: " + func.getName());
         println("// Address:  " + func.getEntryPoint());
@@ -109,12 +131,11 @@ public class DecompileFunction extends GhidraScript {
                                         FunctionManager funcManager) {
         FunctionIterator iter = funcManager.getFunctions(true);
         int count = 0;
-        int maxFunctions = 200; // Safety limit
+        int maxFunctions = 200;
 
         while (iter.hasNext() && count < maxFunctions) {
             Function func = iter.next();
 
-            // Skip thunks and tiny functions
             if (func.isThunk() || func.getBody().getNumAddresses() < 4) {
                 continue;
             }
@@ -141,7 +162,6 @@ public class DecompileFunction extends GhidraScript {
     }
 
     private Function findFunction(FunctionManager funcManager, String target) {
-        // Try exact name match first
         FunctionIterator iter = funcManager.getFunctions(true);
         while (iter.hasNext()) {
             Function func = iter.next();
@@ -150,7 +170,6 @@ public class DecompileFunction extends GhidraScript {
             }
         }
 
-        // Try address match (e.g., "0x08048000")
         if (target.startsWith("0x") || target.startsWith("0X")) {
             try {
                 Address addr = currentProgram.getAddressFactory()
@@ -162,7 +181,6 @@ public class DecompileFunction extends GhidraScript {
             }
         }
 
-        // Try partial/contains match as fallback
         iter = funcManager.getFunctions(true);
         while (iter.hasNext()) {
             Function func = iter.next();

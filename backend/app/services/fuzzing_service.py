@@ -21,6 +21,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.models.finding import Finding
 from app.models.firmware import Firmware
 from app.models.fuzzing import FuzzingCampaign, FuzzingCrash
 from app.services.analysis_service import check_binary_protections
@@ -89,7 +90,14 @@ DESOCK_LIB_MAP: dict[str, str] = {
     "aarch64": "/opt/desock/desock_aarch64.so",
     "mips": "/opt/desock/desock_mips.so",
     "mipsel": "/opt/desock/desock_mipsel.so",
+    "x86": "/opt/desock/desock_i386.so",
+    "x86_64": "/opt/desock/desock_x86_64.so",
 }
+
+_MAX_CRASHES_PER_SYNC = 50
+_MAX_CRASH_BYTES = 1024 * 1024  # 1 MiB cap per crash input blob
+_FUZZING_PIDS_LIMIT = 256
+_TRIAGE_CONTAINER_STALE_SECONDS = 600
 
 
 class FuzzingService:
@@ -152,6 +160,7 @@ class FuzzingService:
         client = self._get_docker_client()
         hostname = os.environ.get("HOSTNAME", "")
         if not hostname:
+            client.close()
             return real_path
 
         try:
@@ -168,6 +177,11 @@ class FuzzingService:
                     return os.path.join(source, relative)
         except Exception:
             logger.warning("Could not inspect own container for path translation")
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
         return None
 
@@ -227,6 +241,8 @@ class FuzzingService:
             "export AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1",
             "export AFL_SKIP_CPUFREQ=1",
             "export AFL_AUTORESUME=1",
+            "export AFL_PATH=/opt/fuzzing/bin",
+            'export PATH="/opt/fuzzing/bin:$PATH"',
             "export QEMU_LD_PREFIX=/firmware",
         ]
 
@@ -524,7 +540,7 @@ class FuzzingService:
         # Resolve host path for read-only firmware mount; stage into ephemeral /firmware
         # inside the container so we can fix execute bits without mutating firmware_data.
         real_path = os.path.realpath(firmware.extracted_path)
-        host_path = self._resolve_host_path(real_path)
+        host_path = await asyncio.to_thread(self._resolve_host_path, real_path)
 
         volumes = {}
         if host_path:
@@ -540,6 +556,18 @@ class FuzzingService:
                 f"Supported: {', '.join(QEMU_TRACE_MAP.keys())}"
             )
 
+        # Honor campaign memory_limit (clamped between 256MB and global fuzzing_memory_limit_mb)
+        raw_mem = config.get("memory_limit")
+        if raw_mem is not None:
+            try:
+                effective_mem_mb = max(
+                    256, min(settings.fuzzing_memory_limit_mb, int(raw_mem))
+                )
+            except (TypeError, ValueError):
+                effective_mem_mb = settings.fuzzing_memory_limit_mb
+        else:
+            effective_mem_mb = settings.fuzzing_memory_limit_mb
+
         container = None
         try:
             container = await asyncio.to_thread(
@@ -548,9 +576,12 @@ class FuzzingService:
                 command=["sleep", "infinity"],
                 detach=True,
                 volumes=volumes or None,
-                mem_limit=f"{settings.fuzzing_memory_limit_mb}m",
+                mem_limit=f"{effective_mem_mb}m",
                 nano_cpus=int(settings.fuzzing_cpu_limit * 1e9),
+                pids_limit=_FUZZING_PIDS_LIMIT,
                 privileged=False,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
                 network_mode="none",
                 labels={
                     "firmwareguard.campaign_id": str(campaign.id),
@@ -571,20 +602,27 @@ class FuzzingService:
             else:
                 copy_res = await asyncio.to_thread(
                     container.exec_run,
-                    ["sh", "-c", "mkdir -p /firmware && cp -a /firmware_src/. /firmware/"],
+                    [
+                        "sh", "-c",
+                        "mkdir -p /firmware && "
+                        "(cp -rP /firmware_src/. /firmware/ 2>/dev/null || cp -a /firmware_src/. /firmware/)",
+                    ],
                 )
                 if copy_res.exit_code != 0:
                     err_out = copy_res.output.decode("utf-8", errors="replace").strip()
                     raise RuntimeError(f"Failed to stage firmware copy: {err_out}")
 
-            # Ensure target binary and shared libraries have execute bits
+            # Repair binwalk-corrupted .so/busybox symlinks & execute bits inside /firmware
+            await asyncio.to_thread(EmulationService._fix_firmware_permissions, container)
+
+            # Ensure target binary and fuzzing work directories exist
             binary_in_firmware = campaign.binary_path.lstrip("/")
             await asyncio.to_thread(
                 container.exec_run,
                 [
                     "sh", "-c",
                     f"chmod +x {shlex.quote('/firmware/' + binary_in_firmware)} 2>/dev/null || true; "
-                    "mkdir -p /opt/fuzzing/input /opt/fuzzing/output /firmware/tmp /firmware/var/run",
+                    "mkdir -p /opt/fuzzing/bin /opt/fuzzing/input /opt/fuzzing/output /firmware/tmp /firmware/var/run",
                 ],
             )
 
@@ -604,6 +642,22 @@ class FuzzingService:
                         "AFL++ QEMU mode requires a compiled ELF binary (not a shell script or data file)."
                     )
 
+            # Verify desock library exists when desock=True instead of silently skipping
+            if config.get("desock", False):
+                desock_lib = DESOCK_LIB_MAP.get(arch)
+                if not desock_lib:
+                    raise ValueError(
+                        f"Desocketing is not supported for architecture '{arch}'."
+                    )
+                desock_check = await asyncio.to_thread(
+                    container.exec_run, ["test", "-r", desock_lib]
+                )
+                if desock_check.exit_code != 0:
+                    raise RuntimeError(
+                        f"Desock library '{desock_lib}' is missing from fuzzing image "
+                        f"'{settings.fuzzing_image}'."
+                    )
+
             # Verify the arch-specific AFL++ QEMU trace binary exists in the image
             trace_check = await asyncio.to_thread(
                 container.exec_run,
@@ -615,13 +669,14 @@ class FuzzingService:
                     f"in fuzzing image '{settings.fuzzing_image}' for architecture '{arch}'."
                 )
 
-            # Symlink the arch-specific trace binary so afl-fuzz -Q finds it
+            # Symlink into writable /opt/fuzzing/bin (works for non-root USER fuzzer)
+            # and also /usr/local/bin when running in legacy root images.
             await asyncio.to_thread(
                 container.exec_run,
                 [
-                    "ln", "-sf",
-                    f"/usr/local/bin/{qemu_trace}",
-                    "/usr/local/bin/afl-qemu-trace",
+                    "sh", "-c",
+                    f"ln -sf /usr/local/bin/{shlex.quote(qemu_trace)} /opt/fuzzing/bin/afl-qemu-trace && "
+                    f"(ln -sf /usr/local/bin/{shlex.quote(qemu_trace)} /usr/local/bin/afl-qemu-trace 2>/dev/null || true)",
                 ],
             )
 
@@ -723,6 +778,11 @@ class FuzzingService:
             campaign.container_id = None
             campaign.status = "error"
             campaign.error_message = str(exc)
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
         await self.db.flush()
         return campaign
@@ -798,8 +858,8 @@ class FuzzingService:
                 return campaign.error_message
             return "No active container for this campaign — logs are only available while running."
 
+        client = self._get_docker_client()
         try:
-            client = self._get_docker_client()
             container = await asyncio.to_thread(client.containers.get, campaign.container_id)
             return await asyncio.to_thread(self._read_afl_log, container)
         except docker.errors.NotFound:
@@ -808,6 +868,11 @@ class FuzzingService:
             return "Campaign container has been removed — no logs available."
         except Exception as exc:
             return f"Failed to read logs: {exc}"
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
     async def stop_campaign(self, campaign_id: UUID, project_id: UUID | None = None) -> FuzzingCampaign:
         """Stop a fuzzing campaign and clean up its container."""
@@ -823,6 +888,7 @@ class FuzzingService:
             return campaign
 
         # Sync crashes and stats before stopping
+        removed = True
         if campaign.container_id:
             if campaign.status == "running":
                 try:
@@ -833,20 +899,32 @@ class FuzzingService:
 
             def _stop_and_remove(cid: str) -> None:
                 client = self._get_docker_client()
-                container = client.containers.get(cid)
-                container.stop(timeout=5)
-                container.remove(force=True)
+                try:
+                    container = client.containers.get(cid)
+                    container.stop(timeout=5)
+                    container.remove(force=True)
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
             try:
                 await asyncio.to_thread(_stop_and_remove, campaign.container_id)
             except docker.errors.NotFound:
                 logger.info("Container already removed: %s", campaign.container_id)
             except Exception:
+                removed = False
                 logger.exception("Error stopping container: %s", campaign.container_id)
 
-        if campaign.status != "error":
-            campaign.status = "stopped"
-        campaign.container_id = None
+        if removed:
+            if campaign.status != "error":
+                campaign.status = "stopped"
+            campaign.container_id = None
+        else:
+            # Preserve container_id so cleanup_orphaned_containers() retries removal
+            campaign.status = "error"
+            campaign.error_message = "Failed to stop/remove fuzzing container; scheduled for orphan cleanup"
         campaign.stopped_at = datetime.now(timezone.utc)
         await self.db.flush()
         return campaign
@@ -862,14 +940,22 @@ class FuzzingService:
             raise ValueError("Campaign not found")
 
         if campaign.status == "running" and campaign.container_id:
+            client = self._get_docker_client()
             try:
-                client = self._get_docker_client()
                 container = await asyncio.to_thread(client.containers.get, campaign.container_id)
 
                 if container.status != "running":
                     campaign.status = "error"
                     campaign.error_message = "Container exited unexpectedly"
                     campaign.stopped_at = datetime.now(timezone.utc)
+                    try:
+                        await asyncio.to_thread(container.remove, force=True)
+                        campaign.container_id = None
+                    except Exception:
+                        logger.warning(
+                            "Failed to remove exited fuzzing container %s",
+                            campaign.container_id,
+                        )
                 else:
                     await self._sync_stats(campaign)
                     await self._sync_crashes(campaign)
@@ -887,9 +973,12 @@ class FuzzingService:
                         campaign.stopped_at = datetime.now(timezone.utc)
                         try:
                             await asyncio.to_thread(container.remove, force=True)
+                            campaign.container_id = None
                         except Exception:
-                            pass
-                        campaign.container_id = None
+                            logger.warning(
+                                "Failed to remove dead-AFL fuzzing container %s",
+                                campaign.container_id,
+                            )
 
             except docker.errors.NotFound:
                 campaign.status = "stopped"
@@ -898,6 +987,11 @@ class FuzzingService:
                 campaign.stopped_at = datetime.now(timezone.utc)
             except Exception:
                 logger.exception("Error checking campaign status")
+            finally:
+                try:
+                    await asyncio.to_thread(client.close)
+                except Exception:
+                    pass
 
             await self.db.flush()
 
@@ -950,6 +1044,11 @@ class FuzzingService:
             pass
         except Exception:
             logger.debug("Failed to sync stats for campaign %s", campaign.id)
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
     async def _sync_crashes(self, campaign: FuzzingCampaign) -> list[FuzzingCrash]:
         """Discover new crash files in the container and create DB records."""
@@ -985,14 +1084,19 @@ class FuzzingService:
             existing_names = {row[0] for row in existing}
 
             for filename in crash_files:
+                if len(new_crashes) >= _MAX_CRASHES_PER_SYNC:
+                    break
                 filename = filename.strip()
                 if not filename or filename in existing_names:
                     continue
 
-                # Read crash input bytes
+                # Read crash input bytes (bounded to _MAX_CRASH_BYTES to avoid DB/RAM bloat)
                 read_result = await asyncio.to_thread(
                     container.exec_run,
-                    ["cat", f"/opt/fuzzing/output/default/crashes/{filename}"],
+                    [
+                        "head", "-c", str(_MAX_CRASH_BYTES),
+                        f"/opt/fuzzing/output/default/crashes/{filename}",
+                    ],
                 )
                 crash_data = read_result.output if read_result.exit_code == 0 else None
 
@@ -1013,6 +1117,11 @@ class FuzzingService:
             pass
         except Exception:
             logger.debug("Failed to sync crashes for campaign %s", campaign.id)
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
         return new_crashes
 
@@ -1077,12 +1186,13 @@ class FuzzingService:
         # using the persisted crash_input bytes from PostgreSQL so triage always works.
         if container is None:
             if not crash.crash_input:
+                await asyncio.to_thread(client.close)
                 raise ValueError(
                     "Campaign container is stopped and crash input bytes were not saved"
                 )
             ephemeral = True
             real_path = os.path.realpath(firmware.extracted_path)
-            host_path = self._resolve_host_path(real_path)
+            host_path = await asyncio.to_thread(self._resolve_host_path, real_path)
             volumes = {host_path: {"bind": "/firmware_src", "mode": "ro"}} if host_path else None
             container = await asyncio.to_thread(
                 client.containers.run,
@@ -1091,7 +1201,11 @@ class FuzzingService:
                 detach=True,
                 volumes=volumes,
                 mem_limit=f"{self._settings.fuzzing_memory_limit_mb}m",
+                nano_cpus=int(self._settings.fuzzing_cpu_limit * 1e9),
+                pids_limit=_FUZZING_PIDS_LIMIT,
                 privileged=False,
+                cap_drop=["ALL"],
+                security_opt=["no-new-privileges:true"],
                 network_mode="none",
                 labels={
                     "firmwareguard.campaign_id": str(campaign.id),
@@ -1102,19 +1216,28 @@ class FuzzingService:
                 if host_path:
                     await asyncio.to_thread(
                         container.exec_run,
-                        ["sh", "-c", "mkdir -p /firmware && cp -a /firmware_src/. /firmware/"],
+                        [
+                            "sh", "-c",
+                            "mkdir -p /firmware /opt/fuzzing && "
+                            "(cp -rP /firmware_src/. /firmware/ 2>/dev/null || cp -a /firmware_src/. /firmware/)",
+                        ],
                     )
                 else:
-                    await asyncio.to_thread(container.exec_run, ["mkdir", "-p", "/firmware"])
+                    await asyncio.to_thread(container.exec_run, ["mkdir", "-p", "/firmware", "/opt/fuzzing"])
                     await asyncio.to_thread(
                         EmulationService._copy_dir_to_container, container, real_path, "/firmware"
                     )
+                await asyncio.to_thread(EmulationService._fix_firmware_permissions, container)
                 await asyncio.to_thread(
                     container.exec_run,
                     ["chmod", "+x", f"/firmware/{binary_in_firmware}"],
                 )
             except Exception:
-                await asyncio.to_thread(container.remove, force=True)
+                try:
+                    await asyncio.to_thread(container.remove, force=True)
+                except Exception:
+                    pass
+                await asyncio.to_thread(client.close)
                 raise
 
         triage_output = ""
@@ -1129,15 +1252,25 @@ class FuzzingService:
             else:
                 crash_path = f"/opt/fuzzing/output/default/crashes/{crash.crash_filename}"
 
-            # Build env + target args matching the campaign configuration
-            env_assignments = ["QEMU_LD_PREFIX=/firmware"]
+            # Pass target environment variables via QEMU_SET_ENV so foreign LD_PRELOAD /
+            # LD_LIBRARY_PATH apply only to the emulated guest, not host qemu-*-static.
+            qemu_set_env_pairs: list[str] = []
             if config.get("desock", False):
                 desock_lib = DESOCK_LIB_MAP.get(arch)
                 if desock_lib:
-                    env_assignments.append(f"QEMU_SET_ENV=LD_PRELOAD={desock_lib}")
+                    qemu_set_env_pairs.append(f"LD_PRELOAD={desock_lib}")
             for k, v in (config.get("environment") or {}).items():
                 if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(k)):
-                    env_assignments.append(f"{k}={shlex.quote(str(v))}")
+                    # QEMU_SET_ENV splits on commas; escape or skip commas cleanly
+                    val_str = str(v)
+                    if "," not in val_str:
+                        qemu_set_env_pairs.append(f"{k}={val_str}")
+
+            env_assignments = ["QEMU_LD_PREFIX=/firmware"]
+            if qemu_set_env_pairs:
+                env_assignments.append(
+                    f"QEMU_SET_ENV={shlex.quote(','.join(qemu_set_env_pairs))}"
+                )
             env_str = " ".join(env_assignments)
 
             raw_args = config.get("arguments") or ""
@@ -1150,10 +1283,26 @@ class FuzzingService:
             stdin_redir = "" if uses_file_arg else f"< {shlex.quote(crash_path)}"
             target_bin = shlex.quote(f"/firmware/{binary_in_firmware}")
 
+            # Support harness_script reproduction when campaign used a harness
+            harness_script = config.get("harness_script")
+            if harness_script:
+                await asyncio.to_thread(
+                    self._write_file_to_container,
+                    container,
+                    "/opt/fuzzing/harness.sh",
+                    harness_script.encode("utf-8"),
+                )
+                await asyncio.to_thread(
+                    container.exec_run, ["chmod", "+x", "/opt/fuzzing/harness.sh"]
+                )
+                reproduce_target = "/firmware/bin/sh /opt/fuzzing/harness.sh"
+            else:
+                reproduce_target = target_bin
+
             # Step 1: Reproduce the crash under QEMU user-mode to capture signal/exit code
             reproduce_cmd = (
                 f"{env_str} timeout 20 {shlex.quote(qemu_bin)} "
-                f"{target_bin} {target_args_str} {stdin_redir} 2>&1; echo EXIT_CODE=$?"
+                f"{reproduce_target} {target_args_str} {stdin_redir} 2>&1; echo EXIT_CODE=$?"
             )
             reproduce_result = await asyncio.to_thread(
                 container.exec_run, ["sh", "-c", reproduce_cmd], demux=True
@@ -1233,7 +1382,35 @@ class FuzzingService:
                     await asyncio.to_thread(container.remove, force=True)
                 except Exception:
                     logger.debug("Failed to remove ephemeral triage container", exc_info=True)
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
+        await self.db.flush()
+        return crash
+
+    async def link_crash_finding(
+        self,
+        campaign_id: UUID,
+        crash_id: UUID,
+        project_id: UUID,
+        finding_id: UUID | None,
+    ) -> FuzzingCrash:
+        """Persist or clear finding_id on a crash after verifying project ownership."""
+        crash = await self.get_crash_detail(campaign_id, crash_id, project_id)
+
+        if finding_id is not None:
+            finding_res = await self.db.execute(
+                select(Finding).where(
+                    Finding.id == finding_id,
+                    Finding.project_id == project_id,
+                )
+            )
+            if finding_res.scalar_one_or_none() is None:
+                raise ValueError("Finding not found in this project")
+
+        crash.finding_id = finding_id
         await self.db.flush()
         return crash
 
@@ -1300,3 +1477,124 @@ class FuzzingService:
                     logger.exception("Failed to stop expired campaign: %s", campaign.id)
 
         return count
+
+    async def cleanup_orphaned_containers(self) -> int:
+        """Reconcile Docker containers labeled for fuzzing against DB state and reap orphans."""
+        def _list_labeled() -> list[tuple[str, dict[str, str], str, str]]:
+            client = self._get_docker_client()
+            try:
+                containers = client.containers.list(
+                    all=True,
+                    filters={"label": "firmwareguard.campaign_id"},
+                )
+                return [
+                    (
+                        c.id,
+                        dict(c.labels or {}),
+                        c.status or "",
+                        (c.attrs or {}).get("Created", ""),
+                    )
+                    for c in containers
+                ]
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        try:
+            labeled = await asyncio.to_thread(_list_labeled)
+        except Exception:
+            logger.debug("Could not list Docker fuzzing containers for orphan cleanup", exc_info=True)
+            return 0
+
+        if not labeled:
+            return 0
+
+        # Load DB campaigns referenced by active labels
+        campaign_ids: set[UUID] = set()
+        for _, labels, _, _ in labeled:
+            cid_str = labels.get("firmwareguard.campaign_id", "")
+            try:
+                campaign_ids.add(UUID(cid_str))
+            except ValueError:
+                pass
+
+        db_campaigns: dict[UUID, FuzzingCampaign] = {}
+        if campaign_ids:
+            res = await self.db.execute(
+                select(FuzzingCampaign).where(FuzzingCampaign.id.in_(campaign_ids))
+            )
+            for camp in res.scalars().all():
+                db_campaigns[camp.id] = camp
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+        to_remove: list[tuple[str, FuzzingCampaign | None]] = []
+
+        for docker_id, labels, status, created_str in labeled:
+            ctype = labels.get("firmwareguard.type", "fuzzing")
+            camp_obj: FuzzingCampaign | None = None
+            try:
+                camp_uuid = UUID(labels.get("firmwareguard.campaign_id", ""))
+                camp_obj = db_campaigns.get(camp_uuid)
+            except ValueError:
+                camp_obj = None
+
+            if ctype == "fuzzing-triage":
+                # Reap exited or stale ephemeral triage containers (> 10 minutes old)
+                stale = status not in ("running", "created")
+                if not stale and created_str:
+                    try:
+                        created_dt = datetime.fromisoformat(created_str.replace("Z", "+00:00"))
+                        stale = (now_ts - created_dt.timestamp()) > _TRIAGE_CONTAINER_STALE_SECONDS
+                    except ValueError:
+                        pass
+                if stale:
+                    to_remove.append((docker_id, None))
+                continue
+
+            if camp_obj is None:
+                to_remove.append((docker_id, None))
+            elif camp_obj.status in ("stopped", "completed", "error"):
+                to_remove.append((docker_id, camp_obj))
+            elif camp_obj.container_id and camp_obj.container_id != docker_id:
+                to_remove.append((docker_id, None))
+            elif status not in ("running", "created"):
+                to_remove.append((docker_id, camp_obj))
+
+        removed = 0
+        if to_remove:
+            def _remove_ids(ids: list[str]) -> set[str]:
+                client = self._get_docker_client()
+                gone: set[str] = set()
+                try:
+                    for cid in ids:
+                        try:
+                            c = client.containers.get(cid)
+                            c.remove(force=True)
+                            gone.add(cid)
+                        except docker.errors.NotFound:
+                            gone.add(cid)
+                        except Exception:
+                            logger.warning("Failed to reap orphaned fuzzing container %s", cid)
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                return gone
+
+            gone_ids = await asyncio.to_thread(_remove_ids, [cid for cid, _ in to_remove])
+            for docker_id, camp_obj in to_remove:
+                if docker_id in gone_ids:
+                    removed += 1
+                    if camp_obj is not None and camp_obj.container_id == docker_id:
+                        camp_obj.container_id = None
+                        if camp_obj.status == "running":
+                            camp_obj.status = "error"
+                            camp_obj.error_message = "Container reaped by orphan cleanup"
+                            camp_obj.stopped_at = datetime.now(timezone.utc)
+            if removed:
+                await self.db.flush()
+
+        return removed

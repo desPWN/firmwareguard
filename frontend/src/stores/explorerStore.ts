@@ -52,6 +52,15 @@ function updateNodeInTree(
   })
 }
 
+function extractApiDetail(e: unknown, fallback: string): string {
+  if (e && typeof e === 'object' && 'response' in e) {
+    const detail = (e as { response?: { data?: { detail?: string } } }).response?.data?.detail
+    if (detail) return detail
+  }
+  if (e instanceof Error && e.message) return e.message
+  return fallback
+}
+
 interface ExplorerState {
   treeData: TreeNode[]
   selectedPath: string | null
@@ -68,6 +77,7 @@ interface ExplorerState {
   selectedDocumentId: string | null
   documentDirty: boolean
   documentContent: string | null
+  documentError: string | null
 }
 
 interface ExplorerActions {
@@ -79,8 +89,9 @@ interface ExplorerActions {
   loadDocuments: (projectId: string) => Promise<void>
   selectDocument: (projectId: string, document: ProjectDocument) => Promise<void>
   setDocumentContent: (content: string) => void
-  saveDocument: (projectId: string) => Promise<void>
-  createNote: (projectId: string, title: string) => Promise<void>
+  saveDocument: (projectId: string) => Promise<boolean>
+  createNote: (projectId: string, title: string) => Promise<boolean>
+  clearDocumentError: () => void
   reset: () => void
 }
 
@@ -99,6 +110,7 @@ const initialState: ExplorerState = {
   selectedDocumentId: null,
   documentDirty: false,
   documentContent: null,
+  documentError: null,
 }
 
 const ROOTFS_CONTAINER_NAMES = new Set([
@@ -131,19 +143,31 @@ function findNodeById(nodes: TreeNode[], targetId: string): TreeNode | null {
   return null
 }
 
-let inFlightRootLoad: Promise<void> | null = null
+let storeGeneration = 0
+let loadedRootProjectId: string | null = null
+let inFlightRootLoad: { projectId: string; generation: number; promise: Promise<void> } | null = null
 
 export const useExplorerStore = create<ExplorerState & ExplorerActions>(
   (set, get) => ({
     ...initialState,
 
     loadRootDirectory: async (projectId) => {
-      if (get().treeData.length > 0) return
-      if (inFlightRootLoad) return inFlightRootLoad
+      if (get().treeData.length > 0 && loadedRootProjectId === projectId) return
+      if (
+        inFlightRootLoad &&
+        inFlightRootLoad.projectId === projectId &&
+        inFlightRootLoad.generation === storeGeneration
+      ) {
+        return inFlightRootLoad.promise
+      }
+
+      const gen = storeGeneration
       set({ treeError: null })
-      inFlightRootLoad = (async () => {
+
+      const promise = (async () => {
         try {
           const listing = await listDirectory(projectId, '')
+          if (gen !== storeGeneration) return
           const nodes = listing.entries.map((entry) => {
             const id = `/${entry.name}`
             const node: TreeNode = {
@@ -165,25 +189,32 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
             if (a.fileType !== 'directory' && b.fileType === 'directory') return 1
             return a.name.localeCompare(b.name)
           })
-          // Never clobber treeData if navigateToPath already populated/expanded it
-          if (get().treeData.length === 0) {
+          // Never clobber treeData if navigateToPath already populated/expanded it for this project
+          if (get().treeData.length === 0 || loadedRootProjectId !== projectId) {
+            loadedRootProjectId = projectId
             set({ treeData: nodes })
           }
         } catch (e) {
+          if (gen !== storeGeneration) return
           set({
-            treeError:
-              e instanceof Error ? e.message : 'Failed to load directory',
+            treeError: extractApiDetail(e, 'Failed to load directory'),
           })
         } finally {
-          inFlightRootLoad = null
+          if (inFlightRootLoad?.generation === gen && inFlightRootLoad.projectId === projectId) {
+            inFlightRootLoad = null
+          }
         }
       })()
-      return inFlightRootLoad
+
+      inFlightRootLoad = { projectId, generation: gen, promise }
+      return promise
     },
 
     loadDirectory: async (projectId, path) => {
+      const gen = storeGeneration
       try {
         const listing = await listDirectory(projectId, path)
+        if (gen !== storeGeneration) return
         const children = listing.entries.map((entry) => {
           const id = `${path}/${entry.name}`
           const node: TreeNode = {
@@ -210,18 +241,21 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
             children,
           })),
         }))
-      } catch {
-        // On error, remove placeholder so user can retry by collapsing/expanding
+      } catch (e) {
+        if (gen !== storeGeneration) return
+        // Preserve placeholder so collapsing and re-expanding retries cleanly
         set((state) => ({
+          treeError: extractApiDetail(e, `Failed to load ${path}`),
           treeData: updateNodeInTree(state.treeData, path, (node) => ({
             ...node,
-            children: [],
+            children: [makePlaceholder(path)],
           })),
         }))
       }
     },
 
     selectFile: async (projectId, node) => {
+      const gen = storeGeneration
       set({
         selectedPath: node.id,
         selectedNode: node,
@@ -232,12 +266,13 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
         selectedDocumentId: null,
         documentDirty: false,
         documentContent: null,
+        documentError: null,
       })
 
       // Fetch file info first to determine if binary
       try {
         const info = await getFileInfo(projectId, node.id)
-        if (get().selectedPath !== node.id) return
+        if (gen !== storeGeneration || get().selectedPath !== node.id) return
         set({ fileInfo: info, infoLoading: false })
 
         // If binary, skip content fetch — HexViewer manages its own data
@@ -246,35 +281,34 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
           return
         }
       } catch {
-        if (get().selectedPath !== node.id) return
+        if (gen !== storeGeneration || get().selectedPath !== node.id) return
         set({ infoLoading: false })
       }
 
       // Fetch text content
       try {
         const content = await readFile(projectId, node.id)
-        if (get().selectedPath === node.id) {
+        if (gen === storeGeneration && get().selectedPath === node.id) {
           set({ fileContent: content, contentLoading: false })
         }
       } catch {
-        if (get().selectedPath === node.id) {
+        if (gen === storeGeneration && get().selectedPath === node.id) {
           set({ contentLoading: false })
         }
       }
     },
 
     navigateToPath: async (projectId, rawTargetPath) => {
-      // Expand all parent directories and select the target file.
-      // Automatically resolves rootfs-relative paths (e.g. "/bin/busybox" or "etc/shadow")
-      // when extracted rootfs lives inside a top-level folder like "/rootfs" or "/squashfs-root".
+      const gen = storeGeneration
       const rawSegments = rawTargetPath.split('/').filter(Boolean)
       if (rawSegments.length === 0) return
       const normalizedPath = '/' + rawSegments.join('/')
 
       // Ensure root is loaded
-      if (get().treeData.length === 0) {
+      if (get().treeData.length === 0 || loadedRootProjectId !== projectId) {
         await get().loadRootDirectory(projectId)
       }
+      if (gen !== storeGeneration) return
 
       const ensureLoaded = async (dirId: string) => {
         const node = findNodeById(get().treeData, dirId)
@@ -294,6 +328,7 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
 
         for (const dir of topDirs) {
           await ensureLoaded(dir.id)
+          if (gen !== storeGeneration) return
           if (findNodeById(get().treeData, `${dir.id}/${firstSeg}`)) {
             matchedPrefix = dir.id
             break
@@ -305,6 +340,7 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
           )
           for (const sub of nestedDirs) {
             await ensureLoaded(sub.id)
+            if (gen !== storeGeneration) return
             if (findNodeById(get().treeData, `${sub.id}/${firstSeg}`)) {
               matchedPrefix = sub.id
               break
@@ -324,6 +360,7 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
       for (let i = 0; i < segments.length - 1; i++) {
         currentPath += '/' + segments[i]
         await ensureLoaded(currentPath)
+        if (gen !== storeGeneration) return
       }
 
       // Now find and select the target node
@@ -332,23 +369,31 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
         await get().selectFile(projectId, targetNode)
       }
 
-      // Signal the FileTree to visually expand parents and scroll to this node
-      set({ pendingNavPath: resolvedPath })
+      if (gen === storeGeneration) {
+        set({ pendingNavPath: resolvedPath })
+      }
     },
 
     clearPendingNavPath: () => set({ pendingNavPath: null }),
 
     loadDocuments: async (projectId) => {
+      const gen = storeGeneration
       set({ documentsLoading: true })
       try {
         const docs = await listDocuments(projectId)
+        if (gen !== storeGeneration) return
         set({ documents: docs, documentsLoading: false })
-      } catch {
-        set({ documentsLoading: false })
+      } catch (e) {
+        if (gen !== storeGeneration) return
+        set({
+          documentsLoading: false,
+          documentError: extractApiDetail(e, 'Failed to load documents'),
+        })
       }
     },
 
     selectDocument: async (projectId, document) => {
+      const gen = storeGeneration
       set({
         selectedDocumentId: document.id,
         selectedPath: null,
@@ -359,11 +404,12 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
         infoLoading: false,
         documentDirty: false,
         documentContent: null,
+        documentError: null,
       })
 
       try {
         const result = await readDocumentContent(projectId, document.id)
-        if (get().selectedDocumentId === document.id) {
+        if (gen === storeGeneration && get().selectedDocumentId === document.id) {
           set({
             fileContent: {
               content: result.content,
@@ -374,22 +420,28 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
             contentLoading: false,
           })
         }
-      } catch {
-        if (get().selectedDocumentId === document.id) {
-          set({ contentLoading: false })
+      } catch (e) {
+        if (gen === storeGeneration && get().selectedDocumentId === document.id) {
+          set({
+            contentLoading: false,
+            documentError: extractApiDetail(e, 'Failed to load document content'),
+          })
         }
       }
     },
 
     setDocumentContent: (content) => {
-      set({ documentContent: content, documentDirty: true })
+      set({ documentContent: content, documentDirty: true, documentError: null })
     },
 
     saveDocument: async (projectId) => {
+      const gen = storeGeneration
       const { selectedDocumentId, documentContent } = get()
-      if (!selectedDocumentId || documentContent === null) return
+      if (!selectedDocumentId || documentContent === null) return false
+      set({ documentError: null })
       try {
         const updated = await updateDocumentContent(projectId, selectedDocumentId, documentContent)
+        if (gen !== storeGeneration) return false
         set({
           documentDirty: false,
           fileContent: {
@@ -398,29 +450,44 @@ export const useExplorerStore = create<ExplorerState & ExplorerActions>(
             size: updated.file_size,
             truncated: false,
           },
-          // Update the document in the documents list with new metadata
           documents: get().documents.map((d) =>
             d.id === selectedDocumentId ? { ...d, file_size: updated.file_size, sha256: updated.sha256 } : d,
           ),
         })
-      } catch {
-        // Leave dirty state so user can retry
+        return true
+      } catch (e) {
+        if (gen === storeGeneration) {
+          set({ documentError: extractApiDetail(e, 'Failed to save document') })
+        }
+        return false
       }
     },
 
     createNote: async (projectId, title) => {
+      const gen = storeGeneration
+      set({ documentError: null })
       try {
         const doc = await apiCreateNote(projectId, title)
-        // Reload documents list then select the new note
         const docs = await listDocuments(projectId)
+        if (gen !== storeGeneration) return false
         set({ documents: docs })
-        // Select the new document
-        get().selectDocument(projectId, doc)
-      } catch {
-        // Silently fail — could add error state later
+        await get().selectDocument(projectId, doc)
+        return true
+      } catch (e) {
+        if (gen === storeGeneration) {
+          set({ documentError: extractApiDetail(e, 'Failed to create note') })
+        }
+        return false
       }
     },
 
-    reset: () => set(initialState),
+    clearDocumentError: () => set({ documentError: null }),
+
+    reset: () => {
+      storeGeneration += 1
+      loadedRootProjectId = null
+      inFlightRootLoad = null
+      set(initialState)
+    },
   }),
 )

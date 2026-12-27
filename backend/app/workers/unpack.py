@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from elftools.elf.elffile import ELFFile
 
 from app.services.decryption_service import analyze_encryption, auto_decrypt_if_known
+from app.utils.sandbox import PathTraversalError, is_within_root, validate_path
 
 
 @dataclass
@@ -64,11 +65,14 @@ def _has_linux_markers(path: str) -> bool:
     return has_etc and has_usr_or_bin
 
 
-def _etc_entry_count(path: str) -> int:
+def _etc_entry_count(path: str, sandbox_root: str | None = None) -> int:
     """Count entries in the etc/ (or etc_ro/) directory as a quality signal."""
+    guard_root = sandbox_root or path
     for name in ("etc", "etc_ro"):
         etc_path = os.path.join(path, name)
         if os.path.isdir(etc_path) or os.path.islink(etc_path):
+            if not is_within_root(guard_root, etc_path):
+                continue
             try:
                 return len(os.listdir(etc_path))
             except OSError:
@@ -96,7 +100,7 @@ def find_filesystem_root(extraction_dir: str) -> str | None:
         dirname = os.path.basename(root)
         # Known binwalk root names get priority boost
         priority = 10 if dirname in _FS_ROOT_NAMES else 0
-        etc_count = _etc_entry_count(root)
+        etc_count = _etc_entry_count(root, sandbox_root=extraction_dir)
         candidates.append((root, priority, etc_count))
 
     if candidates:
@@ -131,7 +135,10 @@ def detect_architecture(fs_root: str) -> tuple[str | None, str | None]:
     max_scan = 50  # Cap scanning to avoid slowness on huge filesystems
 
     for search_dir in search_dirs:
-        search_path = os.path.join(fs_root, search_dir)
+        try:
+            search_path = validate_path(fs_root, search_dir)
+        except PathTraversalError:
+            continue
         if not os.path.isdir(search_path):
             continue
 
@@ -145,6 +152,8 @@ def detect_architecture(fs_root: str) -> tuple[str | None, str | None]:
                 break
 
             full_path = os.path.join(search_path, entry)
+            if not is_within_root(fs_root, full_path):
+                continue
             if not os.path.isfile(full_path):
                 continue
             try:
@@ -183,7 +192,10 @@ def detect_os_info(fs_root: str) -> str | None:
         "etc/issue",
     ]
     for rel_file in release_files:
-        full_path = os.path.join(fs_root, rel_file)
+        try:
+            full_path = validate_path(fs_root, rel_file)
+        except PathTraversalError:
+            continue
         if os.path.isfile(full_path):
             try:
                 with open(full_path) as f:
@@ -445,8 +457,8 @@ async def unpack_firmware(firmware_path: str, output_base_dir: str) -> UnpackRes
         result.unpack_log = f"{log_prefix}{e}"
         return result
 
-    # Step 2: Find the filesystem root
-    fs_root = find_filesystem_root(extraction_dir)
+    # Step 2: Find the filesystem root (offload blocking filesystem walks to thread pool)
+    fs_root = await asyncio.to_thread(find_filesystem_root, extraction_dir)
     if not fs_root:
         result.error = "Could not locate filesystem root in extracted contents"
         try:
@@ -465,27 +477,23 @@ async def unpack_firmware(firmware_path: str, output_base_dir: str) -> UnpackRes
     result.extracted_path = fs_root
 
     # Step 2b: Determine the binwalk output directory (parent of rootfs).
-    # Walk up from the rootfs to find the directory that contains it and
-    # possibly other extracted partitions (jffs2-root, ext-root, etc.).
-    # This handles both simple layouts (rootfs one level deep) and nested
-    # binwalk -Me extractions (rootfs several levels deep).
     fs_root_real = os.path.realpath(fs_root)
     extraction_dir_real = os.path.realpath(extraction_dir)
     if fs_root_real != extraction_dir_real:
-        result.extraction_dir = _find_binwalk_output_dir(
-            fs_root_real, extraction_dir_real
+        result.extraction_dir = await asyncio.to_thread(
+            _find_binwalk_output_dir, fs_root_real, extraction_dir_real
         )
 
     # Step 3: Detect architecture
-    arch, endian = detect_architecture(fs_root)
+    arch, endian = await asyncio.to_thread(detect_architecture, fs_root)
     result.architecture = arch
     result.endianness = endian
 
     # Step 4: Detect OS info
-    result.os_info = detect_os_info(fs_root)
+    result.os_info = await asyncio.to_thread(detect_os_info, fs_root)
 
     # Step 5: Detect kernel image
-    result.kernel_path = detect_kernel(extraction_dir, fs_root)
+    result.kernel_path = await asyncio.to_thread(detect_kernel, extraction_dir, fs_root)
 
     result.success = True
     return result

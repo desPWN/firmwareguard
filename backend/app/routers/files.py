@@ -1,3 +1,4 @@
+import asyncio
 import dataclasses
 import uuid
 
@@ -5,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
-from app.services.file_service import FileService
+from app.services.file_service import MAX_READ_SIZE, FileService
 from app.services.firmware_service import FirmwareService
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}/files", tags=["files"])
@@ -37,9 +38,11 @@ async def list_directory(
     service: FileService = Depends(get_file_service),
 ):
     try:
-        entries, truncated = service.list_directory(path)
+        entries, truncated = await asyncio.to_thread(service.list_directory, path)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
+    except PermissionError as e:
+        raise HTTPException(403, str(e))
     return {
         "path": path,
         "entries": [dataclasses.asdict(e) for e in entries],
@@ -51,16 +54,22 @@ async def list_directory(
 async def read_file(
     path: str = Query(..., description="File path to read"),
     offset: int = Query(0, ge=0, description="Byte offset to start reading from"),
-    length: int | None = Query(None, ge=1, description="Number of bytes to read"),
+    length: int | None = Query(
+        None, ge=1, le=MAX_READ_SIZE, description="Number of bytes to read"
+    ),
     format: str = Query("auto", description="Response format: auto, base64"),
     service: FileService = Depends(get_file_service),
 ):
     try:
-        content = service.read_file(path, offset, length, format=format)
+        content = await asyncio.to_thread(
+            service.read_file, path, offset, length, format
+        )
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
     except PermissionError as e:
         raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return dataclasses.asdict(content)
 
 
@@ -70,7 +79,7 @@ async def file_info(
     service: FileService = Depends(get_file_service),
 ):
     try:
-        info = service.file_info(path)
+        info = await asyncio.to_thread(service.file_info, path)
     except FileNotFoundError as e:
         raise HTTPException(404, str(e))
     except PermissionError as e:
@@ -84,7 +93,7 @@ async def search_files(
     path: str = Query("/", description="Directory to search in"),
     service: FileService = Depends(get_file_service),
 ):
-    matches, truncated = service.search_files(pattern, path)
+    matches, truncated = await asyncio.to_thread(service.search_files, pattern, path)
     return {
         "pattern": pattern,
         "matches": matches,

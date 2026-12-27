@@ -23,7 +23,7 @@ export default function FirmwareUpload({ projectId, onComplete, showVersionLabel
   const [versionLabel, setVersionLabel] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const { uploadProgress } = useProjectStore()
+  const { uploadProgress, syncProject } = useProjectStore()
   const setStore = useProjectStore.setState
 
   const handleFile = useCallback(
@@ -39,20 +39,27 @@ export default function FirmwareUpload({ projectId, onComplete, showVersionLabel
           (pct) => setStore({ uploadProgress: pct }),
         )
         setStore({ uploading: false, uploadProgress: 100 })
-        // Fire-and-forget: unpack returns 202 immediately, polling handles the rest
-        apiUnpackFirmware(projectId, fw.id).catch(() => {})
-        // Refresh project to pick up "unpacking" status
+        // Await HTTP 202 unpack trigger so DB status transitions to "unpacking" before refreshing project
+        try {
+          await apiUnpackFirmware(projectId, fw.id)
+        } catch {
+          // If unpack cannot start (e.g. another unpack running), still refresh project so user can retry
+        }
         const project = await getProject(projectId)
-        setStore({ currentProject: project })
+        syncProject(project)
         setPhase('done')
         onComplete?.()
       } catch (e) {
         setStore({ uploading: false })
-        setErrorMsg(e instanceof Error ? e.message : 'Upload failed')
+        const detail =
+          e && typeof e === 'object' && 'response' in e
+            ? (e as { response?: { data?: { detail?: string } } }).response?.data?.detail
+            : undefined
+        setErrorMsg(detail || (e instanceof Error ? e.message : 'Upload failed'))
         setPhase('error')
       }
     },
-    [projectId, versionLabel, onComplete, setStore],
+    [projectId, versionLabel, onComplete, setStore, syncProject],
   )
 
   const onDrop = useCallback(

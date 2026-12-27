@@ -19,11 +19,12 @@ RUN apt-get update && apt-get install -y \
     ninja-build meson pkg-config wget ca-certificates \
     gcc-mipsel-linux-gnu gcc-mips-linux-gnu \
     gcc-arm-linux-gnueabi gcc-aarch64-linux-gnu \
+    gcc-i686-linux-gnu \
     && rm -rf /var/lib/apt/lists/*
 
-# Clone AFL++ stable branch
+# Clone pinned AFL++ release tag
 ARG AFLPP_VERSION=v4.21c
-RUN git clone --depth 1 --branch stable https://github.com/AFLplusplus/AFLplusplus.git /aflpp
+RUN git clone --depth 1 --branch "${AFLPP_VERSION}" https://github.com/AFLplusplus/AFLplusplus.git /aflpp
 
 WORKDIR /aflpp
 
@@ -54,6 +55,10 @@ RUN cd qemu_mode && CPU_TARGET=aarch64 ./build_qemu_support.sh \
 RUN cd qemu_mode && CPU_TARGET=i386 ./build_qemu_support.sh \
     && cp ../afl-qemu-trace /usr/local/bin/afl-qemu-trace-i386
 
+# x86_64 (64-bit)
+RUN cd qemu_mode && CPU_TARGET=x86_64 ./build_qemu_support.sh \
+    && cp ../afl-qemu-trace /usr/local/bin/afl-qemu-trace-x86_64
+
 # Cross-compile desock library for all target architectures.
 # This LD_PRELOAD library intercepts socket calls and redirects network I/O
 # to stdin/stdout, allowing AFL++ to fuzz network daemons directly.
@@ -62,7 +67,9 @@ RUN mkdir -p /opt/desock && \
     mipsel-linux-gnu-gcc -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_mipsel.so /desock/desock.c && \
     mips-linux-gnu-gcc   -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_mips.so   /desock/desock.c && \
     arm-linux-gnueabi-gcc -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_arm.so   /desock/desock.c && \
-    aarch64-linux-gnu-gcc -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_aarch64.so /desock/desock.c
+    aarch64-linux-gnu-gcc -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_aarch64.so /desock/desock.c && \
+    i686-linux-gnu-gcc   -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_i386.so   /desock/desock.c && \
+    gcc                  -nostdlib -fPIC -shared -Wl,--hash-style=sysv -o /opt/desock/desock_x86_64.so /desock/desock.c
 
 # ---------------------------------------------------------------------------
 # Stage 2: Lean runtime image
@@ -99,16 +106,22 @@ COPY --from=builder /usr/local/bin/afl-qemu-trace-mips /usr/local/bin/
 COPY --from=builder /usr/local/bin/afl-qemu-trace-mipsel /usr/local/bin/
 COPY --from=builder /usr/local/bin/afl-qemu-trace-aarch64 /usr/local/bin/
 COPY --from=builder /usr/local/bin/afl-qemu-trace-i386 /usr/local/bin/
+COPY --from=builder /usr/local/bin/afl-qemu-trace-x86_64 /usr/local/bin/
 
 # Copy cross-compiled desock libraries
 COPY --from=builder /opt/desock/ /opt/desock/
 
-# Create working directories
-RUN mkdir -p /data/firmware /opt/fuzzing /opt/dictionaries
+# Create non-root user for fuzzing (prefer UID 1000 to align with firmware_data)
+RUN useradd -m -u 1000 -s /bin/bash fuzzer 2>/dev/null || useradd -m -s /bin/bash fuzzer
 
-# Create non-root user for fuzzing
-RUN useradd -m -s /bin/bash fuzzer
+# Create writable working directories owned by fuzzer
+RUN mkdir -p /data/firmware /firmware /opt/fuzzing/bin /opt/fuzzing/input /opt/fuzzing/output /opt/dictionaries \
+    && chown -R fuzzer:fuzzer /firmware /opt/fuzzing /opt/dictionaries
 
+ENV AFL_PATH=/opt/fuzzing/bin
+ENV PATH="/opt/fuzzing/bin:${PATH}"
+
+USER fuzzer
 WORKDIR /opt/fuzzing
 
 # Keep container alive — managed by Docker SDK from the backend

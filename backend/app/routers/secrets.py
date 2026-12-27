@@ -9,6 +9,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
@@ -107,14 +108,16 @@ async def get_firmware_secrets(
     Caches results in analysis_cache with operation='secrets_harvest'.
     Uses refresh=true to re-scan the firmware rootfs.
     """
-    cache_entry = None
     if not refresh:
-        stmt = select(AnalysisCache).where(
-            AnalysisCache.firmware_id == firmware.id,
-            AnalysisCache.operation == "secrets_harvest",
+        stmt = (
+            select(AnalysisCache)
+            .where(
+                AnalysisCache.firmware_id == firmware.id,
+                AnalysisCache.operation == "secrets_harvest",
+            )
+            .order_by(AnalysisCache.created_at.desc())
         )
-        res = await db.execute(stmt)
-        cache_entry = res.scalar_one_or_none()
+        cache_entry = (await db.execute(stmt)).scalars().first()
         if cache_entry and cache_entry.result:
             cached_data = cache_entry.result
             try:
@@ -155,49 +158,41 @@ async def get_firmware_secrets(
                 )
 
     # Offload traversal and cryptographic parsing to thread pool
-    loop = asyncio.get_running_loop()
     try:
-        audit_data = await loop.run_in_executor(
-            None,
+        audit_data = await asyncio.to_thread(
             SecretsService.audit_firmware_secrets,
             firmware.extracted_path,
             str(project_id),
             str(firmware.id),
         )
-    except Exception as exc:
+    except Exception:
         logger.error(
-            "Secrets harvest failed for firmware %s: %s",
+            "Secrets harvest failed for firmware %s",
             firmware.id,
-            exc,
             exc_info=True,
         )
         raise HTTPException(
-            status_code=500, detail=f"Secrets harvest failed: {exc}"
+            status_code=500, detail="Secrets harvest failed"
         )
 
-    # Upsert in AnalysisCache table safely
+    # Atomic upsert in AnalysisCache table
     try:
-        if not cache_entry:
-            stmt = select(AnalysisCache).where(
-                AnalysisCache.firmware_id == firmware.id,
-                AnalysisCache.operation == "secrets_harvest",
-            )
-            cache_entry = (await db.execute(stmt)).scalar_one_or_none()
-
-        if cache_entry:
-            cache_entry.result = audit_data
-            cache_entry.binary_path = "ROOTFS"
-            cache_entry.binary_sha256 = firmware.sha256
-        else:
-            cache_entry = AnalysisCache(
+        cache_sha = firmware.sha256 or ""
+        upsert_stmt = (
+            pg_insert(AnalysisCache)
+            .values(
                 firmware_id=firmware.id,
                 binary_path="ROOTFS",
-                binary_sha256=firmware.sha256,
+                binary_sha256=cache_sha,
                 operation="secrets_harvest",
                 result=audit_data,
             )
-            db.add(cache_entry)
-
+            .on_conflict_do_update(
+                index_elements=["firmware_id", "binary_sha256", "operation"],
+                set_={"result": audit_data, "binary_path": "ROOTFS"},
+            )
+        )
+        await db.execute(upsert_stmt)
         await db.commit()
     except Exception as exc:
         logger.warning(
@@ -257,18 +252,47 @@ async def get_firmware_secrets_summary(
 async def export_secrets_to_findings(
     project_id: uuid.UUID,
     payload: ExportSecretsFindingsRequest | None = None,
-    firmware: Firmware = Depends(_resolve_firmware),
+    firmware_id: uuid.UUID | None = Query(
+        None, description="Specific firmware ID (defaults to latest unpacked)"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ExportSecretsFindingsResponse:
-    """Export discovered high and critical secrets directly to the project's Findings tracker."""
-    loop = asyncio.get_running_loop()
-    audit_data = await loop.run_in_executor(
-        None,
-        SecretsService.audit_firmware_secrets,
-        firmware.extracted_path,
-        str(project_id),
-        str(firmware.id),
+    """Export discovered secrets directly to the project's Findings tracker."""
+    # Support firmware_id passed via query parameter OR JSON payload body
+    effective_fw_id = firmware_id
+    if effective_fw_id is None and payload and payload.firmware_id:
+        try:
+            effective_fw_id = (
+                payload.firmware_id
+                if isinstance(payload.firmware_id, uuid.UUID)
+                else uuid.UUID(str(payload.firmware_id))
+            )
+        except ValueError:
+            raise HTTPException(400, "Invalid firmware_id")
+
+    firmware = await _resolve_firmware(
+        project_id=project_id, firmware_id=effective_fw_id, db=db
     )
+
+    # Reuse cached harvest when available instead of rescanning the entire rootfs
+    cache_stmt = (
+        select(AnalysisCache)
+        .where(
+            AnalysisCache.firmware_id == firmware.id,
+            AnalysisCache.operation == "secrets_harvest",
+        )
+        .order_by(AnalysisCache.created_at.desc())
+    )
+    cached = (await db.execute(cache_stmt)).scalars().first()
+    if cached and isinstance(cached.result, dict):
+        audit_data = cached.result
+    else:
+        audit_data = await asyncio.to_thread(
+            SecretsService.audit_firmware_secrets,
+            firmware.extracted_path,
+            str(project_id),
+            str(firmware.id),
+        )
 
     created_count = 0
     skipped_count = 0
@@ -285,7 +309,7 @@ async def export_secrets_to_findings(
     for k in audit_data.get("private_keys", []):
         sev = k.get("severity", "medium")
         if sev_rank.get(sev, 0) >= min_rank:
-            title = f"Unencrypted Private Key: {k.get('path')}"
+            title = f"Unencrypted Private Key: {k.get('path')}"[:255]
             if title in existing_titles:
                 skipped_count += 1
                 continue
@@ -295,7 +319,7 @@ async def export_secrets_to_findings(
                 severity=sev,
                 description=f"Discovered unencrypted {k.get('key_type')} private key in firmware filesystem.",
                 evidence=k.get("preview"),
-                file_path=k.get("path"),
+                file_path=str(k.get("path"))[:512] if k.get("path") else None,
                 line_number=k.get("line_number", 1),
                 source="secrets_harvester",
                 status="open",
@@ -314,7 +338,7 @@ async def export_secrets_to_findings(
                 if cracked
                 else "Empty password / UID 0 backdoor"
             )
-            title = f"Vulnerable Account '{a.get('username')}': {status_text}"
+            title = f"Vulnerable Account '{a.get('username')}': {status_text}"[:255]
             if title in existing_titles:
                 skipped_count += 1
                 continue
@@ -324,7 +348,7 @@ async def export_secrets_to_findings(
                 severity=sev,
                 description=f"Account '{a.get('username')}' in {a.get('source_file')} has {status_text}.",
                 evidence=f"Hash: {a.get('hash_value')}\nCracked: {cracked}",
-                file_path=a.get("source_file"),
+                file_path=str(a.get("source_file"))[:512] if a.get("source_file") else None,
                 line_number=a.get("line_number", 1),
                 source="secrets_harvester",
                 status="open",
@@ -338,7 +362,7 @@ async def export_secrets_to_findings(
         sev = r.get("severity", "critical")
         if sev_rank.get(sev, 0) < min_rank:
             continue
-        title = f"Default Credential ({r.get('service')}): {r.get('matched_rule')}"
+        title = f"Default Credential ({r.get('service')}): {r.get('matched_rule')}"[:255]
         if title in existing_titles:
             skipped_count += 1
             continue
@@ -348,7 +372,7 @@ async def export_secrets_to_findings(
             severity=sev,
             description=f"Hardcoded service credential found in {r.get('source_file')}.",
             evidence=f"User: {r.get('username')}\nPass: {r.get('password')}",
-            file_path=r.get("source_file"),
+            file_path=str(r.get("source_file"))[:512] if r.get("source_file") else None,
             line_number=r.get("line_number"),
             source="secrets_harvester",
             status="open",
@@ -362,7 +386,7 @@ async def export_secrets_to_findings(
         sev = g.get("severity", "high")
         if sev_rank.get(sev, 0) < min_rank:
             continue
-        title = f"Hardcoded Secret ({g.get('category')}): {g.get('path')}:{g.get('line_number')}"
+        title = f"Hardcoded Secret ({g.get('category')}): {g.get('path')}:{g.get('line_number')}"[:255]
         if title in existing_titles:
             skipped_count += 1
             continue
@@ -375,7 +399,7 @@ async def export_secrets_to_findings(
                 f"in {g.get('path')}."
             ),
             evidence=g.get("match_text"),
-            file_path=g.get("path"),
+            file_path=str(g.get("path"))[:512] if g.get("path") else None,
             line_number=g.get("line_number", 1),
             source="secrets_harvester",
             status="open",

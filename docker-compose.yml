@@ -4,17 +4,24 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: firmwareguard-postgres
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: firmwareguard
-      POSTGRES_PASSWORD: firmwareguard
-      POSTGRES_DB: firmwareguard
+      POSTGRES_USER: ${POSTGRES_USER:-firmwareguard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-firmwareguard}
+      POSTGRES_DB: ${POSTGRES_DB:-firmwareguard}
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 1024M
+          cpus: "1.0"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U firmwareguard"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-firmwareguard} -d ${POSTGRES_DB:-firmwareguard}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -22,10 +29,18 @@ services:
   redis:
     image: redis:7-alpine
     container_name: firmwareguard-redis
+    restart: unless-stopped
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
       - redisdata:/data
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -42,39 +57,63 @@ services:
         DOCKER_GID: "${DOCKER_GID:-999}"
     image: firmwareguard-backend
     container_name: firmwareguard-backend-1
+    restart: unless-stopped
     ports:
       - "127.0.0.1:8000:8000"
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
-      DATABASE_URL: postgresql+asyncpg://firmwareguard:firmwareguard@postgres:5432/firmwareguard
-      REDIS_URL: redis://redis:6379/0
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-firmwareguard}:${POSTGRES_PASSWORD:-firmwareguard}@postgres:5432/${POSTGRES_DB:-firmwareguard}}
+      REDIS_URL: ${DOCKER_REDIS_URL:-redis://redis:6379/0}
       STORAGE_ROOT: /data/firmware
+      GHIDRA_PATH: /opt/ghidra
       GHIDRA_INSTALL_DIR: /opt/ghidra
       GHIDRA_SCRIPTS_PATH: /opt/ghidra_scripts
-      EMULATION_IMAGE: firmwareguard-emulation
-      EMULATION_NETWORK: firmwareguard_emulation_net
-      FUZZING_IMAGE: firmwareguard-fuzzing
-      UART_BRIDGE_HOST: host.docker.internal
-      UART_BRIDGE_PORT: "9999"
-      FLASH_BRIDGE_HOST: host.docker.internal
-      FLASH_BRIDGE_PORT: "9998"
+      EMULATION_IMAGE: ${EMULATION_IMAGE:-firmwareguard-emulation}
+      EMULATION_NETWORK: ${EMULATION_NETWORK:-firmwareguard_emulation_net}
+      FUZZING_IMAGE: ${FUZZING_IMAGE:-firmwareguard-fuzzing}
+      UART_BRIDGE_HOST: ${UART_BRIDGE_HOST:-host.docker.internal}
+      UART_BRIDGE_PORT: "${UART_BRIDGE_PORT:-9999}"
+      FLASH_BRIDGE_HOST: ${FLASH_BRIDGE_HOST:-host.docker.internal}
+      FLASH_BRIDGE_PORT: "${FLASH_BRIDGE_PORT:-9998}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - firmware_data:/data/firmware
       - ./ghidra/scripts:/opt/ghidra_scripts:ro
       - ./emulation/kernels:/opt/kernels:rw
+      # Note: Direct Docker socket access is required to launch isolated QEMU/AFL++
+      # containers. On Linux, set DOCKER_GID=$(stat -c '%g' /var/run/docker.sock) in
+      # .env instead of 0. On Windows Docker Desktop WSL2, /var/run/docker.sock is
+      # root:root (GID 0), so DOCKER_GID defaults to 0 here. For stricter isolation
+      # in shared environments, place tecnativa/docker-socket-proxy in front of the socket.
       - /var/run/docker.sock:/var/run/docker.sock
     group_add:
-      - "0"
+      - "${DOCKER_GID:-0}"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 4096M
+          cpus: "4.0"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8000/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 25s
+      retries: 5
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
 
+  # Image-only build definitions: dynamically launched by Docker SDK per session.
+  # Build with: docker compose --profile images build
   emulation:
+    profiles: ["images"]
     build:
       context: ./emulation
       dockerfile: Dockerfile
@@ -83,7 +122,6 @@ services:
       - firmware_data:/data/firmware:ro
       - ./emulation/kernels:/opt/kernels:ro
     networks:
-      - default
       - emulation_net
     deploy:
       resources:
@@ -92,6 +130,7 @@ services:
           cpus: "1.0"
 
   fuzzing:
+    profiles: ["images"]
     build:
       context: ./fuzzing
       dockerfile: Dockerfile
@@ -99,7 +138,7 @@ services:
     volumes:
       - firmware_data:/data/firmware:ro
     networks:
-      - default
+      - emulation_net
     deploy:
       resources:
         limits:
@@ -112,10 +151,27 @@ services:
       dockerfile: Dockerfile
     image: firmwareguard-frontend
     container_name: firmwareguard-frontend
+    restart: unless-stopped
+    # Set FRONTEND_BIND=127.0.0.1 in .env for strictly localhost-only access.
+    # When keeping 0.0.0.0 for LAN / Tailscale (100.64.0.0/10) access, set AUTH_PASSWORD in .env!
     ports:
-      - "3000:3000"
+      - "${FRONTEND_BIND:-0.0.0.0}:3000:3000"
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.5"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
 
 volumes:
   pgdata:

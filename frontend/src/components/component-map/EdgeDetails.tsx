@@ -20,19 +20,23 @@ const edgeTypeLabels: Record<ComponentEdgeType, string> = {
 
 export default function EdgeDetails({ edgeType, details, source, target, position, onClose }: EdgeDetailsProps) {
   const functions = (details.functions as string[] | undefined) ?? []
+  const left = Math.min(position.x, Math.max(8, window.innerWidth - 304))
+  const top = Math.min(position.y, Math.max(8, window.innerHeight - 272))
 
   return (
     <div
       className="fixed z-50 max-h-64 w-72 overflow-auto rounded-lg border border-border bg-popover p-3 shadow-lg"
-      style={{ left: position.x, top: position.y }}
+      style={{ left, top }}
     >
       <div className="mb-2 flex items-center justify-between">
         <span className="text-xs font-semibold text-foreground">
           {edgeTypeLabels[edgeType] ?? edgeType}
         </span>
         <button
+          type="button"
           onClick={onClose}
-          className="text-xs text-muted-foreground hover:text-foreground"
+          aria-label="Close edge details"
+          className="text-xs text-muted-foreground hover:text-foreground cursor-pointer"
         >
           x
         </button>

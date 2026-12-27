@@ -5,8 +5,31 @@ the host-side firmwareguard-uart-bridge, sending commands, reading output,
 U-Boot interaction, and transcript retrieval.
 """
 
+import asyncio
+import re
+
 from app.ai.tool_registry import ToolContext, ToolRegistry
 from app.services.uart_service import UARTService
+
+_SERIAL_DEVICE_RE = re.compile(
+    r"^(/dev/(tty(USB|ACM|S|AMA|O|MXC)\d+|cu\.[^\s/]+)|COM\d{1,3})$"
+)
+
+
+def _validate_device_path(device_path: str) -> str | None:
+    """Validate serial device path against strict allowlist. Returns error or None."""
+    cleaned = device_path.strip()
+    if not cleaned:
+        return "Error: device_path is required."
+    if ".." in cleaned or "\x00" in cleaned:
+        return "Error: invalid device_path."
+    if not _SERIAL_DEVICE_RE.match(cleaned):
+        return (
+            f"Error: invalid serial device_path '{cleaned}'. "
+            "Expected a serial device like /dev/ttyUSB0, /dev/ttyACM0, "
+            "/dev/ttyS0, /dev/cu.usbserial-*, or COM3."
+        )
+    return None
 
 
 def register_uart_tools(registry: ToolRegistry) -> None:
@@ -21,35 +44,42 @@ def register_uart_tools(registry: ToolRegistry) -> None:
             "(NOT inside Docker). The bridge is a TCP server that proxies serial I/O. "
             "The device_path and baudrate are specified HERE (not on the bridge command line).\n\n"
             "Setup workflow:\n"
-            "1. User starts the bridge on their host: python3 scripts/firmwareguard-uart-bridge.py --bind 0.0.0.0 --port 9999\n"
-            "2. The bridge listens on TCP 9999 and waits for connection commands\n"
-            "3. You call uart_connect with the device_path (e.g. /dev/ttyUSB0) and baudrate\n"
-            "4. The backend container connects to the bridge via host.docker.internal:9999\n\n"
+            "1. Set UART_BRIDGE_TOKEN in .env (auto-loaded by the bridge, or pass --token)\n"
+            "2. User starts the bridge bound to localhost (Windows/macOS Docker Desktop) or the "
+            "docker0 interface IP (Linux) rather than 0.0.0.0:\n"
+            "   python3 scripts/firmwareguard-uart-bridge.py --bind 127.0.0.1 --port 9999\n"
+            "3. The bridge listens on TCP 9999 and waits for authenticated connection commands\n"
+            "4. You call uart_connect with the device_path (e.g. /dev/ttyUSB0) and baudrate\n"
+            "5. The backend container connects to the bridge via host.docker.internal:9999\n\n"
             "Troubleshooting 'Bridge unreachable' errors:\n"
             "- Verify the bridge is running on the host (user should see 'UART bridge listening on ...')\n"
             "- Check UART_BRIDGE_HOST in .env is set to 'host.docker.internal' (NOT 'localhost')\n"
-            "- An iptables rule may be needed to allow Docker→host traffic:\n"
+            "- Verify UART_BRIDGE_TOKEN matches between .env and the bridge\n"
+            "- On Linux, an iptables rule restricted to docker0 may be needed to allow Docker→host traffic:\n"
             "  sudo iptables -I INPUT -i docker0 -p tcp --dport 9999 -j ACCEPT\n"
             "- After changing .env, the backend container must be restarted:\n"
             "  docker compose restart backend\n"
             "- After restarting the backend, the MCP connection must be re-established\n\n"
             "Common baud rates: 115200 (most common), 9600, 57600, 38400.\n"
-            "Common devices: /dev/ttyUSB0, /dev/ttyACM0, /dev/tty.usbserial-*"
+            "Common devices: /dev/ttyUSB0, /dev/ttyACM0, /dev/cu.usbserial-*, COM3"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "device_path": {
                     "type": "string",
-                    "description": "Serial device path (e.g., /dev/ttyUSB0)",
+                    "description": "Serial device path (e.g., /dev/ttyUSB0, /dev/cu.usbserial-*, COM3)",
                 },
                 "baudrate": {
                     "type": "integer",
-                    "description": "Baud rate (default: 115200)",
+                    "minimum": 300,
+                    "maximum": 4000000,
+                    "description": "Baud rate (300-4000000, default: 115200)",
                     "default": 115200,
                 },
                 "data_bits": {
                     "type": "integer",
+                    "enum": [5, 6, 7, 8],
                     "description": "Data bits: 5, 6, 7, or 8 (default: 8)",
                     "default": 8,
                 },
@@ -75,10 +105,11 @@ def register_uart_tools(registry: ToolRegistry) -> None:
         name="uart_send_command",
         description=(
             "Send a command to the device's UART console and wait for the shell prompt. "
-            "Returns the command output. The prompt parameter controls when to stop "
-            "reading — set it to match your device's shell prompt (e.g., '# ' for root, "
-            "'$ ' for user, '=> ' for U-Boot). If the prompt starts and ends with '/', "
-            "it is treated as a regex pattern.\n\n"
+            "Returns the command output. Pass an empty string '' to send a bare Enter "
+            "(useful for waking a console or activating BusyBox askfirst prompts). "
+            "The prompt parameter controls when to stop reading — set it to match your "
+            "device's shell prompt (e.g., '# ' for root, '$ ' for user, '=> ' for U-Boot). "
+            "If the prompt starts and ends with '/', it is treated as a regex pattern.\n\n"
             "Tips:\n"
             "- Use short timeout for quick commands, longer for slow operations\n"
             "- If output is truncated, the command may still be running\n"
@@ -89,11 +120,13 @@ def register_uart_tools(registry: ToolRegistry) -> None:
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The command to send (newline is appended automatically)",
+                    "description": "The command to send (newline is appended automatically; '' sends bare Enter)",
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Max seconds to wait for prompt (default: 30)",
+                    "minimum": 1,
+                    "maximum": 300,
+                    "description": "Max seconds to wait for prompt (1-300, default: 30)",
                     "default": 30,
                 },
                 "prompt": {
@@ -126,7 +159,9 @@ def register_uart_tools(registry: ToolRegistry) -> None:
             "properties": {
                 "timeout": {
                     "type": "integer",
-                    "description": "Max seconds to wait for data (default: 2)",
+                    "minimum": 1,
+                    "maximum": 120,
+                    "description": "Max seconds to wait for data (1-120, default: 2)",
                     "default": 2,
                 },
             },
@@ -221,7 +256,9 @@ def register_uart_tools(registry: ToolRegistry) -> None:
             "properties": {
                 "tail_lines": {
                     "type": "integer",
-                    "description": "Number of recent transcript entries to return (default: 100)",
+                    "minimum": 1,
+                    "maximum": 1000,
+                    "description": "Number of recent transcript entries to return (1-1000, default: 100)",
                     "default": 100,
                 },
             },
@@ -237,9 +274,26 @@ def register_uart_tools(registry: ToolRegistry) -> None:
 
 async def _handle_uart_connect(input: dict, context: ToolContext) -> str:
     """Connect to a UART serial device."""
-    device_path = input.get("device_path", "")
-    if not device_path:
-        return "Error: device_path is required."
+    device_path = (input.get("device_path") or "").strip()
+    err = _validate_device_path(device_path)
+    if err:
+        return err
+
+    baudrate = int(input.get("baudrate", 115200))
+    if not (300 <= baudrate <= 4_000_000):
+        return "Error: baudrate must be between 300 and 4000000."
+
+    data_bits = int(input.get("data_bits", 8))
+    if data_bits not in (5, 6, 7, 8):
+        return "Error: data_bits must be one of 5, 6, 7, 8."
+
+    parity = input.get("parity", "N")
+    if parity not in ("N", "E", "O"):
+        return "Error: parity must be one of 'N', 'E', 'O'."
+
+    stop_bits = int(input.get("stop_bits", 1))
+    if stop_bits not in (1, 2):
+        return "Error: stop_bits must be 1 or 2."
 
     svc = UARTService(context.db)
     try:
@@ -247,12 +301,14 @@ async def _handle_uart_connect(input: dict, context: ToolContext) -> str:
             project_id=context.project_id,
             firmware_id=context.firmware_id,
             device_path=device_path,
-            baudrate=input.get("baudrate", 115200),
-            data_bits=input.get("data_bits", 8),
-            parity=input.get("parity", "N"),
-            stop_bits=input.get("stop_bits", 1),
+            baudrate=baudrate,
+            data_bits=data_bits,
+            parity=parity,
+            stop_bits=stop_bits,
         )
         await context.db.commit()
+    except asyncio.TimeoutError:
+        return "Error: Timed out connecting to UART bridge."
     except ConnectionError as exc:
         return f"Error: {exc}"
     except ValueError as exc:
@@ -275,18 +331,21 @@ async def _handle_uart_connect(input: dict, context: ToolContext) -> str:
 
 async def _handle_uart_send_command(input: dict, context: ToolContext) -> str:
     """Send a command and return output."""
-    command = input.get("command", "")
-    if not command:
+    if "command" not in input or input["command"] is None:
         return "Error: command is required."
+    command = str(input["command"])
+    timeout = max(1, min(int(input.get("timeout", 30)), 300))
 
     svc = UARTService(context.db)
     try:
         result = await svc.send_command(
             project_id=context.project_id,
             command=command,
-            timeout=input.get("timeout", 30),
+            timeout=timeout,
             prompt=input.get("prompt", "# "),
         )
+    except asyncio.TimeoutError:
+        return f"Error: UART bridge request timed out after {timeout}s."
     except ConnectionError as exc:
         return f"Error: Bridge unreachable — {exc}"
     except ValueError as exc:
@@ -300,12 +359,15 @@ async def _handle_uart_send_command(input: dict, context: ToolContext) -> str:
 
 async def _handle_uart_read(input: dict, context: ToolContext) -> str:
     """Read receive buffer contents."""
+    timeout = max(1, min(int(input.get("timeout", 2)), 120))
     svc = UARTService(context.db)
     try:
         result = await svc.read_buffer(
             project_id=context.project_id,
-            timeout=input.get("timeout", 2),
+            timeout=timeout,
         )
+    except asyncio.TimeoutError:
+        return f"Error: UART bridge read timed out after {timeout}s."
     except ConnectionError as exc:
         return f"Error: Bridge unreachable — {exc}"
     except ValueError as exc:
@@ -323,6 +385,8 @@ async def _handle_uart_send_break(input: dict, context: ToolContext) -> str:
     svc = UARTService(context.db)
     try:
         await svc.send_break(project_id=context.project_id)
+    except asyncio.TimeoutError:
+        return "Error: UART bridge request timed out."
     except ConnectionError as exc:
         return f"Error: Bridge unreachable — {exc}"
     except ValueError as exc:
@@ -350,6 +414,8 @@ async def _handle_uart_send_raw(input: dict, context: ToolContext) -> str:
             data=data,
             hex_mode=hex_mode,
         )
+    except asyncio.TimeoutError:
+        return "Error: UART bridge request timed out."
     except ConnectionError as exc:
         return f"Error: Bridge unreachable — {exc}"
     except ValueError as exc:
@@ -365,6 +431,8 @@ async def _handle_uart_disconnect(input: dict, context: ToolContext) -> str:
     try:
         session = await svc.disconnect(project_id=context.project_id)
         await context.db.commit()
+    except asyncio.TimeoutError:
+        return "Error: UART bridge disconnect timed out."
     except ConnectionError as exc:
         return f"Error: {exc}"
     except ValueError as exc:
@@ -381,7 +449,10 @@ async def _handle_uart_disconnect(input: dict, context: ToolContext) -> str:
 async def _handle_uart_status(input: dict, context: ToolContext) -> str:
     """Check UART connection status."""
     svc = UARTService(context.db)
-    result = await svc.get_status(project_id=context.project_id)
+    try:
+        result = await svc.get_status(project_id=context.project_id)
+    except asyncio.TimeoutError:
+        return "Error: UART bridge status request timed out."
 
     connected = result.get("connected", False)
     lines = [f"UART Status: {'Connected' if connected else 'Not connected'}"]
@@ -407,12 +478,15 @@ async def _handle_uart_status(input: dict, context: ToolContext) -> str:
 
 async def _handle_uart_get_transcript(input: dict, context: ToolContext) -> str:
     """Get recent transcript entries."""
+    tail_lines = max(1, min(int(input.get("tail_lines", 100)), 1000))
     svc = UARTService(context.db)
     try:
         result = await svc.get_transcript(
             project_id=context.project_id,
-            tail_lines=input.get("tail_lines", 100),
+            tail_lines=tail_lines,
         )
+    except asyncio.TimeoutError:
+        return "Error: UART bridge transcript request timed out."
     except ConnectionError as exc:
         return f"Error: Bridge unreachable — {exc}"
     except ValueError as exc:

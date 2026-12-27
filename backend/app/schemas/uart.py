@@ -1,15 +1,41 @@
+import re
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+SERIAL_DEVICE_RE = re.compile(
+    r"^(?:"
+    r"/dev/(?:tty(?:USB|ACM|S|AMA|O|THS|MXC)\d+|pts/\d+|(?:cu|tty)\.[A-Za-z0-9._-]+|serial/by-(?:id|path)/[A-Za-z0-9._:@+-]+)"
+    r"|(?:\\\\\.\\)?COM(?:[1-9]\d{0,2})"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def validate_serial_device_path(device_path: str) -> str:
+    cleaned = device_path.strip()
+    if not cleaned or ".." in cleaned or "\x00" in cleaned:
+        raise ValueError("Invalid serial device path")
+    if not SERIAL_DEVICE_RE.match(cleaned):
+        raise ValueError(
+            "Invalid serial device path (expected e.g. /dev/ttyUSB0, /dev/ttyACM0, "
+            "/dev/tty.usbserial-*, /dev/pts/N, COM3, or \\\\.\\COM10)"
+        )
+    return cleaned
 
 
 class UARTConnectRequest(BaseModel):
-    device_path: str = Field(..., description="Serial device path (e.g., /dev/ttyUSB0)")
+    device_path: str = Field(..., min_length=1, max_length=255, description="Serial device path (e.g., /dev/ttyUSB0 or COM3)")
     baudrate: int = Field(default=115200, ge=300, le=4000000)
     data_bits: int = Field(default=8, ge=5, le=8)
     parity: str = Field(default="N", pattern="^[NEO]$")
     stop_bits: int = Field(default=1, ge=1, le=2)
+
+    @field_validator("device_path")
+    @classmethod
+    def _validate_device_path(cls, value: str) -> str:
+        return validate_serial_device_path(value)
 
 
 class UARTSendCommandRequest(BaseModel):

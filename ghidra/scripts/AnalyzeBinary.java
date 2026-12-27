@@ -21,12 +21,8 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.address.AddressIterator;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.lang.Language;
-import ghidra.program.model.lang.Endian;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.symbol.*;
-import ghidra.program.model.mem.MemoryAccessException;
-import ghidra.program.model.pcode.PcodeOp;
-import ghidra.program.model.pcode.Varnode;
 
 import java.util.*;
 
@@ -36,76 +32,62 @@ public class AnalyzeBinary extends GhidraScript {
     private static final int MAX_INSTRUCTIONS_PER_FUNCTION = 500;
     private static final int MAX_XREFS_PER_FUNCTION = 100;
     private static final int MAX_DECOMPILED_FUNCTIONS = 200;
-    private static final int DECOMPILE_TIMEOUT = 120; // seconds per function
+    private static final int DECOMPILE_TIMEOUT_PER_FUNC = 30; // seconds per function
+    private static final long DEFAULT_DECOMPILE_BUDGET_MS = 180_000L; // total wall-clock cap
+
+    private static final Set<String> NON_MAIN_RUNTIME_FUNCS = new HashSet<>(Arrays.asList(
+        "__libc_start_main", "__libc_csu_init", "__libc_csu_fini",
+        "_start", "_init", "_fini", "__do_global_dtors_aux",
+        "frame_dummy", "register_tm_clones", "deregister_tm_clones",
+        "__uClibc_main", "_ftext", "__start"
+    ));
 
     @Override
     public void run() throws Exception {
         println("===ANALYSIS_START===");
 
+        FunctionManager funcManager = currentProgram.getFunctionManager();
+
+        // 1. Detect main across ALL functions BEFORE truncating to MAX_FUNCTIONS
+        MainDetectionResult mainResult = detectMain(funcManager);
+
+        // 2. Collect functions (sorted by size desc, capped, always including detected main)
+        List<Function> allFunctions = collectFunctions(funcManager, mainResult.func);
+
+        // Build unique JSON keys for functions (largest keeps bare name; duplicates get @addr)
+        Map<Function, String> funcKeyMap = buildUniqueFunctionKeys(allFunctions);
+
         StringBuilder json = new StringBuilder();
         json.append("{");
-
-        // 1. Binary info
-        json.append("\"binary_info\":");
-        json.append(buildBinaryInfo());
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 2. Collect functions (sorted by size desc, capped)
-        FunctionManager funcManager = currentProgram.getFunctionManager();
-        List<Function> allFunctions = collectFunctions(funcManager);
-
-        // 3. Main detection
-        json.append("\"main_detection\":");
-        json.append(buildMainDetection(funcManager, allFunctions));
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 4. Functions list
-        json.append("\"functions\":");
-        json.append(buildFunctionsList(allFunctions));
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 5. Imports
-        json.append("\"imports\":");
-        json.append(buildImports());
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 6. Exports
-        json.append("\"exports\":");
-        json.append(buildExports());
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 7. Xrefs (per function)
-        json.append("\"xrefs\":");
-        json.append(buildXrefs(allFunctions));
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 8. Disassembly (per function)
-        json.append("\"disassembly\":");
-        json.append(buildDisassembly(allFunctions));
-        json.append(",");
-
-        if (monitor.isCancelled()) { println("===ANALYSIS_END==="); return; }
-
-        // 9. Decompilation (top N functions by size)
-        json.append("\"decompilation\":");
-        json.append(buildDecompilation(allFunctions));
-
+        json.append("\"binary_info\":").append(buildBinaryInfo()).append(",");
+        json.append("\"main_detection\":").append(mainResult.json).append(",");
+        json.append("\"functions\":").append(buildFunctionsList(allFunctions)).append(",");
+        json.append("\"imports\":").append(buildImports()).append(",");
+        json.append("\"exports\":").append(buildExports()).append(",");
+        json.append("\"xrefs\":").append(buildXrefs(allFunctions, funcKeyMap)).append(",");
+        json.append("\"disassembly\":").append(buildDisassembly(allFunctions, funcKeyMap)).append(",");
+        json.append("\"decompilation\":").append(buildDecompilation(allFunctions, funcKeyMap));
         json.append("}");
 
         println(json.toString());
         println("===ANALYSIS_END===");
+    }
+
+    private Map<Function, String> buildUniqueFunctionKeys(List<Function> functions) {
+        Map<Function, String> keys = new LinkedHashMap<>();
+        Set<String> used = new HashSet<>();
+        for (Function f : functions) {
+            String base = f.getName();
+            if (!used.contains(base)) {
+                used.add(base);
+                keys.put(f, base);
+            } else {
+                String disambig = base + "@" + f.getEntryPoint().toString();
+                used.add(disambig);
+                keys.put(f, disambig);
+            }
+        }
+        return keys;
     }
 
     // -----------------------------------------------------------------------
@@ -120,10 +102,10 @@ public class AnalyzeBinary extends GhidraScript {
         sb.append("\"endian\":").append(jsonStr(lang.isBigEndian() ? "big" : "little")).append(",");
         sb.append("\"bits\":").append(lang.getDefaultSpace().getSize()).append(",");
         sb.append("\"format\":").append(jsonStr(currentProgram.getExecutableFormat())).append(",");
+
+        AddressIterator epIter = currentProgram.getSymbolTable().getExternalEntryPointIterator();
         sb.append("\"entry_point\":").append(jsonStr(
-            currentProgram.getSymbolTable().getExternalEntryPointIterator().hasNext()
-                ? currentProgram.getSymbolTable().getExternalEntryPointIterator().next().toString()
-                : "unknown"
+            epIter.hasNext() ? epIter.next().toString() : "unknown"
         )).append(",");
 
         // Linked libraries from external manager
@@ -152,7 +134,7 @@ public class AnalyzeBinary extends GhidraScript {
     // Function collection
     // -----------------------------------------------------------------------
 
-    private List<Function> collectFunctions(FunctionManager funcManager) {
+    private List<Function> collectFunctions(FunctionManager funcManager, Function mainFunc) {
         List<Function> funcs = new ArrayList<>();
         FunctionIterator iter = funcManager.getFunctions(true);
         while (iter.hasNext()) {
@@ -165,9 +147,13 @@ public class AnalyzeBinary extends GhidraScript {
             a.getBody().getNumAddresses()
         ));
 
-        // Cap at MAX_FUNCTIONS
+        // Cap at MAX_FUNCTIONS while preserving detected main
         if (funcs.size() > MAX_FUNCTIONS) {
-            funcs = new ArrayList<>(funcs.subList(0, MAX_FUNCTIONS));
+            List<Function> capped = new ArrayList<>(funcs.subList(0, MAX_FUNCTIONS));
+            if (mainFunc != null && !capped.contains(mainFunc)) {
+                capped.set(capped.size() - 1, mainFunc);
+            }
+            return capped;
         }
         return funcs;
     }
@@ -176,84 +162,117 @@ public class AnalyzeBinary extends GhidraScript {
     // Main detection
     // -----------------------------------------------------------------------
 
-    private String buildMainDetection(FunctionManager funcManager, List<Function> allFunctions) {
-        // Strategy 1: Check if a function named "main" already exists
-        for (Function f : allFunctions) {
+    private static class MainDetectionResult {
+        final Function func;
+        final String json;
+
+        MainDetectionResult(Function func, String json) {
+            this.func = func;
+            this.json = json;
+        }
+    }
+
+    private MainDetectionResult detectMain(FunctionManager funcManager) {
+        // Strategy 1: Scan ALL functions for an existing non-thunk "main"
+        FunctionIterator allIter = funcManager.getFunctions(true);
+        while (allIter.hasNext()) {
+            Function f = allIter.next();
             if (f.getName().equals("main") && !f.isThunk()) {
-                return "{\"found\":true,\"address\":" + jsonStr(f.getEntryPoint().toString())
-                    + ",\"method\":\"symbol_name\"}";
+                return new MainDetectionResult(
+                    f,
+                    "{\"found\":true,\"address\":" + jsonStr(f.getEntryPoint().toString())
+                        + ",\"method\":\"symbol_name\"}"
+                );
             }
         }
 
-        // Strategy 2: Find __libc_start_main calls, extract first argument as main address
+        // Strategy 2: Find __libc_start_main / __uClibc_main calls and extract first arg
         try {
             SymbolTable symbolTable = currentProgram.getSymbolTable();
-            for (Symbol sym : symbolTable.getSymbols("__libc_start_main")) {
-                // Find references to __libc_start_main
-                for (Reference ref : getReferencesTo(sym.getAddress())) {
-                    Address callAddr = ref.getFromAddress();
-                    Function callerFunc = funcManager.getFunctionContaining(callAddr);
-                    if (callerFunc == null) continue;
+            for (String startSymName : new String[]{"__libc_start_main", "__uClibc_main"}) {
+                for (Symbol sym : symbolTable.getSymbols(startSymName)) {
+                    for (Reference ref : getReferencesTo(sym.getAddress())) {
+                        Address callAddr = ref.getFromAddress();
+                        Function callerFunc = funcManager.getFunctionContaining(callAddr);
+                        if (callerFunc == null) continue;
 
-                    // Walk backwards from the call site looking for the first argument setup
-                    // In many architectures, the first argument is set up just before the call
-                    Instruction insn = currentProgram.getListing().getInstructionAt(callAddr);
-                    if (insn == null) continue;
+                        Instruction insn = currentProgram.getListing().getInstructionAt(callAddr);
+                        if (insn == null) continue;
 
-                    // Check up to 10 instructions before the call for address loading
-                    Instruction prev = insn;
-                    for (int i = 0; i < 10 && prev != null; i++) {
-                        prev = prev.getPrevious();
-                        if (prev == null) break;
+                        // Collect candidate function references within 12 instructions before the call.
+                        // Prefer an instruction that writes the first-arg register (a0/r0/x0/rdi),
+                        // otherwise pick the earliest (furthest back) non-runtime candidate rather
+                        // than the closest (which is usually __libc_csu_fini / init).
+                        Function firstArgMatch = null;
+                        Function earliestCandidate = null;
+                        Instruction prev = insn;
+                        for (int i = 0; i < 12 && prev != null; i++) {
+                            prev = prev.getPrevious();
+                            if (prev == null) break;
 
-                        // Look for references from this instruction that point to a function
-                        for (Reference prevRef : prev.getReferencesFrom()) {
-                            Address targetAddr = prevRef.getToAddress();
-                            Function targetFunc = funcManager.getFunctionAt(targetAddr);
-                            if (targetFunc != null && !targetFunc.isThunk()
-                                && !targetFunc.getName().equals("__libc_start_main")
-                                && !targetFunc.getEntryPoint().equals(callerFunc.getEntryPoint())) {
-                                // Found a candidate for main
-                                String mainAddr = targetFunc.getEntryPoint().toString();
-                                // Rename the function to "main" if it has an auto-generated name
-                                if (targetFunc.getName().startsWith("FUN_")) {
-                                    try {
-                                        targetFunc.setName("main", SourceType.ANALYSIS);
-                                    } catch (Exception e) {
-                                        // name conflict, don't rename
+                            String insnText = prev.toString().toLowerCase();
+                            boolean loadsArg0 = insnText.contains("rdi") || insnText.contains("a0")
+                                || insnText.contains("r0") || insnText.contains("x0");
+
+                            for (Reference prevRef : prev.getReferencesFrom()) {
+                                Address targetAddr = prevRef.getToAddress();
+                                Function targetFunc = funcManager.getFunctionAt(targetAddr);
+                                if (targetFunc != null && !targetFunc.isThunk()
+                                    && !NON_MAIN_RUNTIME_FUNCS.contains(targetFunc.getName())
+                                    && !targetFunc.getEntryPoint().equals(callerFunc.getEntryPoint())) {
+                                    earliestCandidate = targetFunc;
+                                    if (loadsArg0 && firstArgMatch == null) {
+                                        firstArgMatch = targetFunc;
                                     }
                                 }
-                                return "{\"found\":true,\"address\":" + jsonStr(mainAddr)
-                                    + ",\"original_name\":" + jsonStr(targetFunc.getName())
-                                    + ",\"method\":\"libc_start_main_arg\"}";
                             }
+                        }
+
+                        Function chosen = firstArgMatch != null ? firstArgMatch : earliestCandidate;
+                        if (chosen != null) {
+                            String mainAddr = chosen.getEntryPoint().toString();
+                            // Capture original name BEFORE renaming to "main"
+                            String originalName = chosen.getName();
+                            if (originalName.startsWith("FUN_")) {
+                                try {
+                                    chosen.setName("main", SourceType.ANALYSIS);
+                                } catch (Exception e) {
+                                    // name conflict, keep existing name
+                                }
+                            }
+                            return new MainDetectionResult(
+                                chosen,
+                                "{\"found\":true,\"address\":" + jsonStr(mainAddr)
+                                    + ",\"original_name\":" + jsonStr(originalName)
+                                    + ",\"method\":\"libc_start_main_arg\"}"
+                            );
                         }
                     }
                 }
             }
         } catch (Exception e) {
-            // Heuristic failed, that's ok
+            // Heuristic failed
         }
 
-        // Strategy 3: Look for entry point function and check if it references something main-like
+        // Strategy 3: Check external entry point
         try {
-            Address entryPoint = null;
             AddressIterator entryIter = currentProgram.getSymbolTable().getExternalEntryPointIterator();
             if (entryIter.hasNext()) {
-                entryPoint = entryIter.next();
-            }
-            if (entryPoint != null) {
+                Address entryPoint = entryIter.next();
                 Function entryFunc = funcManager.getFunctionAt(entryPoint);
                 if (entryFunc != null && entryFunc.getName().equals("main")) {
-                    return "{\"found\":true,\"address\":" + jsonStr(entryPoint.toString())
-                        + ",\"method\":\"entry_point\"}";
+                    return new MainDetectionResult(
+                        entryFunc,
+                        "{\"found\":true,\"address\":" + jsonStr(entryPoint.toString())
+                            + ",\"method\":\"entry_point\"}"
+                    );
                 }
             }
         } catch (Exception e) {
             // ignore
         }
 
-        return "{\"found\":false}";
+        return new MainDetectionResult(null, "{\"found\":false}");
     }
 
     // -----------------------------------------------------------------------
@@ -294,7 +313,6 @@ public class AnalyzeBinary extends GhidraScript {
             ExternalManager extManager = currentProgram.getExternalManager();
             for (String libName : extManager.getExternalLibraryNames()) {
                 if (libName.equals("<EXTERNAL>")) {
-                    // These are unresolved externals — still include them with null lib
                     Iterator<ExternalLocation> extIter = extManager.getExternalLocations(libName);
                     while (extIter.hasNext()) {
                         ExternalLocation extLoc = extIter.next();
@@ -360,7 +378,7 @@ public class AnalyzeBinary extends GhidraScript {
     // Xrefs
     // -----------------------------------------------------------------------
 
-    private String buildXrefs(List<Function> functions) {
+    private String buildXrefs(List<Function> functions, Map<Function, String> funcKeyMap) {
         StringBuilder sb = new StringBuilder();
         sb.append("{");
         boolean first = true;
@@ -371,7 +389,7 @@ public class AnalyzeBinary extends GhidraScript {
             if (monitor.isCancelled()) break;
 
             if (!first) sb.append(",");
-            sb.append(jsonStr(f.getName())).append(":{");
+            sb.append(jsonStr(funcKeyMap.get(f))).append(":{");
 
             // Xrefs TO this function
             sb.append("\"to\":[");
@@ -384,7 +402,6 @@ public class AnalyzeBinary extends GhidraScript {
                 sb.append("{");
                 sb.append("\"from\":").append(jsonStr(ref.getFromAddress().toString())).append(",");
                 sb.append("\"type\":").append(jsonStr(ref.getReferenceType().getName()));
-                // Try to find the containing function name
                 Function caller = funcManager.getFunctionContaining(ref.getFromAddress());
                 if (caller != null) {
                     sb.append(",\"from_func\":").append(jsonStr(caller.getName()));
@@ -414,7 +431,6 @@ public class AnalyzeBinary extends GhidraScript {
                     if (seenFrom.contains(key)) continue;
                     seenFrom.add(key);
 
-                    // Only include references to known functions or external symbols
                     Function targetFunc = funcManager.getFunctionAt(toAddr);
                     if (targetFunc == null) {
                         Symbol sym = currentProgram.getSymbolTable().getPrimarySymbol(toAddr);
@@ -423,6 +439,7 @@ public class AnalyzeBinary extends GhidraScript {
 
                     if (!firstFrom) sb.append(",");
                     sb.append("{");
+                    sb.append("\"from\":").append(jsonStr(addr.toString())).append(",");
                     sb.append("\"to\":").append(jsonStr(toAddr.toString())).append(",");
                     sb.append("\"type\":").append(jsonStr(ref.getReferenceType().getName()));
                     if (targetFunc != null) {
@@ -447,7 +464,7 @@ public class AnalyzeBinary extends GhidraScript {
     // Disassembly
     // -----------------------------------------------------------------------
 
-    private String buildDisassembly(List<Function> functions) {
+    private String buildDisassembly(List<Function> functions, Map<Function, String> funcKeyMap) {
         StringBuilder sb = new StringBuilder();
         sb.append("{");
         boolean first = true;
@@ -472,7 +489,7 @@ public class AnalyzeBinary extends GhidraScript {
                 disasm.append("... (truncated at " + MAX_INSTRUCTIONS_PER_FUNCTION + " instructions)\n");
             }
 
-            sb.append(jsonStr(f.getName())).append(":").append(jsonStr(disasm.toString()));
+            sb.append(jsonStr(funcKeyMap.get(f))).append(":").append(jsonStr(disasm.toString()));
             first = false;
         }
 
@@ -481,10 +498,23 @@ public class AnalyzeBinary extends GhidraScript {
     }
 
     // -----------------------------------------------------------------------
-    // Decompilation
+    // Decompilation (bounded by total wall-clock budget)
     // -----------------------------------------------------------------------
 
-    private String buildDecompilation(List<Function> functions) {
+    private long getDecompileBudgetMs() {
+        String envBudget = System.getenv("FIRMWAREGUARD_DECOMPILE_BUDGET_SEC");
+        if (envBudget != null && !envBudget.isEmpty()) {
+            try {
+                long sec = Long.parseLong(envBudget.trim());
+                if (sec >= 10) return sec * 1000L;
+            } catch (NumberFormatException ignored) {
+                // fall back to default
+            }
+        }
+        return DEFAULT_DECOMPILE_BUDGET_MS;
+    }
+
+    private String buildDecompilation(List<Function> functions, Map<Function, String> funcKeyMap) {
         StringBuilder sb = new StringBuilder();
         sb.append("{");
 
@@ -497,6 +527,8 @@ public class AnalyzeBinary extends GhidraScript {
             return sb.toString();
         }
 
+        long deadlineMs = System.currentTimeMillis() + getDecompileBudgetMs();
+
         try {
             boolean first = true;
             int decompCount = 0;
@@ -505,18 +537,24 @@ public class AnalyzeBinary extends GhidraScript {
                 if (monitor.isCancelled()) break;
                 if (decompCount >= MAX_DECOMPILED_FUNCTIONS) break;
 
+                long remainingMs = deadlineMs - System.currentTimeMillis();
+                if (remainingMs <= 1000L) {
+                    break;
+                }
+
                 // Skip thunks and tiny functions
                 if (f.isThunk() || f.getBody().getNumAddresses() < 4) {
                     continue;
                 }
 
-                DecompileResults results = decompiler.decompileFunction(f, DECOMPILE_TIMEOUT, monitor);
+                int timeoutSec = (int) Math.min(DECOMPILE_TIMEOUT_PER_FUNC, Math.max(2L, remainingMs / 1000L));
+                DecompileResults results = decompiler.decompileFunction(f, timeoutSec, monitor);
 
                 if (results.getDecompiledFunction() != null) {
                     String code = results.getDecompiledFunction().getC();
                     if (code != null && !code.isEmpty()) {
                         if (!first) sb.append(",");
-                        sb.append(jsonStr(f.getName())).append(":").append(jsonStr(code));
+                        sb.append(jsonStr(funcKeyMap.get(f))).append(":").append(jsonStr(code));
                         first = false;
                         decompCount++;
                     }

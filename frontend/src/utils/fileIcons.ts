@@ -135,7 +135,8 @@ export function getMonacoLanguage(name: string, content?: string): string {
 
   // Fallback: detect language from shebang line
   if (content) {
-    const firstLine = content.slice(0, content.indexOf('\n')).trimEnd()
+    const nl = content.indexOf('\n')
+    const firstLine = (nl === -1 ? content : content.slice(0, nl)).trimEnd()
     for (const [pattern, lang] of shebangs) {
       if (pattern.test(firstLine)) return lang
     }

@@ -31,6 +31,16 @@ from app.workers.unpack import detect_kernel, unpack_firmware
 
 logger = logging.getLogger(__name__)
 
+# Strong references to in-flight background unpack tasks so GC cannot cancel them
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_background_task(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
 router = APIRouter(prefix="/api/v1/projects/{project_id}/firmware", tags=["firmware"])
 
 
@@ -47,6 +57,8 @@ async def upload_firmware(
 ):
     try:
         firmware = await service.upload(project_id, file, version_label=version_label)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc))
     except UploadSizeLimitError as exc:
         raise HTTPException(413, str(exc))
     return firmware
@@ -93,7 +105,6 @@ async def update_firmware(
 async def delete_firmware(
     project_id: uuid.UUID,
     firmware_id: uuid.UUID,
-    db: AsyncSession = Depends(get_db),
     service: FirmwareService = Depends(get_firmware_service),
 ):
     firmware = await service.get_by_id(firmware_id)
@@ -109,8 +120,10 @@ async def unpack(
     db: AsyncSession = Depends(get_db),
     service: FirmwareService = Depends(get_firmware_service),
 ):
-    # Get project and firmware
-    proj_result = await db.execute(select(Project).where(Project.id == project_id))
+    # Acquire row lock on project to serialize concurrent unpack requests
+    proj_result = await db.execute(
+        select(Project).where(Project.id == project_id).with_for_update()
+    )
     project = proj_result.scalar_one_or_none()
     if not project:
         raise HTTPException(404, "Project not found")
@@ -125,12 +138,14 @@ async def unpack(
     if project.status == "unpacking":
         raise HTTPException(409, "Firmware is already being unpacked")
 
-    # Update status to unpacking
-    project.status = "unpacking"
-    await db.flush()
+    if not firmware.storage_path or not os.path.isfile(firmware.storage_path):
+        raise HTTPException(400, "Firmware file not available on disk")
 
-    # Launch background task (uses its own DB session)
-    asyncio.create_task(
+    # Commit 'unpacking' status BEFORE launching background task so separate DB session sees it
+    project.status = "unpacking"
+    await db.commit()
+
+    _spawn_background_task(
         _run_unpack_background(project_id, firmware_id, firmware.storage_path)
     )
 
@@ -215,7 +230,9 @@ async def redetect_kernel(
         raise HTTPException(400, "Firmware has not been unpacked yet")
 
     extraction_dir = os.path.dirname(firmware.extracted_path)
-    firmware.kernel_path = detect_kernel(extraction_dir, firmware.extracted_path)
+    firmware.kernel_path = await asyncio.to_thread(
+        detect_kernel, extraction_dir, firmware.extracted_path
+    )
     await db.flush()
 
     return firmware
@@ -232,13 +249,19 @@ async def get_firmware_metadata(
     firmware = await service.get_by_id(firmware_id)
     if not firmware or firmware.project_id != project_id:
         raise HTTPException(404, "Firmware not found")
-    if not firmware.storage_path:
-        raise HTTPException(400, "Firmware file not available")
+    if not firmware.storage_path or not os.path.isfile(firmware.storage_path):
+        raise HTTPException(400, "Firmware file not available on disk")
 
     metadata_service = FirmwareMetadataService()
-    metadata = await metadata_service.scan_firmware_image(
-        firmware.storage_path, firmware.id, db,
-    )
+    try:
+        metadata = await metadata_service.scan_firmware_image(
+            firmware.storage_path,
+            firmware.id,
+            db,
+            firmware_sha256=firmware.sha256 or "",
+        )
+    except FileNotFoundError:
+        raise HTTPException(400, "Firmware file not available on disk")
     return metadata
 
 
@@ -283,7 +306,9 @@ async def decrypt_firmware(
     service: FirmwareService = Depends(get_firmware_service),
 ):
     """Decrypt a firmware image using a known vendor decryptor or custom key/IV, optionally unpacking it."""
-    proj_result = await db.execute(select(Project).where(Project.id == project_id))
+    proj_result = await db.execute(
+        select(Project).where(Project.id == project_id).with_for_update()
+    )
     project = proj_result.scalar_one_or_none()
     if not project:
         raise HTTPException(404, "Project not found")
@@ -326,9 +351,9 @@ async def decrypt_firmware(
         raise
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    except Exception as exc:
+    except Exception:
         logger.exception("Firmware decryption failed for %s", firmware_id)
-        raise HTTPException(500, f"Decryption failed: {exc}")
+        raise HTTPException(500, "Decryption failed")
 
     unpack_started = False
     if body.auto_unpack:
@@ -336,8 +361,8 @@ async def decrypt_firmware(
         firmware.extraction_dir = None
         firmware.unpack_log = f"[firmwareguard] {dec_res.message}\nStarting binwalk extraction...\n"
         project.status = "unpacking"
-        await db.flush()
-        asyncio.create_task(
+        await db.commit()
+        _spawn_background_task(
             _run_unpack_background(
                 project_id, firmware_id, dec_res.output_path, output_base=output_base
             )

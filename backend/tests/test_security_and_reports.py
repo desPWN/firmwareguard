@@ -55,13 +55,16 @@ def test_host_terminal_disabled_by_default():
 @pytest.mark.asyncio
 async def test_firmware_upload_enforces_max_size_and_cleans_up():
     with tempfile.TemporaryDirectory() as tmpdir:
+        project_id = uuid.uuid4()
         db = AsyncMock()
+        db.execute = AsyncMock(
+            return_value=MagicMock(scalar_one_or_none=MagicMock(return_value=project_id))
+        )
         svc = FirmwareService(db)
         svc.settings = Settings(storage_root=tmpdir, max_upload_size_mb=1)
 
         # 1.2 MB payload exceeds 1 MB limit
         oversized = UploadFile(filename="too_big.bin", file=io.BytesIO(b"A" * (1200 * 1024)))
-        project_id = uuid.uuid4()
 
         with pytest.raises(UploadSizeLimitError):
             await svc.upload(project_id, oversized)
@@ -108,17 +111,17 @@ def test_reports_include_hardening_secrets_and_sbom_sections():
             "pie_percentage": 10.0,
             "full_relro_count": 2,
             "full_relro_percentage": 4.0,
-            "average_score": 28.5,
+            "average_score": 2.5,
         },
         "binaries": [
             {
                 "path": "/bin/httpd",
                 "binary_type": "executable",
-                "score": 0.0,
+                "score": 0.5,
                 "nx": False,
                 "canary": False,
                 "pie_status": "No PIE",
-                "relro": "none",
+                "relro": "partial",
             }
         ],
     }
@@ -131,17 +134,26 @@ def test_reports_include_hardening_secrets_and_sbom_sections():
             "total_accounts": 4,
             "cracked_accounts": 1,
             "empty_password_accounts": 1,
-            "total_router_credentials": 2,
-            "total_generic_secrets": 5,
+            "router_default_credentials": 2,
+            "high_entropy_secrets": 5,
         },
-        "shadow_accounts": [
+        "accounts": [
             {
                 "username": "root",
                 "shell": "/bin/sh",
-                "status": "cracked",
+                "status": "has_hash",
                 "cracked_password": "admin",
                 "source_file": "/etc/shadow",
-            }
+                "severity": "critical",
+            },
+            {
+                "username": "admin",
+                "shell": "/bin/ash",
+                "status": "empty",
+                "cracked_password": None,
+                "source_file": "/etc/shadow",
+                "severity": "critical",
+            },
         ],
     }
     sbom_summary = {
@@ -169,10 +181,13 @@ def test_reports_include_hardening_secrets_and_sbom_sections():
         sbom_summary=sbom_summary,
     )
     assert "## Binary Hardening Posture" in md
-    assert "28.5 / 100" in md
+    assert "2.5 / 5.0" in md
     assert "/bin/httpd" in md
     assert "## Secrets & Credentials Audit" in md
+    assert "| Router / Config Credentials | 2 |" in md
+    assert "| Generic High-Entropy Secrets | 5 |" in md
     assert "Cracked password" in md
+    assert "Empty password" in md
     assert "## SBOM & Known Vulnerabilities (CVEs)" in md
     assert "CVE-2023-1234" in md
 
@@ -185,7 +200,11 @@ def test_reports_include_hardening_secrets_and_sbom_sections():
         sbom_summary=sbom_summary,
     )
     assert "Binary Hardening Posture" in html
+    assert "2.5 / 5.0" in html
     assert "Secrets &amp; Credentials Audit" in html
+    assert "<td>Router / Config Credentials</td><td>2</td>" in html
+    assert "<td>Generic High-Entropy Secrets</td><td>5</td>" in html
+    assert "Empty password" in html
     assert "SBOM &amp; Known Vulnerabilities (CVEs)" in html
     assert "CVE-2023-1234" in html
 

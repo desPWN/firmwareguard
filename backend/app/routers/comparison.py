@@ -1,6 +1,7 @@
 """REST endpoints for firmware version comparison."""
 
 import asyncio
+import os
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -14,8 +15,9 @@ from app.schemas.comparison import (
     FirmwareDiffResponse,
 )
 from app.services.comparison_service import diff_binary, diff_filesystems
+from app.services.file_service import FileService
 from app.services.firmware_service import FirmwareService
-from app.utils.sandbox import validate_path
+from app.utils.sandbox import PathTraversalError
 
 router = APIRouter(
     prefix="/api/v1/projects/{project_id}/compare",
@@ -48,9 +50,8 @@ async def compare_firmware(
     fw_a = await _get_firmware(body.firmware_a_id, project_id, db)
     fw_b = await _get_firmware(body.firmware_b_id, project_id, db)
 
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(
-        None, diff_filesystems, fw_a.extracted_path, fw_b.extracted_path,
+    result = await asyncio.to_thread(
+        diff_filesystems, fw_a.extracted_path, fw_b.extracted_path
     )
 
     return FirmwareDiffResponse(
@@ -74,20 +75,28 @@ async def compare_binary(
     fw_a = await _get_firmware(body.firmware_a_id, project_id, db)
     fw_b = await _get_firmware(body.firmware_b_id, project_id, db)
 
-    # Validate the binary path exists in both firmware
+    # Resolve virtual /rootfs/ prefixes and validate containment cleanly (403 on traversal, 404 on missing)
     try:
-        path_a = validate_path(fw_a.extracted_path, body.binary_path)
-    except Exception:
-        raise HTTPException(404, f"Binary not found in firmware A: {body.binary_path}")
+        path_a = FileService(
+            fw_a.extracted_path, extraction_dir=fw_a.extraction_dir
+        )._resolve(body.binary_path)
+    except PathTraversalError:
+        raise HTTPException(403, "Path traversal detected")
 
     try:
-        path_b = validate_path(fw_b.extracted_path, body.binary_path)
-    except Exception:
+        path_b = FileService(
+            fw_b.extracted_path, extraction_dir=fw_b.extraction_dir
+        )._resolve(body.binary_path)
+    except PathTraversalError:
+        raise HTTPException(403, "Path traversal detected")
+
+    if not os.path.isfile(path_a):
+        raise HTTPException(404, f"Binary not found in firmware A: {body.binary_path}")
+    if not os.path.isfile(path_b):
         raise HTTPException(404, f"Binary not found in firmware B: {body.binary_path}")
 
-    loop = asyncio.get_event_loop()
-    result = await loop.run_in_executor(
-        None, diff_binary, path_a, path_b, body.binary_path,
+    result = await asyncio.to_thread(
+        diff_binary, path_a, path_b, body.binary_path
     )
 
     return BinaryDiffResponse(

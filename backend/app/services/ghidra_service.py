@@ -10,14 +10,18 @@ on functions not covered in the initial batch (top 200 by size).
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
+import re
+import signal
 import tempfile
 import uuid
+from dataclasses import dataclass, field
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -31,16 +35,22 @@ _END_MARKER = "===ANALYSIS_END==="
 _DECOMPILE_START = "===DECOMPILE_START==="
 _DECOMPILE_END = "===DECOMPILE_END==="
 
+_SCRIPT_NAME_RE = re.compile(r"^[A-Za-z0-9_]+\.java$")
+
 # Architecture mapping: Ghidra processor names → common short names
-_ARCH_MAP = {
-    "ARM": "arm",
-    "AARCH64": "aarch64",
-    "MIPS": "mips",
-    "x86": "x86",
-    "x86-64": "x86",
-    "PowerPC": "ppc",
-    "sparc": "sparc",
-}
+# Order matters: check more specific strings before prefixes (e.g. x86-64 before x86, aarch64 before arm)
+_ARCH_MAP: list[tuple[str, str]] = [
+    ("AARCH64", "aarch64"),
+    ("ARM64", "aarch64"),
+    ("ARM", "arm"),
+    ("MIPS", "mips"),
+    ("x86-64", "x86_64"),
+    ("x86_64", "x86_64"),
+    ("AMD64", "x86_64"),
+    ("x86", "x86"),
+    ("PowerPC", "ppc"),
+    ("sparc", "sparc"),
+]
 
 
 def _compute_sha256(file_path: str) -> str:
@@ -52,12 +62,54 @@ def _compute_sha256(file_path: str) -> str:
     return sha.hexdigest()
 
 
+def _detect_elf_stripped(file_path: str) -> bool:
+    """Return True if file_path is an ELF binary without a .symtab section."""
+    try:
+        from elftools.elf.elffile import ELFFile
+
+        with open(file_path, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                return False
+            f.seek(0)
+            elf = ELFFile(f)
+            return elf.get_section_by_name(".symtab") is None
+    except Exception:
+        return False
+
+
+def _detect_os(fmt: str) -> str:
+    """Infer target OS from Ghidra executable format string."""
+    low = (fmt or "").lower()
+    if "elf" in low:
+        return "linux"
+    if "portable executable" in low or low == "pe" or "pe " in low:
+        return "windows"
+    if "mach-o" in low or "macho" in low:
+        return "macos"
+    return "unknown"
+
+
 def _map_architecture(ghidra_arch: str) -> str:
     """Map Ghidra architecture string to common short name."""
-    for key, val in _ARCH_MAP.items():
-        if key.lower() in ghidra_arch.lower():
+    low = ghidra_arch.lower()
+    for key, val in _ARCH_MAP:
+        if key.lower() in low:
             return val
-    return ghidra_arch.lower()
+    return low
+
+
+def make_cache_operation_key(prefix: str, symbol: str, max_len: int = 95) -> str:
+    """Build a cache operation key guaranteed to fit inside AnalysisCache.operation.
+
+    Long mangled C++/Rust symbol names are truncated + SHA256-suffixed so they
+    never trigger PostgreSQL StringDataRightTruncationError even on 100-char columns.
+    """
+    raw = f"{prefix}:{symbol}"
+    if len(raw) <= max_len:
+        return raw
+    digest = hashlib.sha256(symbol.encode("utf-8", errors="replace")).hexdigest()[:16]
+    keep = max(8, max_len - len(prefix) - 2 - len(digest))
+    return f"{prefix}:{symbol[:keep]}:{digest}"
 
 
 def _parse_analysis_output(raw_output: str) -> dict | None:
@@ -70,14 +122,13 @@ def _parse_analysis_output(raw_output: str) -> dict | None:
     start = raw_output.find(_START_MARKER)
     end = raw_output.find(_END_MARKER)
 
-    if start == -1 or end == -1:
+    if start == -1 or end == -1 or end <= start:
         return None
 
     content = raw_output[start + len(_START_MARKER):end].strip()
     if not content:
         return None
 
-    # Find the outermost JSON object braces within the content
     json_start = content.find("{")
     json_end = content.rfind("}")
     if json_start == -1 or json_end == -1 or json_end <= json_start:
@@ -98,7 +149,7 @@ def _parse_decompile_output(raw_output: str) -> str | None:
     start = raw_output.find(_DECOMPILE_START)
     end = raw_output.find(_DECOMPILE_END)
 
-    if start == -1 or end == -1:
+    if start == -1 or end == -1 or end <= start:
         return None
 
     content = raw_output[start + len(_DECOMPILE_START):end].strip()
@@ -111,7 +162,16 @@ def _build_analyze_command(
     project_dir: str,
     script_args: list[str] | None = None,
 ) -> list[str]:
-    """Build a Ghidra analyzeHeadless command."""
+    """Build a Ghidra analyzeHeadless command.
+
+    Untrusted script arguments are NEVER placed on the analyzeHeadless CLI
+    (where leading `-` tokens are parsed as HeadlessAnalyzer flags such as
+    `-scriptPath` or `-postScript`). Instead, callers pass arguments via
+    FIRMWAREGUARD_SCRIPT_ARGS_FILE in `run_ghidra_subprocess`.
+    """
+    if not _SCRIPT_NAME_RE.match(script_name):
+        raise ValueError(f"Invalid Ghidra script name: {script_name}")
+
     settings = get_settings()
     ghidra_path = settings.ghidra_path
     scripts_path = settings.ghidra_scripts_path
@@ -129,13 +189,22 @@ def _build_analyze_command(
         scripts_path,
         "-postScript",
         script_name,
+        "-deleteProject",
     ]
-
-    if script_args:
-        cmd.extend(script_args)
-
-    cmd.append("-deleteProject")
     return cmd
+
+
+def _write_script_args_file(project_dir: str, script_args: list[str]) -> str:
+    """Write script arguments as base64 lines inside project_dir for safe IPC."""
+    args_file = os.path.join(project_dir, "fg_script_args.b64")
+    lines = []
+    for arg in script_args:
+        if "\x00" in arg:
+            raise ValueError("Null byte not allowed in Ghidra script argument")
+        lines.append(base64.b64encode(arg.encode("utf-8")).decode("ascii"))
+    with open(args_file, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + ("\n" if lines else ""))
+    return args_file
 
 
 async def run_ghidra_subprocess(
@@ -147,7 +216,17 @@ async def run_ghidra_subprocess(
     settings = get_settings()
 
     with tempfile.TemporaryDirectory(prefix="ghidra_") as project_dir:
-        cmd = _build_analyze_command(binary_path, script_name, project_dir, script_args)
+        cmd = _build_analyze_command(binary_path, script_name, project_dir)
+
+        env = os.environ.copy()
+        env["FIRMWAREGUARD_DECOMPILE_BUDGET_SEC"] = str(
+            max(30, settings.ghidra_timeout - 60)
+        )
+        if script_args:
+            args_file = _write_script_args_file(project_dir, script_args)
+            env["FIRMWAREGUARD_SCRIPT_ARGS_FILE"] = args_file
+        else:
+            env.pop("FIRMWAREGUARD_SCRIPT_ARGS_FILE", None)
 
         logger.info(
             "Running Ghidra %s on %s",
@@ -155,16 +234,20 @@ async def run_ghidra_subprocess(
             os.path.basename(binary_path),
         )
 
+        popen_kwargs: dict = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": env,
+        }
+        if os.name != "nt":
+            popen_kwargs["start_new_session"] = True
+
         try:
-            process = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
+            process = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
         except FileNotFoundError:
             raise RuntimeError(
                 f"Ghidra not found at {cmd[0]}. "
-                "Install Ghidra or set GHIDRA_PATH in .env."
+                "Install Ghidra or set GHIDRA_PATH / GHIDRA_INSTALL_DIR in .env."
             )
 
         try:
@@ -173,8 +256,24 @@ async def run_ghidra_subprocess(
                 timeout=settings.ghidra_timeout,
             )
         except asyncio.TimeoutError:
-            process.kill()
-            await process.wait()
+            # Kill the entire process group so the child Java JVM does not orphan
+            if os.name != "nt":
+                try:
+                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+            else:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            try:
+                await asyncio.wait_for(process.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                pass
             raise TimeoutError(
                 f"Ghidra analysis timed out after {settings.ghidra_timeout}s"
             )
@@ -183,8 +282,6 @@ async def run_ghidra_subprocess(
         stderr_text = stderr.decode("utf-8", errors="replace")
 
         if process.returncode != 0:
-            # Ghidra often returns non-zero but still produces output.
-            # Check for any known output marker before declaring failure.
             known_markers = (
                 _START_MARKER, _DECOMPILE_START,
                 "===STRING_REFS_START===", "===TAINT_START===",
@@ -204,28 +301,35 @@ async def run_ghidra_subprocess(
         return stdout_text
 
 
+@dataclass
+class _InFlightAnalysis:
+    """Tracks a single in-flight Ghidra analysis for concurrent waiters."""
+
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    error: BaseException | None = None
+
+
 class GhidraAnalysisCache:
     """Cache for full-binary Ghidra analysis results.
 
     Runs Ghidra once per binary via AnalyzeBinary.java, stores all extracted
     data in the analysis_cache table, and serves subsequent queries from DB.
 
-    Includes a concurrency guard: if two requests hit the same binary
-    simultaneously, only one runs Ghidra and the other waits.
+    Includes a per-(firmware_id, binary_sha256) concurrency guard so concurrent
+    callers wait for the in-flight producer, observe committed rows, and receive
+    any producer failure instead of silent empty results.
     """
 
     def __init__(self) -> None:
-        # Concurrency guard: binary_sha256 → asyncio.Event
-        self._analysis_locks: dict[str, asyncio.Event] = {}
+        self._analysis_locks: dict[tuple[uuid.UUID, str], _InFlightAnalysis] = {}
         self._lock = asyncio.Lock()
 
     async def _get_binary_sha256(self, binary_path: str) -> str:
-        """Compute SHA256 in a thread."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _compute_sha256, binary_path)
+        """Compute SHA256 in a worker thread."""
+        return await asyncio.to_thread(_compute_sha256, binary_path)
 
     async def get_binary_sha256(self, binary_path: str) -> str:
-        """Public wrapper: compute SHA256 in a thread."""
+        """Public wrapper: compute SHA256 in a worker thread."""
         return await self._get_binary_sha256(binary_path)
 
     async def _is_analysis_complete(
@@ -241,7 +345,7 @@ class GhidraAnalysisCache:
             AnalysisCache.operation == "ghidra_full_analysis",
         )
         result = await db.execute(stmt)
-        return result.scalar_one_or_none() is not None
+        return result.scalars().first() is not None
 
     async def get_cached(
         self,
@@ -295,13 +399,7 @@ class GhidraAnalysisCache:
         result_data: dict,
         db: AsyncSession,
     ) -> None:
-        """Store a result in the cache.
-
-        Deletes any existing entries with the same composite key first
-        to prevent duplicate rows.
-        """
-        from sqlalchemy import delete
-
+        """Store a single result in the cache, replacing any existing row."""
         await db.execute(
             delete(AnalysisCache).where(
                 AnalysisCache.firmware_id == firmware_id,
@@ -319,6 +417,42 @@ class GhidraAnalysisCache:
         db.add(cache_entry)
         await db.flush()
 
+    async def _store_batch(
+        self,
+        firmware_id: uuid.UUID,
+        binary_path: str,
+        binary_sha256: str,
+        items: list[tuple[str, dict]],
+        db: AsyncSession,
+    ) -> None:
+        """Batch-replace multiple cache entries in minimal DB roundtrips."""
+        if not items:
+            return
+        # Deduplicate operations (last write wins) to respect unique index
+        deduped: dict[str, dict] = {}
+        for op, payload in items:
+            deduped[op] = payload
+        ops = list(deduped.keys())
+
+        await db.execute(
+            delete(AnalysisCache).where(
+                AnalysisCache.firmware_id == firmware_id,
+                AnalysisCache.binary_sha256 == binary_sha256,
+                AnalysisCache.operation.in_(ops),
+            )
+        )
+        db.add_all([
+            AnalysisCache(
+                firmware_id=firmware_id,
+                binary_path=binary_path,
+                binary_sha256=binary_sha256,
+                operation=op,
+                result=payload,
+            )
+            for op, payload in deduped.items()
+        ])
+        await db.flush()
+
     async def _run_full_analysis(
         self,
         binary_path: str,
@@ -326,7 +460,7 @@ class GhidraAnalysisCache:
         binary_sha256: str,
         db: AsyncSession,
     ) -> None:
-        """Run AnalyzeBinary.java and store all results in DB."""
+        """Run AnalyzeBinary.java and batch-store all results in DB."""
         raw_output = await run_ghidra_subprocess(binary_path, "AnalyzeBinary.java")
 
         data = _parse_analysis_output(raw_output)
@@ -336,7 +470,8 @@ class GhidraAnalysisCache:
                 "Check Ghidra installation and binary compatibility."
             )
 
-        # Store each section as a separate cache entry
+        batch: list[tuple[str, dict]] = []
+
         sections = [
             ("functions", "functions"),
             ("imports", "imports"),
@@ -345,47 +480,32 @@ class GhidraAnalysisCache:
             ("xrefs", "xrefs"),
             ("main_detection", "main_detection"),
         ]
-
         for key, operation in sections:
             if key in data:
-                await self._store_cached(
-                    firmware_id, binary_path, binary_sha256,
-                    operation, {key: data[key]}, db,
-                )
+                batch.append((operation, {key: data[key]}))
 
-        # Store disassembly per function
         disassembly = data.get("disassembly", {})
         for func_name, disasm_text in disassembly.items():
-            await self._store_cached(
-                firmware_id, binary_path, binary_sha256,
-                f"disasm:{func_name}",
-                {"disassembly": disasm_text},
-                db,
-            )
+            op = make_cache_operation_key("disasm", func_name)
+            batch.append((op, {"disassembly": disasm_text}))
 
-        # Store decompilation per function
         decompilation = data.get("decompilation", {})
         for func_name, code in decompilation.items():
-            await self._store_cached(
-                firmware_id, binary_path, binary_sha256,
-                f"decompile:{func_name}",
-                {"decompiled_code": code},
-                db,
-            )
+            op = make_cache_operation_key("decompile", func_name)
+            batch.append((op, {"decompiled_code": code}))
 
-        # Store sentinel marking analysis as complete
         function_count = len(data.get("functions", []))
         decompile_count = len(decompilation)
-        await self._store_cached(
-            firmware_id, binary_path, binary_sha256,
+        batch.append((
             "ghidra_full_analysis",
             {
                 "status": "complete",
                 "function_count": function_count,
                 "decompiled_count": decompile_count,
             },
-            db,
-        )
+        ))
+
+        await self._store_batch(firmware_id, binary_path, binary_sha256, batch, db)
 
         logger.info(
             "Ghidra full analysis complete for %s: %d functions, %d decompiled",
@@ -402,45 +522,49 @@ class GhidraAnalysisCache:
     ) -> str:
         """Ensure full analysis has been run for this binary. Returns binary_sha256.
 
-        Uses a concurrency guard so only one Ghidra process runs per binary.
+        Uses a per-(firmware_id, binary_sha256) concurrency guard, commits cache
+        rows before waking waiters, and propagates producer errors to waiters.
         """
         if not os.path.isfile(binary_path):
             raise FileNotFoundError(f"Binary not found: {binary_path}")
 
         binary_sha256 = await self._get_binary_sha256(binary_path)
 
-        # Fast path: already analyzed
         if await self._is_analysis_complete(firmware_id, binary_sha256, db):
             return binary_sha256
 
-        # Concurrency guard
-        async with self._lock:
-            if binary_sha256 in self._analysis_locks:
-                # Another coroutine is already analyzing this binary
-                event = self._analysis_locks[binary_sha256]
-            else:
-                event = asyncio.Event()
-                self._analysis_locks[binary_sha256] = event
-                event = None  # We're the one who will do the analysis
+        lock_key = (firmware_id, binary_sha256)
+        wait_state: _InFlightAnalysis | None = None
+        own_state: _InFlightAnalysis | None = None
 
-        if event is not None:
-            # Wait for the other coroutine to finish
-            await event.wait()
+        async with self._lock:
+            if lock_key in self._analysis_locks:
+                wait_state = self._analysis_locks[lock_key]
+            else:
+                own_state = _InFlightAnalysis()
+                self._analysis_locks[lock_key] = own_state
+
+        if wait_state is not None:
+            await wait_state.event.wait()
+            if wait_state.error is not None:
+                raise wait_state.error
             return binary_sha256
 
-        # We're responsible for running the analysis
+        assert own_state is not None
         try:
-            # Double-check after acquiring — might have been completed
-            # between our first check and acquiring the lock
             if not await self._is_analysis_complete(firmware_id, binary_sha256, db):
                 await self._run_full_analysis(
                     binary_path, firmware_id, binary_sha256, db,
                 )
+                # Commit before signaling waiters so separate DB sessions see the rows
+                await db.commit()
+        except BaseException as exc:
+            own_state.error = exc
+            raise
         finally:
             async with self._lock:
-                ev = self._analysis_locks.pop(binary_sha256, None)
-                if ev is not None:
-                    ev.set()
+                self._analysis_locks.pop(lock_key, None)
+            own_state.event.set()
 
         return binary_sha256
 
@@ -456,7 +580,6 @@ class GhidraAnalysisCache:
         cached = await self._get_cached(firmware_id, binary_sha256, "functions", db)
         if cached:
             functions = cached.get("functions", [])
-            # Apply main detection: if main was detected, update the list
             main_cached = await self._get_cached(
                 firmware_id, binary_sha256, "main_detection", db,
             )
@@ -482,12 +605,14 @@ class GhidraAnalysisCache:
         """Get disassembly for a function."""
         binary_sha256 = await self.ensure_analysis(binary_path, firmware_id, db)
 
-        cached = await self._get_cached(
-            firmware_id, binary_sha256, f"disasm:{function_name}", db,
-        )
+        op_key = make_cache_operation_key("disasm", function_name)
+        cached = await self._get_cached(firmware_id, binary_sha256, op_key, db)
+        if cached is None and op_key != f"disasm:{function_name}":
+            cached = await self._get_cached(
+                firmware_id, binary_sha256, f"disasm:{function_name}", db
+            )
         if cached:
             disasm = cached.get("disassembly", "")
-            # Apply max_instructions limit
             lines = disasm.split("\n")
             if len(lines) > max_instructions:
                 lines = lines[:max_instructions]
@@ -534,13 +659,7 @@ class GhidraAnalysisCache:
         firmware_id: uuid.UUID,
         db: AsyncSession,
     ) -> list[dict]:
-        """Get cross-references to a function/symbol.
-
-        First checks for direct 'to' xrefs under the target name. If none
-        found (common for imported symbols like doSystemCmd, system, etc.),
-        performs a reverse scan of all functions' outgoing ('from') xrefs to
-        find callers whose 'to_func' matches the target.
-        """
+        """Get cross-references to a function/symbol."""
         binary_sha256 = await self.ensure_analysis(binary_path, firmware_id, db)
 
         cached = await self._get_cached(firmware_id, binary_sha256, "xrefs", db)
@@ -549,13 +668,11 @@ class GhidraAnalysisCache:
 
         xrefs = cached.get("xrefs", {})
 
-        # Direct lookup
         func_xrefs = xrefs.get(target, {})
         direct_results = func_xrefs.get("to", [])
         if direct_results:
             return direct_results
 
-        # Reverse scan: check all functions' outgoing xrefs for calls to target
         reverse_results: list[dict] = []
         for func_name, func_data in xrefs.items():
             for ref in func_data.get("from", []):
@@ -590,10 +707,7 @@ class GhidraAnalysisCache:
         firmware_id: uuid.UUID,
         db: AsyncSession,
     ) -> dict:
-        """Get binary metadata in r2-compatible shape for frontend compatibility.
-
-        Returns a dict shaped like: {"core": {}, "bin": {"arch": ..., "libs": [...]}}
-        """
+        """Get binary metadata in r2-compatible shape for frontend compatibility."""
         binary_sha256 = await self.ensure_analysis(binary_path, firmware_id, db)
 
         cached = await self._get_cached(firmware_id, binary_sha256, "binary_info", db)
@@ -602,15 +716,18 @@ class GhidraAnalysisCache:
 
         info = cached.get("binary_info", {})
 
-        # Map to r2-compatible shape
-        arch = _map_architecture(info.get("arch", "unknown"))
+        raw_arch = info.get("arch", "unknown")
         bits = info.get("bits", 0)
+        arch = _map_architecture(raw_arch)
+        if arch == "x86" and bits == 64:
+            arch = "x86_64"
         endian = info.get("endian", "unknown")
         fmt = info.get("format", "unknown")
         libs = info.get("libraries", [])
         entry = info.get("entry_point", "unknown")
         compiler = info.get("compiler", "unknown")
         image_base = info.get("image_base", "unknown")
+        stripped = await asyncio.to_thread(_detect_elf_stripped, binary_path)
 
         return {
             "core": {
@@ -623,11 +740,11 @@ class GhidraAnalysisCache:
                 "arch": arch,
                 "bits": bits,
                 "endian": endian,
-                "os": "linux",
-                "machine": info.get("arch", "unknown"),
+                "os": _detect_os(fmt),
+                "machine": raw_arch,
                 "class": f"ELF{bits}" if "elf" in fmt.lower() else fmt,
                 "lang": compiler if compiler != "unknown" else "c",
-                "stripped": False,  # Ghidra doesn't report this directly; pyelftools handles it
+                "stripped": stripped,
                 "static": len(libs) == 0,
                 "libs": libs,
                 "entry_point": entry,
@@ -642,19 +759,18 @@ class GhidraAnalysisCache:
         firmware_id: uuid.UUID,
         db: AsyncSession,
     ) -> str:
-        """Decompile a function, using cached results or falling back to single-function Ghidra.
-
-        First tries the full-analysis cache. If the function wasn't in the top 200
-        decompiled, falls back to running DecompileFunction.java for that specific function.
-        """
+        """Decompile a function, using cached results or falling back to single-function Ghidra."""
         if not os.path.isfile(binary_path):
             raise FileNotFoundError(f"Binary not found: {binary_path}")
 
         binary_sha256 = await self._get_binary_sha256(binary_path)
-        operation = f"decompile:{function_name}"
+        operation = make_cache_operation_key("decompile", function_name)
 
-        # Check cache (works for both full-analysis and single-function cache entries)
         cached = await self._get_cached(firmware_id, binary_sha256, operation, db)
+        if cached is None and operation != f"decompile:{function_name}":
+            cached = await self._get_cached(
+                firmware_id, binary_sha256, f"decompile:{function_name}", db
+            )
         if cached:
             code = cached.get("decompiled_code")
             if code:
@@ -665,8 +781,6 @@ class GhidraAnalysisCache:
                 )
                 return code
 
-        # If full analysis was done but this function wasn't decompiled,
-        # fall back to single-function decompilation
         raw_output = await run_ghidra_subprocess(
             binary_path,
             "DecompileFunction.java",
@@ -677,10 +791,11 @@ class GhidraAnalysisCache:
         if decompiled is None:
             if "ERROR: Function" in raw_output and "not found" in raw_output:
                 lines = raw_output.split("\n")
+                # Check indentation BEFORE stripping leading spaces!
                 func_lines = [
                     line.strip()
                     for line in lines
-                    if line.strip().startswith("  ") and "@" in line
+                    if line.startswith("  ") and "@" in line
                 ]
                 suggestion = ""
                 if func_lines:
@@ -688,7 +803,6 @@ class GhidraAnalysisCache:
                 return f"Function '{function_name}' not found in binary.{suggestion}"
             return "Decompilation produced no output. The function may be too small or a thunk."
 
-        # Store in cache for future use
         await self._store_cached(
             firmware_id, binary_path, binary_sha256, operation,
             {"decompiled_code": decompiled}, db,
@@ -720,9 +834,6 @@ async def decompile_function(
     firmware_id: uuid.UUID,
     db: AsyncSession,
 ) -> str:
-    """Decompile a function using Ghidra headless, with caching.
-
-    This is a convenience wrapper around GhidraAnalysisCache.decompile_function().
-    """
+    """Decompile a function using Ghidra headless, with caching."""
     cache = get_analysis_cache()
     return await cache.decompile_function(binary_path, function_name, firmware_id, db)

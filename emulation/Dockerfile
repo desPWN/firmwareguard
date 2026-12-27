@@ -70,14 +70,17 @@ COPY --from=stub-builder /out/stubs/ /opt/stubs/
 COPY scripts/ /opt/scripts/
 RUN sed -i 's/\r$//' /opt/scripts/*.sh && chmod +x /opt/scripts/*.sh
 
-# Create non-root user for emulation
-RUN useradd -m -s /bin/bash emulator
+# Create non-root user for emulation (prefer UID 1000 to align with backend firmware_data ownership)
+RUN useradd -m -u 1000 -s /bin/bash emulator 2>/dev/null || useradd -m -s /bin/bash emulator
 
-# Kernels directory (mounted from host or baked in)
-RUN mkdir -p /opt/kernels /data/firmware
+# Working and firmware staging directories owned by emulator for non-root system-mode execution
+RUN mkdir -p /opt/kernels /data/firmware /firmware \
+    && chown -R emulator:emulator /firmware
 
 # Default working directory
 WORKDIR /opt
+
+USER emulator
 
 # Keep container alive — managed by Docker SDK from the backend
 CMD ["sleep", "infinity"]

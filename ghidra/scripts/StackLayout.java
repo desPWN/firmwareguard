@@ -15,17 +15,50 @@
 
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.listing.*;
-import ghidra.program.model.data.*;
-import ghidra.program.model.lang.Register;
-import ghidra.program.model.symbol.*;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
 
 public class StackLayout extends GhidraScript {
 
+    private static final Set<String> MIPS_RA_NAMES = new HashSet<>(Arrays.asList(
+        "ra", "$ra", "saved_ra", "local_res4", "ret_addr", "return_addr"
+    ));
+    private static final Set<String> ARM_LR_NAMES = new HashSet<>(Arrays.asList(
+        "lr", "$lr", "saved_lr", "ret_addr", "return_addr"
+    ));
+    private static final Set<String> X86_RET_NAMES = new HashSet<>(Arrays.asList(
+        "return_addr", "ret_addr", "saved_eip", "saved_rip"
+    ));
+
+    private String[] resolveScriptArgs() throws Exception {
+        String argsFile = System.getenv("FIRMWAREGUARD_SCRIPT_ARGS_FILE");
+        if (argsFile != null && !argsFile.isEmpty()) {
+            Path p = Paths.get(argsFile);
+            if (Files.isRegularFile(p)) {
+                List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
+                List<String> decoded = new ArrayList<>();
+                for (String line : lines) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        decoded.add(new String(
+                            Base64.getDecoder().decode(trimmed),
+                            StandardCharsets.UTF_8
+                        ));
+                    }
+                }
+                return decoded.toArray(new String[0]);
+            }
+        }
+        return getScriptArgs();
+    }
+
     @Override
     public void run() throws Exception {
-        String[] args = getScriptArgs();
+        String[] args = resolveScriptArgs();
         if (args.length < 1) {
             println("ERROR: Function name argument required");
             println("Usage: -postScript StackLayout.java <function_name>");
@@ -49,27 +82,27 @@ public class StackLayout extends GhidraScript {
         }
 
         int frameSize = frame.getFrameSize();
+        int ghidraRetOffset = frame.getReturnAddressOffset();
         Variable[] stackVars = frame.getStackVariables();
 
-        // Sort by offset
         Arrays.sort(stackVars, (a, b) -> Integer.compare(
             a.getStackOffset(), b.getStackOffset()));
 
-        // Classify variables
         List<Map<String, Object>> variables = new ArrayList<>();
         List<Map<String, Object>> savedRegisters = new ArrayList<>();
         int returnAddrOffset = Integer.MIN_VALUE;
 
-        // Detect architecture for return address heuristic
         String arch = currentProgram.getLanguage().getProcessor().toString().toLowerCase();
         boolean isMips = arch.contains("mips");
         boolean isArm = arch.contains("arm") || arch.contains("aarch");
         boolean isX86 = arch.contains("x86") || arch.contains("386");
+        int ptrSize = currentProgram.getDefaultPointerSize();
 
         for (Variable var : stackVars) {
             int offset = var.getStackOffset();
             int size = var.getLength();
             String name = var.getName();
+            String lowerName = name.toLowerCase();
             String typeName = var.getDataType().getDisplayName();
 
             Map<String, Object> entry = new LinkedHashMap<>();
@@ -78,38 +111,36 @@ public class StackLayout extends GhidraScript {
             entry.put("name", name);
             entry.put("type", typeName);
 
-            // Detect return address / saved registers
             boolean isRetAddr = false;
             boolean isSavedReg = false;
             String regName = "";
 
             if (isMips) {
-                // MIPS: saved $ra is typically at positive offset
-                if (name.contains("ra") || name.contains("RA") ||
-                    name.equals("local_res4") || name.equals("saved_ra")) {
+                // Exact saved-RA names only — never substring-match "ra" (matches param_1, frame, array!)
+                if (MIPS_RA_NAMES.contains(lowerName)) {
                     isRetAddr = true;
                     regName = "ra";
-                } else if (name.startsWith("saved_") || name.startsWith("local_res")) {
+                } else if (lowerName.startsWith("saved_") || lowerName.startsWith("local_res")) {
                     isSavedReg = true;
-                    regName = name.replace("saved_", "").replace("local_res", "s");
-                } else if (offset >= 0 && size == 4 && typeName.contains("undefined")) {
-                    // Positive-offset 4-byte unknowns on MIPS are often saved regs
+                    regName = lowerName.replace("saved_", "").replace("local_res", "s");
+                } else if (offset >= 0 && size == ptrSize && typeName.contains("undefined")
+                           && !lowerName.startsWith("param_")) {
                     isSavedReg = true;
                     regName = "unknown_saved";
                 }
             } else if (isArm) {
-                if (name.contains("lr") || name.contains("LR")) {
+                // Exact saved-LR names only — never substring-match "lr"
+                if (ARM_LR_NAMES.contains(lowerName)) {
                     isRetAddr = true;
                     regName = "lr";
-                } else if (name.startsWith("saved_")) {
+                } else if (lowerName.startsWith("saved_")) {
                     isSavedReg = true;
-                    regName = name.replace("saved_", "");
+                    regName = lowerName.replace("saved_", "");
                 }
             } else if (isX86) {
-                // x86: return address is typically at [ebp+4] or at top of frame
-                if (name.equals("return_addr") || name.equals("ret_addr")) {
+                if (X86_RET_NAMES.contains(lowerName) || offset == ghidraRetOffset) {
                     isRetAddr = true;
-                    regName = "eip";
+                    regName = ptrSize == 8 ? "rip" : "eip";
                 }
             }
 
@@ -135,7 +166,18 @@ public class StackLayout extends GhidraScript {
             variables.add(entry);
         }
 
-        // Calculate overflow distances for buffer/array variables
+        // Use Ghidra's native StackFrame.getReturnAddressOffset() when no explicit
+        // return-address variable exists in getStackVariables() (standard on x86/x86_64)
+        if (returnAddrOffset == Integer.MIN_VALUE && isX86) {
+            returnAddrOffset = ghidraRetOffset;
+            Map<String, Object> regEntry = new LinkedHashMap<>();
+            regEntry.put("offset", ghidraRetOffset);
+            regEntry.put("size", ptrSize);
+            regEntry.put("name", "return_addr");
+            regEntry.put("register", ptrSize == 8 ? "rip" : "eip");
+            savedRegisters.add(regEntry);
+        }
+
         List<Map<String, Object>> overflowDistances = new ArrayList<>();
         if (returnAddrOffset != Integer.MIN_VALUE) {
             for (Map<String, Object> var : variables) {
@@ -143,7 +185,6 @@ public class StackLayout extends GhidraScript {
                 int varSize = (int) var.get("size");
                 String varType = (String) var.get("type");
 
-                // Only consider arrays/buffers (size > 8 bytes or array types)
                 boolean isBuffer = varSize > 8 ||
                     varType.contains("[") ||
                     varType.contains("char") ||
@@ -161,13 +202,11 @@ public class StackLayout extends GhidraScript {
             }
         }
 
-        // Build JSON output
         StringBuilder json = new StringBuilder();
         json.append("{");
         json.append("\"function\":\"").append(escapeJson(func.getName())).append("\",");
         json.append("\"frame_size\":").append(frameSize).append(",");
 
-        // Variables
         json.append("\"variables\":[");
         for (int i = 0; i < variables.size(); i++) {
             if (i > 0) json.append(",");
@@ -175,7 +214,6 @@ public class StackLayout extends GhidraScript {
         }
         json.append("],");
 
-        // Saved registers
         json.append("\"saved_registers\":[");
         for (int i = 0; i < savedRegisters.size(); i++) {
             if (i > 0) json.append(",");
@@ -183,7 +221,6 @@ public class StackLayout extends GhidraScript {
         }
         json.append("],");
 
-        // Overflow distances
         json.append("\"overflow_distances\":[");
         for (int i = 0; i < overflowDistances.size(); i++) {
             if (i > 0) json.append(",");
@@ -199,13 +236,11 @@ public class StackLayout extends GhidraScript {
     }
 
     private Function findFunction(FunctionManager funcManager, String target) {
-        // Exact match
         FunctionIterator iter = funcManager.getFunctions(true);
         while (iter.hasNext()) {
             Function f = iter.next();
             if (f.getName().equals(target)) return f;
         }
-        // Address match
         if (target.startsWith("0x") || target.startsWith("0X")) {
             try {
                 var addr = currentProgram.getAddressFactory()
@@ -213,7 +248,6 @@ public class StackLayout extends GhidraScript {
                 return funcManager.getFunctionAt(addr);
             } catch (Exception e) { /* ignore */ }
         }
-        // Partial match
         iter = funcManager.getFunctions(true);
         while (iter.hasNext()) {
             Function f = iter.next();
@@ -244,10 +278,25 @@ public class StackLayout extends GhidraScript {
 
     private String escapeJson(String s) {
         if (s == null) return "";
-        return s.replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            switch (c) {
+                case '"':  sb.append("\\\""); break;
+                case '\\': sb.append("\\\\"); break;
+                case '\n': sb.append("\\n"); break;
+                case '\r': sb.append("\\r"); break;
+                case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+            }
+        }
+        return sb.toString();
     }
 }

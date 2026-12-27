@@ -11,6 +11,15 @@ export interface ProjectDetail extends Project {
   firmware: FirmwareSummary[]
 }
 
+export interface FirmwareUploadResponse {
+  id: string
+  original_filename: string | null
+  sha256: string
+  file_size: number | null
+  version_label: string | null
+  created_at: string
+}
+
 export interface FirmwareSummary {
   id: string
   original_filename: string | null
@@ -19,7 +28,7 @@ export interface FirmwareSummary {
   architecture: string | null
   endianness: string | null
   os_info: string | null
-  kernel_path: string | null
+  kernel_path?: string | null
   version_label: string | null
   created_at: string
 }
@@ -28,6 +37,8 @@ export interface FirmwareDetail extends FirmwareSummary {
   project_id: string
   storage_path: string | null
   extracted_path: string | null
+  extraction_dir?: string | null
+  kernel_path: string | null
   version_label: string | null
   unpack_log: string | null
 }
@@ -195,7 +206,7 @@ export interface SearchResult {
 
 export interface FunctionInfo {
   name: string
-  offset: number
+  offset: string | number
   size: number
 }
 
@@ -288,12 +299,12 @@ export interface FindingCreate {
 export interface FindingUpdate {
   title?: string
   severity?: Severity
-  description?: string
-  evidence?: string
-  file_path?: string
-  line_number?: number
-  cve_ids?: string[]
-  cwe_ids?: string[]
+  description?: string | null
+  evidence?: string | null
+  file_path?: string | null
+  line_number?: number | null
+  cve_ids?: string[] | null
+  cwe_ids?: string[] | null
   status?: FindingStatus
   source?: FindingSource
 }
@@ -313,7 +324,7 @@ export interface SbomComponent {
   purl: string | null
   supplier: string | null
   detection_source: DetectionSource
-  detection_confidence: DetectionConfidence
+  detection_confidence: DetectionConfidence | null
   file_paths: string[] | null
   metadata: Record<string, unknown>
   vulnerability_count: number
@@ -415,7 +426,7 @@ export interface EmulationSession {
   architecture: string | null
   binary_path: string | null
   arguments: string | null
-  port_forwards: PortForward[]
+  port_forwards: PortForward[] | null
   error_message: string | null
   started_at: string | null
   stopped_at: string | null

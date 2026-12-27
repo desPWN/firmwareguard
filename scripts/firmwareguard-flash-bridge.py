@@ -22,6 +22,8 @@ from __future__ import annotations
 import argparse
 import ctypes
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -34,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import uuid
 from dataclasses import dataclass, field
 from http import HTTPStatus
@@ -42,7 +45,91 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
+
+MAX_JSON_BODY_BYTES = 64 * 1024  # 64 KiB cap on HTTP JSON request bodies
+MAX_FLASH_SIZE_BYTES = 256 * 1024 * 1024  # 256 MiB cap on user-supplied size_bytes
+JOB_TTL_SECONDS = 1800.0  # 30 minutes retention for finished jobs
+MAX_RETAINED_JOBS = 20
+
+# Explicitly allowlisted external SPI/flashrom programmer prefixes for custom_flashrom.
+# Blocks 'dummy' (arbitrary host file read/write via image=...) and 'internal' (host BIOS/UEFI SPI).
+SAFE_CUSTOM_FLASHROM_PROGRAMMERS: frozenset[str] = frozenset({
+    "ch341a_spi",
+    "ch347_spi",
+    "linux_spi",
+    "ft2232_spi",
+    "buspirate_spi",
+    "serprog",
+    "dediprog",
+    "stlinkv3_spi",
+    "pickit2_spi",
+    "pony_spi",
+    "dirtyjtag_spi",
+    "jlink_spi",
+    "raiden_debug_spi",
+    "usbblaster_spi",
+    "digilent_spi",
+    "developerbox_spi",
+    "ni845x_spi",
+    "spidriver",
+})
+
+_SERIAL_PORT_RE = re.compile(
+    r"^(?:"
+    r"/dev/(?:tty(?:USB|ACM|S|AMA|O|THS)\d+|(?:cu|tty)\.[A-Za-z0-9._-]+|serial/by-(?:id|path)/[A-Za-z0-9._:@+-]+)"
+    r"|(?:\\\\\.\\)?COM(?:[1-9]\d{0,2})"
+    r")$",
+    re.IGNORECASE,
+)
+
+_TAILSCALE_IPV4_NET = ipaddress.ip_network("100.64.0.0/10")
+_TAILSCALE_IPV6_NET = ipaddress.ip_network("fd7a:115c:a1e0::/48")
+
+_JEDEC_EXTENDED_CAPACITIES: dict[int, int] = {
+    0x20: 64 * 1024 * 1024,   # 512 Mbit (e.g. W25Q512, MX25L51245G, GD25Q512, N25Q512A)
+    0x21: 128 * 1024 * 1024,  # 1 Gbit
+    0x22: 256 * 1024 * 1024,  # 2 Gbit
+}
+
+
+def _parse_bool(value: Any, default: bool = False) -> bool:
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def _load_env_token(var_name: str = "FLASH_BRIDGE_TOKEN") -> str:
+    """Load bridge token from environment or project root ../.env if present."""
+    env_val = os.environ.get(var_name, "").strip()
+    if env_val:
+        return env_val
+    env_file = Path(__file__).resolve().parent.parent / ".env"
+    if not env_file.is_file():
+        return ""
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k.strip() == var_name:
+                val = v.strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                    val = val[1:-1]
+                return val.strip()
+    except OSError:
+        pass
+    return ""
 
 logging.basicConfig(
     level=logging.INFO,
@@ -162,8 +249,15 @@ def decode_jedec_id(jedec: bytes) -> dict[str, Any]:
     if (mfr, mem_type, cap) in JEDEC_KNOWN_CHIPS:
         chip_name, size_bytes = JEDEC_KNOWN_CHIPS[(mfr, mem_type, cap)]
     else:
-        # Standard JEDEC capacity encoding: 2^cap bytes (0x11=128KB .. 0x20=512MB)
-        size_bytes = (1 << cap) if 0x10 <= cap <= 0x20 else 0
+        # Standard JEDEC capacity encoding:
+        #   0x10..0x19 -> 2^cap bytes (64KB .. 32MB)
+        #   0x20..0x22 -> BCD-like 512Mb (64MB), 1Gb (128MB), 2Gb (256MB)
+        if cap in _JEDEC_EXTENDED_CAPACITIES:
+            size_bytes = _JEDEC_EXTENDED_CAPACITIES[cap]
+        elif 0x10 <= cap <= 0x19:
+            size_bytes = 1 << cap
+        else:
+            size_bytes = 0
         size_mb = f"{size_bytes // (1024 * 1024)}MB" if size_bytes >= 1024 * 1024 else f"{size_bytes // 1024}KB"
         chip_name = f"{manufacturer} SPI-NOR ({size_mb}, 0x{mfr:02X}{mem_type:02X}{cap:02X})"
 
@@ -183,22 +277,28 @@ def _find_ch341_dll() -> str | None:
     if platform.system() != "Windows":
         return None
     is_64 = sys.maxsize > 2**32
-    candidates = (
-        ["CH341DLLA64.DLL", "CH341DLL64.DLL", "CH341DLL.DLL"]
-        if is_64
-        else ["CH341DLL.DLL", "CH341DLLA64.DLL"]
-    )
-    search_dirs = [
-        Path(__file__).resolve().parent,
-        Path.cwd(),
-        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
-        Path(os.environ.get("SystemRoot", r"C:\Windows")) / "SysWOW64",
-    ]
+    # Match DLL bitness strictly so a 32-bit DLL never shadows System32\CH341DLLA64.DLL.
+    # Never search Path.cwd() to avoid DLL hijacking when launched from writable directories.
+    if is_64:
+        candidates = ["CH341DLLA64.DLL", "CH341DLL64.DLL"]
+        sys_dirs = [Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"]
+    else:
+        candidates = ["CH341DLL.DLL"]
+        sys_dirs = [
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "SysWOW64",
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32",
+        ]
+    search_dirs = [Path(__file__).resolve().parent, *sys_dirs]
     for directory in search_dirs:
         for name in candidates:
             full = directory / name
-            if full.is_file():
+            if not full.is_file():
+                continue
+            try:
+                ctypes.WinDLL(str(full))
                 return str(full)
+            except OSError:
+                continue
     return None
 
 
@@ -248,21 +348,29 @@ class CH341NativeDriver:
                 dll.CH341StreamSPI4.argtypes = [ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p]
                 dll.CH341StreamSPI4.restype = ctypes.c_bool
 
-                handle = dll.CH341OpenDevice(0)
+                handle = dll.CH341OpenDevice(self._dev_index)
                 if handle and handle not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
-                    # Mode 0x81: MSB-first (bit 7), single-bit SPI4, standard 100kHz clock
-                    dll.CH341SetStream(0, 0x81)
-                    self._dll = dll
-                    # Prime CS0/SCK idle state & release chip from Deep Power-Down (0xAB).
-                    # Without a priming transaction, the very first CH341StreamSPI4 call after
-                    # CH341SetStream can return shifted zero bytes on WCH CH341DLLA64.DLL.
                     try:
-                        prime = ctypes.create_string_buffer(bytes([0xAB, 0x00, 0x00, 0x00, 0x00]), 5)
-                        dll.CH341StreamSPI4(self._dev_index, 0x80, 5, prime)
+                        # Mode 0x81: MSB-first (bit 7), single-bit SPI4, standard 100kHz clock
+                        if not dll.CH341SetStream(self._dev_index, 0x81):
+                            raise RuntimeError("CH341SetStream(0x81) failed")
+                        # Prime CS0/SCK idle state & release chip from Deep Power-Down (0xAB).
+                        # Without a priming transaction, the very first CH341StreamSPI4 call after
+                        # CH341SetStream can return shifted zero bytes on WCH CH341DLLA64.DLL.
+                        try:
+                            prime = ctypes.create_string_buffer(bytes([0xAB, 0x00, 0x00, 0x00, 0x00]), 5)
+                            dll.CH341StreamSPI4(self._dev_index, 0x80, 5, prime)
+                        except Exception:
+                            pass
+                        self._dll = dll
+                        self._mode = f"ch341_dll ({Path(dll_path).name})"
+                        return self._mode
                     except Exception:
-                        pass
-                    self._mode = f"ch341_dll ({Path(dll_path).name})"
-                    return self._mode
+                        try:
+                            dll.CH341CloseDevice(self._dev_index)
+                        except Exception:
+                            pass
+                        raise
             except Exception as exc:
                 logger.debug("CH341 DLL open failed: %s", exc)
 
@@ -393,41 +501,69 @@ class CH341NativeDriver:
     ) -> str:
         """Read entire SPI NOR chip to out_path and return SHA-256 hex digest."""
         use_4byte = total_bytes > 16 * 1024 * 1024
+        use_en4b_mode = False
+        if use_4byte:
+            # Probe first 16 bytes with dedicated 4-byte READ (0x13); if uniform 0xFF/0x00,
+            # fall back to EN4B (0xB7) + 4-byte 0x03 for older >16MB chips (e.g. W25Q256FV/N25Q256A).
+            probe_13 = self.spi_transfer(bytes([0x13, 0, 0, 0, 0]) + (b"\x00" * 16))[5:21]
+            if len(probe_13) == 16 and probe_13 in (b"\xff" * 16, b"\x00" * 16):
+                self.spi_transfer(bytes([0xB7]))  # EN4B
+                probe_03 = self.spi_transfer(bytes([0x03, 0, 0, 0, 0]) + (b"\x00" * 16))[5:21]
+                if len(probe_03) == 16 and probe_03 not in (b"\xff" * 16, b"\x00" * 16):
+                    use_en4b_mode = True
+                else:
+                    try:
+                        self.spi_transfer(bytes([0xE9]))  # EX4B
+                    except Exception:
+                        pass
+
         # Keep total SPI transfer (cmd header + chunk) well under WCH CH341StreamSPI4 4096-byte buffer cap
         chunk_size = 2048
         hasher = hashlib.sha256()
         read_so_far = 0
 
-        with open(out_path, "wb") as f:
-            while read_so_far < total_bytes:
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("Dump cancelled by user")
-                n = min(chunk_size, total_bytes - read_so_far)
-                if use_4byte:
-                    cmd = bytes([
-                        0x13,
-                        (read_so_far >> 24) & 0xFF,
-                        (read_so_far >> 16) & 0xFF,
-                        (read_so_far >> 8) & 0xFF,
-                        read_so_far & 0xFF,
-                    ])
-                    hdr_len = 5
-                else:
-                    cmd = bytes([
-                        0x03,
-                        (read_so_far >> 16) & 0xFF,
-                        (read_so_far >> 8) & 0xFF,
-                        read_so_far & 0xFF,
-                    ])
-                    hdr_len = 4
+        try:
+            with open(out_path, "wb") as f:
+                while read_so_far < total_bytes:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("Dump cancelled by user")
+                    n = min(chunk_size, total_bytes - read_so_far)
+                    if use_4byte:
+                        opcode = 0x03 if use_en4b_mode else 0x13
+                        cmd = bytes([
+                            opcode,
+                            (read_so_far >> 24) & 0xFF,
+                            (read_so_far >> 16) & 0xFF,
+                            (read_so_far >> 8) & 0xFF,
+                            read_so_far & 0xFF,
+                        ])
+                        hdr_len = 5
+                    else:
+                        cmd = bytes([
+                            0x03,
+                            (read_so_far >> 16) & 0xFF,
+                            (read_so_far >> 8) & 0xFF,
+                            read_so_far & 0xFF,
+                        ])
+                        hdr_len = 4
 
-                rx = self.spi_transfer(cmd + (b"\x00" * n))
-                data = rx[hdr_len : hdr_len + n]
-                f.write(data)
-                hasher.update(data)
-                read_so_far += len(data)
-                if progress_cb:
-                    progress_cb(read_so_far, total_bytes)
+                    rx = self.spi_transfer(cmd + (b"\x00" * n))
+                    data = rx[hdr_len : hdr_len + n]
+                    if len(data) != n:
+                        raise RuntimeError(
+                            f"Short SPI transfer at offset 0x{read_so_far:X}: expected {n} bytes, got {len(data)}"
+                        )
+                    f.write(data)
+                    hasher.update(data)
+                    read_so_far += len(data)
+                    if progress_cb:
+                        progress_cb(read_so_far, total_bytes)
+        finally:
+            if use_en4b_mode:
+                try:
+                    self.spi_transfer(bytes([0xE9]))  # EX4B: restore 3-byte address mode
+                except Exception:
+                    pass
 
         return hasher.hexdigest()
 
@@ -443,31 +579,57 @@ def detect_host_tools() -> dict[str, Any]:
     }
 
 
-def detect_usb_programmers() -> list[dict[str, str]]:
+def _can_open_ch341_dll(dll_path: str | None = None) -> bool:
+    """Return True if WCH CH341DLL is installed and can currently open device 0 (caller must hold hw_lock)."""
+    if platform.system() != "Windows":
+        return False
+    path = dll_path or _find_ch341_dll()
+    if not path:
+        return False
+    try:
+        dll = ctypes.WinDLL(path)
+        dll.CH341OpenDevice.argtypes = [ctypes.c_ulong]
+        dll.CH341OpenDevice.restype = ctypes.c_void_p
+        dll.CH341CloseDevice.argtypes = [ctypes.c_ulong]
+        h = dll.CH341OpenDevice(0)
+        if h and h not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+            dll.CH341CloseDevice(0)
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def detect_usb_programmers(hw_lock: threading.Lock | None = None) -> list[dict[str, str]]:
     """Detect connected USB programmers or Linux /dev/spidev* devices."""
     devices: list[dict[str, str]] = []
     system = platform.system()
 
-    # Fast path (<10ms): probe WCH CH341DLL directly if installed on Windows
+    # Fast path (<10ms): probe WCH CH341DLL directly if installed on Windows.
+    # Guard with non-blocking hw_lock so GET /health NEVER calls CH341OpenDevice(0)/
+    # CH341CloseDevice(0) while an active dump owns the in-process WCH DLL handle!
     if system == "Windows":
         dll_path = _find_ch341_dll()
         if dll_path:
-            try:
-                dll = ctypes.WinDLL(dll_path)
-                dll.CH341OpenDevice.argtypes = [ctypes.c_ulong]
-                dll.CH341OpenDevice.restype = ctypes.c_void_p
-                dll.CH341CloseDevice.argtypes = [ctypes.c_ulong]
-                h = dll.CH341OpenDevice(0)
-                if h and h not in (-1, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
-                    dll.CH341CloseDevice(0)
-                    devices.append({
-                        "name": "CH341A / CH341B",
-                        "hint": "CH341A / CH341B (WCH CH341PAR Driver — SPI Mode)",
-                        "status": "OK",
-                        "instance_id": "USB\\VID_1A86&PID_5512",
-                    })
-            except Exception:
-                pass
+            if hw_lock is not None and not hw_lock.acquire(blocking=False):
+                devices.append({
+                    "name": "CH341A / CH341B",
+                    "hint": "CH341A / CH341B (WCH CH341PAR Driver — Busy / Active Operation)",
+                    "status": "BUSY",
+                    "instance_id": "USB\\VID_1A86&PID_5512",
+                })
+            else:
+                try:
+                    if _can_open_ch341_dll(dll_path):
+                        devices.append({
+                            "name": "CH341A / CH341B",
+                            "hint": "CH341A / CH341B (WCH CH341PAR Driver — SPI Mode)",
+                            "status": "OK",
+                            "instance_id": "USB\\VID_1A86&PID_5512",
+                        })
+                finally:
+                    if hw_lock is not None:
+                        hw_lock.release()
 
     # Fast path (<10ms): use pyusb directly when available instead of spawning PowerShell
     if system == "Windows" and _pyusb_available():
@@ -492,8 +654,9 @@ def detect_usb_programmers() -> list[dict[str, str]]:
                 0xA466: {None: ("XGecu Programmer", "XGecu (T48 / TL866II+ / T56)")},
                 0x0403: {None: ("FTDI USB", "FTDI (FT2232H / FT232H / Tigard / Bus Pirate)")},
                 0x0483: {None: ("STMicroelectronics", "ST-Link / STM32 Programmer")},
+                0x10C4: {None: ("Silicon Labs USB", "CP210x Serial / Serprog Bridge")},
+                0x04D8: {None: ("Microchip USB", "PICkit2 / Microchip SPI Programmer")},
             }
-            # Deduplicate with any WCH DLL detection above
             seen_ids = {d["instance_id"] for d in devices}
             for dev in usb.core.find(find_all=True, backend=backend) or []:
                 vid = int(dev.idVendor)
@@ -514,7 +677,8 @@ def detect_usb_programmers() -> list[dict[str, str]]:
                     "instance_id": inst_id,
                 })
                 seen_ids.add(inst_id)
-            return devices
+            if devices:
+                return devices
         except Exception as exc:
             logger.debug("Fast pyusb scan failed, falling back to PowerShell: %s", exc)
 
@@ -589,15 +753,27 @@ def detect_usb_programmers() -> list[dict[str, str]]:
 
 # ── Programmer Command Builder ───────────────────────────────────────────────
 
+def _validate_serial_port(dev: str) -> str:
+    cleaned = dev.strip()
+    if not cleaned or ".." in cleaned or "\x00" in cleaned or not _SERIAL_PORT_RE.match(cleaned):
+        raise ValueError(
+            "Invalid serial port path (expected e.g. /dev/ttyUSB0, /dev/ttyACM0, COM4, or \\\\.\\COM10)"
+        )
+    return cleaned
+
+
 def build_flashrom_programmer_arg(programmer: str, options: dict[str, Any]) -> str:
-    """Translate a FirmwareGuard programmer preset ID into a flashrom -p argument."""
+    """Translate a FirmwareGuard programmer preset ID into a safe flashrom -p argument."""
     if programmer in ("ch341a_spi", "ch341b"):
         return "ch341a_spi"
     if programmer == "rpi_spi":
         dev = str(options.get("spi_device") or "/dev/spidev0.0").strip()
-        speed = int(options.get("spi_speed_khz") or 8000)
+        raw_speed = options.get("spi_speed_khz")
+        speed = 8000 if raw_speed in (None, "") else int(raw_speed)
         if not re.match(r"^/dev/spidev\d+\.\d+$", dev):
             raise ValueError("Invalid Linux SPI device path (expected /dev/spidev0.0)")
+        if not (1 <= speed <= 100000):
+            raise ValueError("Invalid spi_speed_khz (must be between 1 and 100000)")
         return f"linux_spi:dev={dev},spispeed={speed}"
     if programmer == "ft2232_spi":
         model = str(options.get("ftdi_type") or "2232H").strip()
@@ -606,30 +782,54 @@ def build_flashrom_programmer_arg(programmer: str, options: dict[str, Any]) -> s
             raise ValueError("Invalid FTDI model or port")
         return f"ft2232_spi:type={model},port={port}"
     if programmer == "buspirate_spi":
-        dev = str(options.get("serial_port") or "/dev/ttyUSB0").strip()
+        dev = _validate_serial_port(str(options.get("serial_port") or "/dev/ttyUSB0"))
         speed = str(options.get("spi_speed") or "2M").strip()
-        if not re.match(r"^[A-Za-z0-9_./:-]+$", dev) or not re.match(r"^[0-9]+[kKmM]?$", speed):
-            raise ValueError("Invalid Bus Pirate serial port or speed")
+        if not re.match(r"^[1-9][0-9]*[kKmM]?$", speed):
+            raise ValueError("Invalid Bus Pirate SPI speed")
         return f"buspirate_spi:dev={dev},spispeed={speed}"
     if programmer == "serprog":
-        dev = str(options.get("serial_port") or "/dev/ttyACM0").strip()
-        baud = int(options.get("baudrate") or 2000000)
-        if not re.match(r"^[A-Za-z0-9_./:-]+$", dev):
-            raise ValueError("Invalid serprog serial port")
+        dev = _validate_serial_port(str(options.get("serial_port") or "/dev/ttyACM0"))
+        raw_baud = options.get("baudrate")
+        baud = 2000000 if raw_baud in (None, "") else int(raw_baud)
+        if not (300 <= baud <= 12000000):
+            raise ValueError("Invalid serprog baudrate (must be between 300 and 12000000)")
         return f"serprog:dev={dev}:{baud}"
     if programmer in ("dediprog", "stlinkv3_spi", "ch347_spi", "pickit2_spi"):
         return programmer
     if programmer == "custom_flashrom":
         custom = str(options.get("custom_programmer") or "").strip()
-        if not custom or not re.match(r"^[A-Za-z0-9_:=,./+-]+$", custom):
+        if not custom or ".." in custom or not re.match(r"^[A-Za-z0-9_:=,./+-]+$", custom):
             raise ValueError("Invalid custom flashrom -p programmer argument")
+        prog_name = custom.split(":", 1)[0].lower()
+        if prog_name not in SAFE_CUSTOM_FLASHROM_PROGRAMMERS:
+            raise ValueError(
+                f"Programmer '{prog_name}' is not allowed in custom_flashrom "
+                "(internal/dummy/host-bus programmers are blocked for host safety)."
+            )
+        # Validate dev= sub-option when linux_spi/buspirate_spi/serprog is used via custom_flashrom
+        if ":" in custom:
+            for part in custom.split(":", 1)[1].split(","):
+                if part.lower().startswith("image="):
+                    raise ValueError("'image=' option is not permitted in custom_flashrom")
+                if part.lower().startswith("dev="):
+                    dev_val = part.split("=", 1)[1]
+                    if prog_name == "linux_spi":
+                        if not re.match(r"^/dev/spidev\d+\.\d+$", dev_val):
+                            raise ValueError("Invalid linux_spi dev= path (expected /dev/spidevX.Y)")
+                    elif prog_name in ("buspirate_spi", "serprog"):
+                        dev_only = dev_val.split(":", 1)[0]
+                        _validate_serial_port(dev_only)
         return custom
     raise ValueError(f"Programmer '{programmer}' does not use flashrom")
 
 
 def _validate_chip_name(chip: str) -> str:
     cleaned = chip.strip()
-    if cleaned and not re.match(r"^[A-Za-z0-9_.@()+/\- ]+$", cleaned):
+    if not cleaned:
+        return ""
+    if cleaned.startswith("-") or cleaned.startswith("/") or ".." in cleaned or "\\" in cleaned:
+        raise ValueError("Invalid chip name (leading '-'/'/' or path traversal is not allowed)")
+    if not re.match(r"^[A-Za-z0-9_.@()+/\- ]+$", cleaned):
         raise ValueError("Invalid chip name characters")
     return cleaned
 
@@ -663,12 +863,28 @@ def _parse_flashrom_probe(output: str) -> dict[str, Any]:
     }
 
 
-def _file_sha256(path: str) -> str:
+def _file_sha256_and_uniform(path: str) -> tuple[str, int | None]:
+    """Compute SHA-256 hex digest and detect if the entire file is uniform 0x00 or 0xFF."""
     h = hashlib.sha256()
+    first_byte: int | None = None
+    uniform = True
+    total = 0
     with open(path, "rb") as f:
         while chunk := f.read(65536):
             h.update(chunk)
-    return h.hexdigest()
+            total += len(chunk)
+            if uniform:
+                if first_byte is None:
+                    first_byte = chunk[0]
+                if chunk.count(first_byte) != len(chunk):
+                    uniform = False
+    uniform_byte = first_byte if (uniform and total > 0 and first_byte in (0x00, 0xFF)) else None
+    return h.hexdigest(), uniform_byte
+
+
+def _file_sha256(path: str) -> str:
+    digest, _ = _file_sha256_and_uniform(path)
+    return digest
 
 
 # ── Dump Job Manager ─────────────────────────────────────────────────────────
@@ -690,15 +906,21 @@ class DumpJob:
     error: str | None = None
     logs: list[str] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    deleted: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     active_proc: subprocess.Popen | None = field(default=None, repr=False)
+    _log_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def log(self, msg: str) -> None:
-        self.logs.append(msg)
-        if len(self.logs) > 400:
-            self.logs = self.logs[-400:]
+        with self._log_lock:
+            self.logs.append(msg)
+            if len(self.logs) > 400:
+                del self.logs[:-400]
 
     def to_dict(self) -> dict[str, Any]:
+        with self._log_lock:
+            logs_snapshot = "\n".join(self.logs)
         return {
             "job_id": self.job_id,
             "programmer": self.programmer,
@@ -713,7 +935,7 @@ class DumpJob:
             "verified_match": self.verified_match,
             "output_size": os.path.getsize(self.output_path) if self.output_path and os.path.isfile(self.output_path) else 0,
             "error": self.error,
-            "logs": "\n".join(self.logs),
+            "logs": logs_snapshot,
         }
 
 
@@ -724,6 +946,41 @@ class FlashBridgeManager:
         self._jobs: dict[str, DumpJob] = {}
         self._lock = threading.Lock()
         self._hw_lock = threading.Lock()
+
+    def _prune_old_jobs(self) -> None:
+        """Evict expired finished jobs and clean up their temporary directories."""
+        now = time.time()
+        to_remove: list[str] = []
+        with self._lock:
+            finished = [
+                (jid, j)
+                for jid, j in self._jobs.items()
+                if j.status in ("completed", "error", "cancelled")
+            ]
+            for jid, j in finished:
+                ref_ts = j.finished_at or j.created_at
+                if (now - ref_ts) > JOB_TTL_SECONDS:
+                    to_remove.append(jid)
+            remaining_finished = [(jid, j) for jid, j in finished if jid not in to_remove]
+            if len(remaining_finished) > MAX_RETAINED_JOBS:
+                remaining_finished.sort(key=lambda item: item[1].finished_at or item[1].created_at)
+                for jid, _ in remaining_finished[: len(remaining_finished) - MAX_RETAINED_JOBS]:
+                    to_remove.append(jid)
+            for jid in to_remove:
+                self._jobs.pop(jid, None)
+
+        for jid in to_remove:
+            shutil.rmtree(self.work_dir / jid, ignore_errors=True)
+
+    def _should_use_ch341_native(self, tools: dict[str, Any], opts: dict[str, Any]) -> bool:
+        """Select ch341_native when requested, when flashrom is missing, or when WCH DLL actively owns device 0."""
+        if _parse_bool(opts.get("prefer_native"), default=False):
+            return True
+        if not tools["flashrom"]:
+            return True
+        if tools["ch341_dll"] and _can_open_ch341_dll(tools["ch341_dll"]):
+            return True
+        return False
 
     def probe(self, programmer: str, chip: str = "", options: dict[str, Any] | None = None) -> dict[str, Any]:
         opts = options or {}
@@ -764,11 +1021,9 @@ class FlashBridgeManager:
                     "raw_output": combined,
                 }
 
-            # CH341A / CH341B: auto-select ch341_native when WCH CH341DLL is installed (since flashrom requires WinUSB),
+            # CH341A / CH341B: auto-select ch341_native when WCH CH341DLL actively opens device 0,
             # or when prefer_native is checked, or when flashrom isn't installed.
-            prefer_native = bool(opts.get("prefer_native", False))
-            use_native_first = bool(tools["ch341_dll"]) or prefer_native or not tools["flashrom"]
-            if programmer in ("ch341b", "ch341a_spi") and use_native_first:
+            if programmer in ("ch341b", "ch341a_spi") and self._should_use_ch341_native(tools, opts):
                 driver = CH341NativeDriver()
                 mode = driver.open()
                 try:
@@ -819,9 +1074,17 @@ class FlashBridgeManager:
         verify_double_read: bool = True,
         options: dict[str, Any] | None = None,
     ) -> DumpJob:
+        self._prune_old_jobs()
         opts = options or {}
         chip = _validate_chip_name(chip)
         tools = detect_host_tools()
+
+        if opts.get("size_bytes") is not None and str(opts.get("size_bytes")).strip() != "":
+            req_size = int(opts["size_bytes"])
+            if not (0 < req_size <= MAX_FLASH_SIZE_BYTES):
+                raise ValueError(
+                    f"Invalid size_bytes: must be between 1 and {MAX_FLASH_SIZE_BYTES} bytes (256 MiB)"
+                )
 
         if programmer in ("xgecu_t48", "xgecu_tl866", "custom_minipro"):
             backend = "minipro"
@@ -829,10 +1092,18 @@ class FlashBridgeManager:
                 raise RuntimeError("minipro CLI not found on PATH.")
             if not chip:
                 raise ValueError("Specify exact chip model for XGecu / minipro (e.g. W25Q64BV@SOIC8)")
-        elif programmer in ("ch341b", "ch341a_spi") and (
-            bool(tools["ch341_dll"]) or bool(opts.get("prefer_native", False)) or not tools["flashrom"]
-        ):
-            backend = "ch341_native"
+        elif programmer in ("ch341b", "ch341a_spi"):
+            use_native = _parse_bool(opts.get("prefer_native"), default=False) or not tools["flashrom"]
+            if not use_native and tools["ch341_dll"]:
+                # Only probe WCH DLL if hardware lock is free; otherwise check inside dump thread
+                if self._hw_lock.acquire(blocking=False):
+                    try:
+                        use_native = _can_open_ch341_dll(tools["ch341_dll"])
+                    finally:
+                        self._hw_lock.release()
+                else:
+                    use_native = True
+            backend = "ch341_native" if use_native else "flashrom"
         else:
             backend = "flashrom"
             if not tools["flashrom"]:
@@ -872,10 +1143,23 @@ class FlashBridgeManager:
                 if job.cancel_event.is_set():
                     proc.terminate()
                     break
-            proc.wait(timeout=30)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                job.log("Subprocess did not exit after terminate/EOF; sending SIGKILL.")
+                proc.kill()
+                proc.wait(timeout=10)
             return proc.returncode
         finally:
             job.active_proc = None
+
+    def _warn_if_uniform(self, job: DumpJob, uniform_byte: int | None) -> None:
+        if uniform_byte is not None:
+            job.log(
+                f"WARNING: Entire flash dump consists solely of 0x{uniform_byte:02X} bytes! "
+                "Even with matching Pass 1 & Pass 2 hashes, a uniform dump usually indicates a "
+                "loose SOIC-8 clip, missing 3.3V power, or unpowered/erased chip."
+            )
 
     def _run_dump_thread(self, job: DumpJob, verify_double_read: bool, opts: dict[str, Any]) -> None:
         job_dir = self.work_dir / job.job_id
@@ -897,6 +1181,10 @@ class FlashBridgeManager:
                             raise RuntimeError(
                                 f"Detected chip {info['chip_name']} ({info['jedec_id']}) but size is unknown; specify size_bytes."
                             )
+                        if total > MAX_FLASH_SIZE_BYTES:
+                            raise RuntimeError(
+                                f"Chip/requested size ({total:,} bytes) exceeds safety limit ({MAX_FLASH_SIZE_BYTES:,} bytes)."
+                            )
                         job.total_bytes = total
                         job.log(f"Detected {info['manufacturer']} {info['chip_name']} ({info['jedec_id']}, {total:,} bytes)")
 
@@ -906,6 +1194,7 @@ class FlashBridgeManager:
 
                         job.phase = "Reading flash chip (Pass 1)..."
                         sha1 = driver.read_flash(total, pass1_path, progress_cb=on_prog_p1, cancel_event=job.cancel_event)
+                        _, uniform_byte = _file_sha256_and_uniform(pass1_path)
                         job.log(f"Pass 1 complete — SHA256: {sha1}")
 
                         if verify_double_read:
@@ -924,11 +1213,8 @@ class FlashBridgeManager:
                                     f"Verification mismatch! Pass 1 ({sha1[:12]}) != Pass 2 ({sha2[:12]}). "
                                     "Reseat your SOIC-8 clip, shorten jumper wires, or lower SPI speed."
                                 )
-                            try:
-                                os.remove(pass2_path)
-                            except OSError:
-                                pass
 
+                        self._warn_if_uniform(job, uniform_byte)
                         job.sha256 = sha1
                         job.output_path = pass1_path
                         job.percent = 100.0
@@ -957,7 +1243,7 @@ class FlashBridgeManager:
                             f"flashrom exited with code {rc}. Check logs — if multiple chip definitions matched, select one in Chip Model."
                         )
 
-                    sha1 = _file_sha256(pass1_path)
+                    sha1, uniform_byte = _file_sha256_and_uniform(pass1_path)
                     sz = os.path.getsize(pass1_path)
                     job.total_bytes = sz
                     job.bytes_read = sz
@@ -977,15 +1263,12 @@ class FlashBridgeManager:
                         sha2 = _file_sha256(pass2_path)
                         job.log(f"Pass 2 complete — SHA256: {sha2}")
                         job.verified_match = (sha1 == sha2)
-                        try:
-                            os.remove(pass2_path)
-                        except OSError:
-                            pass
                         if not job.verified_match:
                             raise RuntimeError(
                                 f"Verification mismatch! Pass 1 ({sha1[:12]}) != Pass 2 ({sha2[:12]}). Reseat clip and retry."
                             )
 
+                    self._warn_if_uniform(job, uniform_byte)
                     job.sha256 = sha1
                     job.output_path = pass1_path
                     job.percent = 100.0
@@ -996,7 +1279,7 @@ class FlashBridgeManager:
                     minipro = shutil.which("minipro")
                     assert minipro is not None
                     base_cmd = [minipro, "-p", job.chip]
-                    if opts.get("ignore_id"):
+                    if _parse_bool(opts.get("ignore_id"), default=False):
                         base_cmd.append("-y")
 
                     job.phase = f"Reading {job.chip} via XGecu / minipro (Pass 1)..."
@@ -1009,7 +1292,7 @@ class FlashBridgeManager:
                     if rc != 0 or not os.path.isfile(pass1_path):
                         raise RuntimeError(f"minipro exited with code {rc}. Verify chip orientation and model name.")
 
-                    sha1 = _file_sha256(pass1_path)
+                    sha1, uniform_byte = _file_sha256_and_uniform(pass1_path)
                     sz = os.path.getsize(pass1_path)
                     job.total_bytes = sz
                     job.bytes_read = sz
@@ -1029,15 +1312,12 @@ class FlashBridgeManager:
                         sha2 = _file_sha256(pass2_path)
                         job.log(f"Pass 2 complete — SHA256: {sha2}")
                         job.verified_match = (sha1 == sha2)
-                        try:
-                            os.remove(pass2_path)
-                        except OSError:
-                            pass
                         if not job.verified_match:
                             raise RuntimeError(
                                 f"Verification mismatch! Pass 1 ({sha1[:12]}) != Pass 2 ({sha2[:12]})."
                             )
 
+                    self._warn_if_uniform(job, uniform_byte)
                     job.sha256 = sha1
                     job.output_path = pass1_path
                     job.percent = 100.0
@@ -1053,6 +1333,17 @@ class FlashBridgeManager:
                 job.phase = "Failed"
                 job.error = str(exc)
                 job.log(f"ERROR: {exc}")
+            finally:
+                job.finished_at = time.time()
+                # Always remove pass2 temp file; remove entire job_dir on failure/cancel/deletion
+                if os.path.isfile(pass2_path):
+                    try:
+                        os.remove(pass2_path)
+                    except OSError:
+                        pass
+                if job.status != "completed" or job.deleted:
+                    job.output_path = None
+                    shutil.rmtree(job_dir, ignore_errors=True)
 
     def get_job(self, job_id: str) -> DumpJob | None:
         with self._lock:
@@ -1063,9 +1354,10 @@ class FlashBridgeManager:
         if not job:
             return None
         job.cancel_event.set()
-        if job.active_proc:
+        proc = job.active_proc
+        if proc:
             try:
-                job.active_proc.terminate()
+                proc.terminate()
             except Exception:
                 pass
         return job
@@ -1075,27 +1367,131 @@ class FlashBridgeManager:
             job = self._jobs.pop(job_id, None)
         if not job:
             return False
+        job.deleted = True
         job.cancel_event.set()
-        job_dir = self.work_dir / job_id
-        if job_dir.is_dir():
-            shutil.rmtree(job_dir, ignore_errors=True)
+        proc = job.active_proc
+        if proc:
+            try:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            except Exception:
+                pass
+        # If the job has already finished, clean up immediately; otherwise _run_dump_thread's finally handles it.
+        if job.finished_at is not None:
+            job_dir = self.work_dir / job_id
+            if job_dir.is_dir():
+                shutil.rmtree(job_dir, ignore_errors=True)
         return True
 
 
 # ── HTTP Server ──────────────────────────────────────────────────────────────
 
-def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = None):
+def _is_allowed_host_header(host_header: str, bind_addr: str = "") -> bool:
+    """Validate HTTP Host header against DNS rebinding attacks.
+
+    Allows loopback, host.docker.internal, local hostname, bound IP, RFC 1918 LAN,
+    and Tailscale CGNAT (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net).
+    """
+    raw = (host_header or "").strip()
+    if not raw:
+        return True
+    # Strip port (handling bracketed IPv6)
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return False
+        hostname = raw[1:end].lower()
+    else:
+        hostname = raw.split(":", 1)[0].lower()
+    hostname = hostname.rstrip(".")
+    if not hostname:
+        return False
+
+    local_names = {"localhost", "host.docker.internal", socket.gethostname().lower()}
+    if bind_addr and bind_addr not in ("0.0.0.0", "::"):
+        local_names.add(bind_addr.lower())
+    if hostname in local_names:
+        return True
+    if hostname.endswith((".ts.net", ".local", ".lan", ".home.arpa")):
+        return True
+
+    try:
+        ip_obj = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+
+    if ip_obj.is_loopback or ip_obj.is_private:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _TAILSCALE_IPV4_NET:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _TAILSCALE_IPV6_NET:
+        return True
+    return False
+
+
+def _is_allowed_origin(origin_header: str, bind_addr: str = "") -> bool:
+    """Reject cross-origin browser CSRF requests while permitting non-browser clients (no Origin)."""
+    raw = (origin_header or "").strip()
+    if not raw:
+        return True
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    return _is_allowed_host_header(parsed.hostname, bind_addr=bind_addr)
+
+
+def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = None, bind_addr: str = ""):
     class FlashBridgeHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             logger.info("%s - %s", self.address_string(), fmt % args)
 
-        def _check_auth(self) -> bool:
-            if not token:
-                return True
-            hdr = self.headers.get("X-Bridge-Token", "")
-            if hdr != token:
-                self._send_json({"detail": "Invalid or missing bridge token"}, HTTPStatus.UNAUTHORIZED)
+        def _check_security(self, *, mutating: bool = False) -> bool:
+            # 1. Anti-DNS-rebinding Host validation
+            host_hdr = self.headers.get("Host", "")
+            if host_hdr and not _is_allowed_host_header(host_hdr, bind_addr=bind_addr):
+                self._send_json({"detail": "Forbidden Host header"}, HTTPStatus.FORBIDDEN)
                 return False
+
+            # 2. Anti-CSRF Origin validation (rejects browser requests from external websites)
+            origin_hdr = self.headers.get("Origin", "")
+            if origin_hdr and not _is_allowed_origin(origin_hdr, bind_addr=bind_addr):
+                self._send_json({"detail": "Cross-origin request forbidden"}, HTTPStatus.FORBIDDEN)
+                return False
+
+            # 3. Constant-time shared-token auth when FLASH_BRIDGE_TOKEN is configured
+            if token:
+                hdr = self.headers.get("X-Bridge-Token", "")
+                if not hmac.compare_digest(hdr.encode("utf-8"), token.encode("utf-8")):
+                    self._send_json({"detail": "Invalid or missing bridge token"}, HTTPStatus.UNAUTHORIZED)
+                    return False
+
+            # 4. Require application/json Content-Type on mutating POST bodies to block simple-request CSRF
+            if mutating:
+                raw_len = self.headers.get("Content-Length", "0") or "0"
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self._send_json({"detail": "Invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
+                    return False
+                if length < 0:
+                    self._send_json({"detail": "Invalid Content-Length"}, HTTPStatus.BAD_REQUEST)
+                    return False
+                if length > MAX_JSON_BODY_BYTES:
+                    self._send_json(
+                        {"detail": f"Request body exceeds {MAX_JSON_BODY_BYTES} byte limit"},
+                        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                    )
+                    return False
+                ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if length > 0 and ct != "application/json":
+                    self._send_json(
+                        {"detail": "Content-Type must be application/json"},
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    )
+                    return False
             return True
 
         def _send_json(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
@@ -1110,11 +1506,16 @@ def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = Non
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
+            if length > MAX_JSON_BODY_BYTES:
+                raise OverflowError("Request body too large")
             raw = self.rfile.read(length)
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
 
         def do_GET(self) -> None:
-            if not self._check_auth():
+            if not self._check_security(mutating=False):
                 return
             path = urlparse(self.path).path.rstrip("/")
 
@@ -1126,7 +1527,7 @@ def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = Non
                     "arch": platform.machine(),
                     "hostname": socket.gethostname(),
                     "tools": detect_host_tools(),
-                    "usb_devices": detect_usb_programmers(),
+                    "usb_devices": detect_usb_programmers(hw_lock=manager._hw_lock),
                 })
                 return
 
@@ -1159,12 +1560,15 @@ def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = Non
             self._send_json({"detail": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
-            if not self._check_auth():
+            if not self._check_security(mutating=True):
                 return
             path = urlparse(self.path).path.rstrip("/")
 
             try:
                 body = self._read_json()
+            except OverflowError:
+                self._send_json({"detail": "Request body too large"}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
             except Exception:
                 self._send_json({"detail": "Invalid JSON body"}, HTTPStatus.BAD_REQUEST)
                 return
@@ -1194,7 +1598,7 @@ def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = Non
                     job = manager.start_dump(
                         programmer=str(body.get("programmer", "ch341b")),
                         chip=str(body.get("chip", "")),
-                        verify_double_read=bool(body.get("verify_double_read", True)),
+                        verify_double_read=_parse_bool(body.get("verify_double_read"), default=True),
                         options=body.get("options") or {},
                     )
                     self._send_json(job.to_dict(), HTTPStatus.ACCEPTED)
@@ -1216,7 +1620,7 @@ def make_handler(manager: FlashBridgeManager, token: str, shutdown_cb: Any = Non
             self._send_json({"detail": "Not found"}, HTTPStatus.NOT_FOUND)
 
         def do_DELETE(self) -> None:
-            if not self._check_auth():
+            if not self._check_security(mutating=False):
                 return
             path = urlparse(self.path).path.rstrip("/")
             m_job = re.match(r"^/jobs/([a-f0-9]+)$", path)
@@ -1247,14 +1651,24 @@ def _handle_stop_remote(port: int, token: str) -> None:
     try:
         with urllib.request.urlopen(req, timeout=3):
             logger.info("Sent shutdown signal to bridge on port %d.", port)
+    except urllib.error.HTTPError as exc:
+        if exc.code == HTTPStatus.UNAUTHORIZED:
+            logger.error(
+                "Bridge on port %d rejected /shutdown (HTTP 401 Unauthorized) — check FLASH_BRIDGE_TOKEN.",
+                port,
+            )
+        else:
+            logger.error("Bridge on port %d returned HTTP %d on /shutdown.", port, exc.code)
     except Exception:
         logger.info("No active bridge found on port %d.", port)
 
 
-def _is_port_in_use(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+def _is_port_in_use(bind: str, port: int) -> bool:
+    probe_host = "127.0.0.1" if bind in ("", "0.0.0.0", "::") else bind
+    family = socket.AF_INET6 if ":" in probe_host else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as s:
         s.settimeout(0.5)
-        return s.connect_ex(("127.0.0.1", port)) == 0
+        return s.connect_ex((probe_host, port)) == 0
 
 
 class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
@@ -1271,35 +1685,91 @@ class _ExclusiveThreadingHTTPServer(ThreadingHTTPServer):
         super().server_bind()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="FirmwareGuard Hardware Flash Bridge (CH341A/B, XGecu T48/TL866, Raspberry Pi SPI, FTDI, Bus Pirate, flashrom/minipro)"
-    )
-    parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default: 0.0.0.0 for Docker/LAN)")
-    parser.add_argument("--port", type=int, default=9998, help="HTTP port (default: 9998)")
-    parser.add_argument("--token", default=os.environ.get("FLASH_BRIDGE_TOKEN", ""), help="Optional shared secret header X-Bridge-Token")
-    parser.add_argument("--work-dir", default=os.path.join(tempfile.gettempdir(), "firmwareguard_flash_dumps"), help="Temporary directory for flash dumps")
-    parser.add_argument("--uri", default="", help="Optional custom protocol URI (firmwareguard-bridge://start or stop)")
-    parser.add_argument("--log-file", default="", help="Optional log file path (used when launched silently via pythonw)")
-    args = parser.parse_args()
+def parse_protocol_launch_argv(argv: list[str]) -> str:
+    """Strictly validate `--protocol-launch <uri>` argv before argparse runs.
 
-    if args.log_file or (sys.stdout is None):
-        log_path = args.log_file or os.path.join(tempfile.gettempdir(), "firmwareguard_flash_bridge.log")
+    Blocks Windows ShellExecuteEx `%1` quote-breakout attacks by requiring exactly
+    3 argv tokens (`[script, '--protocol-launch', uri]`) and an allowlisted
+    `firmwareguard-bridge://start` or `firmwareguard-bridge://stop` URI.
+    """
+    if len(argv) != 3:
+        raise ValueError("Protocol launch rejected: unexpected extra arguments")
+    raw_uri = argv[2].strip()
+    m = re.fullmatch(r"firmwareguard-bridge://(start|stop)/?", raw_uri, re.IGNORECASE)
+    if not m:
+        raise ValueError("Protocol launch rejected: URI must be firmwareguard-bridge://start or stop")
+    return m.group(1).lower()
+
+
+def main() -> None:
+    # Handle locked-down Windows URI protocol launches BEFORE argparse ever sees argv
+    if len(sys.argv) >= 2 and sys.argv[1] == "--protocol-launch":
+        try:
+            action = parse_protocol_launch_argv(sys.argv)
+        except ValueError as exc:
+            logger.error("%s", exc)
+            sys.exit(2)
+        bind = "0.0.0.0"
+        port = 9998
+        token = _load_env_token("FLASH_BRIDGE_TOKEN")
+        work_dir = os.path.join(tempfile.gettempdir(), "firmwareguard_flash_dumps")
+        log_file = os.path.join(tempfile.gettempdir(), "firmwareguard_flash_bridge.log")
+        uri_action = action
+    else:
+        parser = argparse.ArgumentParser(
+            description="FirmwareGuard Hardware Flash Bridge (CH341A/B, XGecu T48/TL866, Raspberry Pi SPI, FTDI, Bus Pirate, flashrom/minipro)"
+        )
+        parser.add_argument("--bind", default="0.0.0.0", help="Bind address (default: 0.0.0.0 for Docker/Tailscale/LAN)")
+        parser.add_argument("--port", type=int, default=9998, help="HTTP port (default: 9998)")
+        parser.add_argument(
+            "--token",
+            default="",
+            help="Shared secret header X-Bridge-Token (auto-loads FLASH_BRIDGE_TOKEN from env or ../.env if omitted)",
+        )
+        parser.add_argument("--work-dir", default=os.path.join(tempfile.gettempdir(), "firmwareguard_flash_dumps"), help="Temporary directory for flash dumps")
+        parser.add_argument("--uri", default="", help="Optional custom protocol URI (firmwareguard-bridge://start or stop)")
+        parser.add_argument("--log-file", default="", help="Optional log file path (used when launched silently via pythonw)")
+        args = parser.parse_args()
+        bind = args.bind
+        port = args.port
+        token = args.token.strip() or _load_env_token("FLASH_BRIDGE_TOKEN")
+        work_dir = args.work_dir
+        log_file = args.log_file
+        uri_action = args.uri.strip().lower().removeprefix("firmwareguard-bridge://").strip("/")
+        if uri_action not in ("", "start", "stop"):
+            logger.error("Invalid --uri action '%s' (expected 'start' or 'stop').", uri_action)
+            sys.exit(2)
+
+    if log_file or (sys.stdout is None):
+        log_path = log_file or os.path.join(tempfile.gettempdir(), "firmwareguard_flash_bridge.log")
         fh = logging.FileHandler(log_path, encoding="utf-8")
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
         logging.getLogger().addHandler(fh)
 
-    uri_action = args.uri.strip().lower().removeprefix("firmwareguard-bridge://").strip("/")
     if uri_action == "stop":
-        _handle_stop_remote(args.port, args.token)
+        _handle_stop_remote(port, token)
         return
 
-    if _is_port_in_use(args.port):
-        logger.info("Hardware Flash Bridge is already listening on port %d — reusing existing instance.", args.port)
+    if _is_port_in_use(bind, port):
+        logger.info("Hardware Flash Bridge is already listening on port %d — reusing existing instance.", port)
         return
+
+    if bind not in ("127.0.0.1", "::1", "localhost") and not token:
+        logger.warning(
+            "Flash Bridge is listening on %s:%d WITHOUT authentication! "
+            "Set FLASH_BRIDGE_TOKEN in .env (or pass --token) to protect LAN/Tailscale access.",
+            bind,
+            port,
+        )
 
     tools = detect_host_tools()
-    logger.info("FirmwareGuard Hardware Flash Bridge v%s starting on http://%s:%d", VERSION, args.bind, args.port)
+    logger.info(
+        "FirmwareGuard Hardware Flash Bridge v%s starting on http://%s:%d (auth=%s)",
+        VERSION,
+        bind,
+        port,
+        "enabled" if token else "disabled",
+    )
     logger.info(
         "Detected backends — flashrom: %s | minipro: %s | ch341_dll: %s | pyusb: %s",
         tools["flashrom"] or "not installed",
@@ -1308,7 +1778,7 @@ def main() -> None:
         "yes" if tools["pyusb"] else "no",
     )
 
-    manager = FlashBridgeManager(Path(args.work_dir))
+    manager = FlashBridgeManager(Path(work_dir))
     server_holder: list[ThreadingHTTPServer] = []
 
     def _shutdown() -> None:
@@ -1316,7 +1786,10 @@ def main() -> None:
         if server_holder:
             server_holder[0].shutdown()
 
-    server = _ExclusiveThreadingHTTPServer((args.bind, args.port), make_handler(manager, args.token, shutdown_cb=_shutdown))
+    server = _ExclusiveThreadingHTTPServer(
+        (bind, port),
+        make_handler(manager, token, shutdown_cb=_shutdown, bind_addr=bind),
+    )
     server_holder.append(server)
     try:
         server.serve_forever()

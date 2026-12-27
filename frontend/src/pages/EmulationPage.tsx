@@ -87,8 +87,20 @@ function isPrunedLogMessage(logs: string | null): boolean {
   )
 }
 
+function extractEmuError(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object' && 'response' in err) {
+    const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail
+    if (detail) return detail
+  }
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
 export default function EmulationPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <EmulationPageContent key={projectId} projectId={projectId} />
+}
+
+function EmulationPageContent({ projectId }: { projectId: string | undefined }) {
   const [searchParams, setSearchParams] = useSearchParams()
 
   const [sessions, setSessions] = useState<EmulationSession[]>([])
@@ -175,8 +187,8 @@ export default function EmulationPage() {
         const live = data.find((s) => s.status === 'running' || s.status === 'starting')
         return live?.id ?? null
       })
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractEmuError(err, 'Failed to load emulation sessions'))
     } finally {
       setLoading(false)
     }
@@ -220,27 +232,29 @@ export default function EmulationPage() {
       .catch(() => {})
   }, [projectId])
 
+  const activeSessionKeyId = activeSession?.id ?? null
+  const activeSessionStatus = activeSession?.status ?? null
+
   useEffect(() => {
-    if (!activeSession) {
+    if (!activeSessionKeyId || !activeSessionStatus) {
       setSessionLogs(null)
       return
     }
-    if (activeSession.status !== 'running') {
+    if (activeSessionStatus !== 'running') {
       setConsoleView('logs')
-      void fetchLogsForSession(activeSession.id)
+      void fetchLogsForSession(activeSessionKeyId)
     } else if (consoleView === 'logs') {
-      void fetchLogsForSession(activeSession.id)
+      void fetchLogsForSession(activeSessionKeyId)
     }
-  }, [activeSession?.id, activeSession?.status, consoleView, fetchLogsForSession])
+  }, [activeSessionKeyId, activeSessionStatus, consoleView, fetchLogsForSession])
+
+  const hasActiveSession = sessions.some((s) => s.status === 'running' || s.status === 'starting')
 
   useEffect(() => {
-    if (!projectId) return
-    const hasActive = sessions.some((s) => s.status === 'running' || s.status === 'starting')
-    if (!hasActive) return
-
+    if (!projectId || !hasActiveSession) return
     const interval = setInterval(loadSessions, 2000)
     return () => clearInterval(interval)
-  }, [projectId, sessions, loadSessions])
+  }, [projectId, hasActiveSession, loadSessions])
 
   const suggestedBinaries = useMemo(() => {
     if (binaries.length === 0) return []
@@ -270,11 +284,13 @@ export default function EmulationPage() {
     mode?: EmulationMode
     binaryPath?: string
     args?: string
+    portForwards?: PortForward[]
   }) => {
     if (!projectId) return
     const targetMode = overrides?.mode ?? mode
     const targetBin = (overrides?.binaryPath ?? binaryPath).trim()
     const targetArgs = (overrides?.args ?? arguments_).trim()
+    const targetPorts = overrides?.portForwards ?? portForwards
 
     if (targetMode === 'user' && !targetBin) {
       setError('Binary path is required for user-mode emulation.')
@@ -289,7 +305,7 @@ export default function EmulationPage() {
         mode: targetMode,
         binary_path: targetMode === 'user' ? targetBin : undefined,
         arguments: targetMode === 'user' && targetArgs ? targetArgs : undefined,
-        port_forwards: targetMode === 'system' && portForwards.length > 0 ? portForwards : undefined,
+        port_forwards: targetMode === 'system' && targetPorts.length > 0 ? targetPorts : undefined,
         kernel_name: targetMode === 'system' && kernelName ? kernelName : undefined,
         init_path: targetMode === 'system' && initPath.trim() ? initPath.trim() : undefined,
         pre_init_script:
@@ -300,13 +316,7 @@ export default function EmulationPage() {
       setConsoleView(session.status === 'running' ? 'terminal' : 'logs')
       await loadSessions()
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to start emulation'
-      if (typeof err === 'object' && err !== null && 'response' in err) {
-        const resp = (err as { response?: { data?: { detail?: string } } }).response
-        setError(resp?.data?.detail || msg)
-      } else {
-        setError(msg)
-      }
+      setError(extractEmuError(err, 'Failed to start emulation'))
     } finally {
       setStarting(false)
     }
@@ -314,26 +324,31 @@ export default function EmulationPage() {
 
   const handleRerunSession = async (session: EmulationSession) => {
     setMode(session.mode)
-    if (session.mode === 'user' && session.binary_path) {
-      setBinaryPath(session.binary_path)
+    if (session.mode === 'user') {
+      if (session.binary_path) setBinaryPath(session.binary_path)
+      setArguments(session.arguments ?? '')
+    } else if (session.port_forwards) {
+      setPortForwards(session.port_forwards)
     }
     await launchEmulation({
       mode: session.mode,
       binaryPath: session.binary_path ?? '',
-      args: '',
+      args: session.arguments ?? '',
+      portForwards: session.port_forwards ?? undefined,
     })
   }
 
   const handleStop = async (sessionId: string) => {
     if (!projectId) return
+    setError(null)
     try {
       await stopEmulation(projectId, sessionId)
       if (activeSessionId === sessionId) {
         setConsoleView('logs')
       }
       await loadSessions()
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractEmuError(err, 'Failed to stop emulation session'))
     }
   }
 
@@ -392,6 +407,7 @@ export default function EmulationPage() {
   const handleSavePreset = async () => {
     if (!projectId || !presetName.trim()) return
     setSavingPreset(true)
+    setError(null)
     try {
       await createPreset(projectId, {
         name: presetName.trim(),
@@ -410,8 +426,8 @@ export default function EmulationPage() {
       setPresetName('')
       setPresetDescription('')
       await loadPresets()
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractEmuError(err, 'Failed to save preset'))
     } finally {
       setSavingPreset(false)
     }
@@ -419,11 +435,12 @@ export default function EmulationPage() {
 
   const handleDeletePreset = async (presetId: string) => {
     if (!projectId) return
+    setError(null)
     try {
       await deletePreset(projectId, presetId)
       await loadPresets()
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractEmuError(err, 'Failed to delete preset'))
     }
   }
 
@@ -806,23 +823,23 @@ export default function EmulationPage() {
                   return (
                     <div
                       key={session.id}
-                      onClick={() => void handleSelectSession(session)}
-                      className={`px-5 py-3 transition-colors duration-100 cursor-pointer ${
+                      className={`px-5 py-3 transition-colors duration-100 ${
                         isSelected ? 'bg-[var(--cui-tint)]' : 'hover:bg-[var(--cui-tint)]/55'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-2.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectSession(session)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
+                        >
                           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dot}`} />
                           <span className="truncate font-mono text-xs font-medium text-foreground">
                             {session.binary_path || 'System boot'}
                           </span>
-                        </div>
+                        </button>
 
-                        <div
-                          className="flex items-center gap-1 shrink-0"
-                          onClick={(e) => e.stopPropagation()}
-                        >
+                        <div className="flex items-center gap-1 shrink-0">
                           {session.status === 'running' ? (
                             <Button
                               type="button"
@@ -848,7 +865,11 @@ export default function EmulationPage() {
                         </div>
                       </div>
 
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-[var(--cui-text-tertiary)]">
+                      <button
+                        type="button"
+                        onClick={() => void handleSelectSession(session)}
+                        className="mt-1 flex w-full flex-wrap items-center gap-x-2 text-left text-[11px] text-[var(--cui-text-tertiary)] cursor-pointer"
+                      >
                         <span className={meta.text}>{meta.label}</span>
                         <span>·</span>
                         <span>{session.mode === 'user' ? 'User' : 'System'}</span>
@@ -860,7 +881,7 @@ export default function EmulationPage() {
                         )}
                         <span>·</span>
                         <span>{formatDate(session.created_at)}</span>
-                      </div>
+                      </button>
                     </div>
                   )
                 })}
@@ -908,7 +929,7 @@ export default function EmulationPage() {
                     <button
                       type="button"
                       onClick={() => handleDeletePreset(preset.id)}
-                      className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 hover:bg-[var(--cui-tint)] hover:text-rose-400 cursor-pointer"
+                      className="shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[var(--cui-tint)] hover:text-rose-400 cursor-pointer"
                       title="Delete preset"
                       aria-label={`Delete preset ${preset.name}`}
                     >
@@ -1268,7 +1289,14 @@ function EmulationTerminal({
     termRef.current = term
 
     term.open(containerRef.current)
-    requestAnimationFrame(() => fitAddon.fit())
+    const rafId = requestAnimationFrame(() => {
+      if (intentionalCloseRef.current) return
+      try {
+        fitAddon.fit()
+      } catch {
+        // ignore zero-dimension container
+      }
+    })
 
     const MAX_RECONNECT_ATTEMPTS = 10
     const RECONNECT_BASE_DELAY = 1000
@@ -1284,6 +1312,7 @@ function EmulationTerminal({
       }
 
       ws.onmessage = (event) => {
+        if (intentionalCloseRef.current) return
         try {
           const msg = JSON.parse(event.data)
           if (msg.type === 'output' && msg.data) {
@@ -1296,8 +1325,18 @@ function EmulationTerminal({
         }
       }
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (intentionalCloseRef.current) return
+
+        if (event.code === 4401) {
+          window.dispatchEvent(new Event('fg:unauthorized'))
+          return
+        }
+
+        if (event.code === 4004) {
+          term.write('\r\n\x1b[90m[Emulation session ended]\x1b[0m\r\n')
+          return
+        }
 
         const attempt = reconnectAttemptRef.current
         if (attempt < MAX_RECONNECT_ATTEMPTS) {
@@ -1311,6 +1350,7 @@ function EmulationTerminal({
           term.write('\r\n\x1b[90m[Session disconnected — max reconnect attempts reached]\x1b[0m\r\n')
           getSessionLogs(projectId, session.id)
             .then((logText) => {
+              if (intentionalCloseRef.current || !termRef.current) return
               if (logText && logText !== '(no log available)') {
                 term.write('\r\n\x1b[33m--- QEMU Startup Log ---\x1b[0m\r\n')
                 term.write(logText.replace(/\n/g, '\r\n'))
@@ -1335,6 +1375,7 @@ function EmulationTerminal({
 
     return () => {
       intentionalCloseRef.current = true
+      cancelAnimationFrame(rafId)
       onData.dispose()
       if (reconnectTimerRef.current) {
         clearTimeout(reconnectTimerRef.current)

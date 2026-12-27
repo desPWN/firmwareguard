@@ -12,9 +12,13 @@ import uuid
 from dataclasses import asdict, dataclass, field
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.analysis_cache import AnalysisCache
+
+_SCAN_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB chunked scanning window
+_SCAN_OVERLAP_BYTES = 64 * 1024  # 64 KiB overlap for cross-boundary blocks
 
 
 @dataclass
@@ -119,28 +123,35 @@ class FirmwareMetadataService:
         firmware_storage_path: str,
         firmware_id: uuid.UUID,
         db: AsyncSession,
+        firmware_sha256: str = "",
     ) -> FirmwareImageMetadata:
         """Orchestrate all firmware metadata parsing.
 
         Checks cache first. If not cached, runs binwalk scan, U-Boot header/env
-        parsing, and MTD partition detection. Caches the result.
+        parsing, and MTD partition detection. Caches the result atomically.
         """
-        # Check cache
-        stmt = select(AnalysisCache).where(
-            AnalysisCache.firmware_id == firmware_id,
-            AnalysisCache.operation == "firmware_metadata",
+        cache_sha = firmware_sha256 or ""
+        stmt = (
+            select(AnalysisCache)
+            .where(
+                AnalysisCache.firmware_id == firmware_id,
+                AnalysisCache.operation == "firmware_metadata",
+            )
+            .order_by(AnalysisCache.created_at.desc())
         )
         result = await db.execute(stmt)
-        cached = result.scalar_one_or_none()
+        cached = result.scalars().first()
         if cached and cached.result:
             return self._from_cache(cached.result)
 
-        # Parse the firmware image
+        if not os.path.isfile(firmware_storage_path):
+            raise FileNotFoundError(f"Firmware file not found: {firmware_storage_path}")
+
         file_size = os.path.getsize(firmware_storage_path)
         sections = await self._run_binwalk_scan(firmware_storage_path)
-        uboot_header = self._detect_uboot_header(firmware_storage_path)
-        uboot_env = self._extract_uboot_env(firmware_storage_path)
-        mtd_partitions = self._parse_mtd_partitions(firmware_storage_path)
+        uboot_header, uboot_env, mtd_partitions = await asyncio.to_thread(
+            self._scan_binary_metadata_sync, firmware_storage_path
+        )
 
         metadata = FirmwareImageMetadata(
             file_size=file_size,
@@ -150,30 +161,51 @@ class FirmwareMetadataService:
             mtd_partitions=mtd_partitions,
         )
 
-        # Cache the result
-        cache_entry = AnalysisCache(
-            firmware_id=firmware_id,
-            operation="firmware_metadata",
-            result=self._to_cache(metadata),
+        payload = self._to_cache(metadata)
+        upsert_stmt = (
+            pg_insert(AnalysisCache)
+            .values(
+                firmware_id=firmware_id,
+                binary_path="IMAGE",
+                binary_sha256=cache_sha,
+                operation="firmware_metadata",
+                result=payload,
+            )
+            .on_conflict_do_update(
+                index_elements=["firmware_id", "binary_sha256", "operation"],
+                set_={"result": payload, "binary_path": "IMAGE"},
+            )
         )
-        db.add(cache_entry)
+        await db.execute(upsert_stmt)
         await db.flush()
 
         return metadata
 
+    def _scan_binary_metadata_sync(
+        self, path: str
+    ) -> tuple[UBootHeader | None, dict[str, str], list[MTDPartition]]:
+        return (
+            self._detect_uboot_header(path),
+            self._extract_uboot_env(path),
+            self._parse_mtd_partitions(path),
+        )
+
     async def _run_binwalk_scan(self, path: str) -> list[FirmwareSection]:
         """Run binwalk in scan-only CSV mode and parse the output."""
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 "binwalk", "--csv", path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
+            stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=120)
         except FileNotFoundError:
             return []
         except asyncio.TimeoutError:
-            proc.kill()
+            if proc is not None:
+                proc.kill()
+                await proc.wait()
             return []
 
         if proc.returncode != 0:
@@ -282,65 +314,74 @@ class FirmwareMetadataService:
         )
 
     def _extract_uboot_env(self, path: str) -> dict[str, str]:
-        """Scan firmware for U-Boot environment variable block.
+        """Scan firmware in bounded chunks for a U-Boot environment variable block.
 
         U-Boot env is typically a block of null-terminated key=value strings
         preceded by a 4-byte CRC and a 1-byte flags field (sometimes).
         """
+        best_abs_offset = -1
+        best_count = 0
+
         try:
             with open(path, "rb") as f:
-                data = f.read()
+                base_offset = 0
+                prev_tail = b""
+                while True:
+                    chunk = f.read(_SCAN_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buf = prev_tail + chunk
+                    buf_start = base_offset - len(prev_tail)
+
+                    for pattern in UBOOT_ENV_PATTERNS:
+                        idx = 0
+                        hits = 0
+                        while hits < 128:
+                            idx = buf.find(pattern, idx)
+                            if idx < 0:
+                                break
+                            hits += 1
+                            win_start = max(0, idx - 512)
+                            win_end = min(len(buf), idx + 4096)
+                            count = sum(
+                                1 for p2 in UBOOT_ENV_PATTERNS
+                                if buf.find(p2, win_start, win_end) >= 0
+                            )
+                            if count > best_count:
+                                best_count = count
+                                best_abs_offset = buf_start + idx
+                            idx += len(pattern)
+
+                    base_offset += len(chunk)
+                    prev_tail = buf[-_SCAN_OVERLAP_BYTES:] if len(buf) > _SCAN_OVERLAP_BYTES else buf
+
+                if best_abs_offset < 0 or best_count < 3:
+                    return {}
+
+                # Read a bounded 68 KiB window around the best match
+                read_start = max(0, best_abs_offset - 256)
+                f.seek(read_start)
+                window = f.read(65536 + 512)
         except OSError:
             return {}
 
-        env_vars: dict[str, str] = {}
-
-        # Search for common U-Boot env patterns to find the env block
-        best_offset = -1
-        best_count = 0
-        for pattern in UBOOT_ENV_PATTERNS:
-            idx = 0
-            while True:
-                idx = data.find(pattern, idx)
-                if idx < 0:
-                    break
-                # Count how many env patterns are near this location (within 4KB)
-                count = 0
-                for p2 in UBOOT_ENV_PATTERNS:
-                    pos = data.find(p2, max(0, idx - 512), idx + 4096)
-                    if pos >= 0:
-                        count += 1
-                if count > best_count:
-                    best_count = count
-                    best_offset = idx
-                idx += 1
-
-        if best_offset < 0 or best_count < 3:
-            return {}
-
-        # Back up to find the start of the env block
-        # U-Boot env starts with a 4-byte CRC (optionally + 1 byte flags)
-        # then the key=value\0 pairs begin
-        # Search backward for the CRC/start boundary (look for non-printable bytes)
-        start = best_offset
-        for offset in range(best_offset, max(0, best_offset - 256), -1):
-            byte = data[offset]
+        local_offset = best_abs_offset - read_start
+        start = local_offset
+        for offset in range(local_offset, max(0, local_offset - 256), -1):
+            byte = window[offset]
             if byte == 0 or (byte < 0x20 and byte not in (0x0A, 0x0D)):
                 start = offset + 1
                 break
 
-        # Parse null-terminated key=value pairs
-        end = min(start + 65536, len(data))  # U-Boot env is typically ≤64KB
+        env_vars: dict[str, str] = {}
+        end = min(start + 65536, len(window))
         pos = start
         while pos < end:
-            # Find the end of this string (null terminator)
-            null_pos = data.find(b"\x00", pos, end)
-            if null_pos < 0:
+            null_pos = window.find(b"\x00", pos, end)
+            if null_pos < 0 or null_pos == pos:
                 break
-            if null_pos == pos:
-                break  # Double null = end of env block
 
-            entry = data[pos:null_pos]
+            entry = window[pos:null_pos]
             try:
                 entry_str = entry.decode("ascii")
             except UnicodeDecodeError:
@@ -349,7 +390,6 @@ class FirmwareMetadataService:
 
             if "=" in entry_str:
                 key, _, value = entry_str.partition("=")
-                # Basic validation: key should be alphanumeric/underscore
                 if re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", key):
                     env_vars[key] = value
             pos = null_pos + 1
@@ -357,64 +397,71 @@ class FirmwareMetadataService:
         return env_vars
 
     def _parse_mtd_partitions(self, path: str) -> list[MTDPartition]:
-        """Search firmware for mtdparts= string and parse partition definitions.
+        """Search firmware in bounded chunks for mtdparts= string and parse partitions.
 
         Format: mtdparts=<mtddef>[;<mtddef>...]
         mtddef: <mtd-id>:<partdef>[,<partdef>...]
         partdef: <size>[@<offset>](<name>)[ro]
         """
+        mtdparts_raw: bytes | None = None
         try:
             with open(path, "rb") as f:
-                data = f.read()
+                prev_tail = b""
+                while True:
+                    chunk = f.read(_SCAN_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    buf = prev_tail + chunk
+                    idx = buf.find(b"mtdparts=")
+                    if idx >= 0:
+                        # Ensure we have up to 2048 bytes after the match
+                        after = buf[idx + 9:]
+                        if len(after) < 2048:
+                            after += f.read(2048 - len(after))
+                        mtdparts_raw = after[:2048]
+                        break
+                    prev_tail = buf[-32:] if len(buf) > 32 else buf
         except OSError:
             return []
 
-        # Search for mtdparts= string
-        idx = data.find(b"mtdparts=")
-        if idx < 0:
+        if mtdparts_raw is None:
             return []
 
-        # Extract the mtdparts string (up to null terminator or newline)
-        end = idx + 9  # skip "mtdparts="
-        while end < len(data) and end < idx + 2048:
-            if data[end] in (0, 0x0A, 0x0D):
+        end = 0
+        while end < len(mtdparts_raw):
+            if mtdparts_raw[end] in (0, 0x0A, 0x0D):
                 break
             end += 1
 
         try:
-            mtdparts_str = data[idx + 9:end].decode("ascii", errors="replace")
+            mtdparts_str = mtdparts_raw[:end].decode("ascii", errors="replace")
         except Exception:
             return []
 
         partitions: list[MTDPartition] = []
 
-        # Split by ; for multiple MTD devices
         for mtddef in mtdparts_str.split(";"):
-            # Remove mtd-id prefix (everything before first ':')
             if ":" in mtddef:
                 _, _, partdefs = mtddef.partition(":")
             else:
                 partdefs = mtddef
 
-            # Parse each partition definition
             for partdef in partdefs.split(","):
                 partdef = partdef.strip()
                 if not partdef:
                     continue
 
-                # Match: <size>[@<offset>](<name>)
                 m = re.match(
-                    r"([0-9a-fA-Fx]+[kKmMgG]?)(?:@([0-9a-fA-Fx]+[kKmMgG]?))?\(([^)]+)\)",
+                    r"((?:0[xX][0-9a-fA-F]+|\d+)[kKmMgG]?)(?:@((?:0[xX][0-9a-fA-F]+|\d+)[kKmMgG]?))?\(([^)]+)\)",
                     partdef,
                 )
                 if not m:
-                    # Try: -(<name>) for "rest of device"
                     m2 = re.match(r"-\(([^)]+)\)", partdef)
                     if m2:
                         partitions.append(MTDPartition(
                             name=m2.group(1),
                             offset=None,
-                            size=0,  # 0 means "rest of device"
+                            size=0,
                         ))
                     continue
 
@@ -424,6 +471,8 @@ class FirmwareMetadataService:
 
                 size = self._parse_size(size_str)
                 offset = self._parse_size(offset_str) if offset_str else None
+                if size is None:
+                    continue
 
                 partitions.append(MTDPartition(
                     name=name,
@@ -434,7 +483,7 @@ class FirmwareMetadataService:
         return partitions
 
     @staticmethod
-    def _parse_size(s: str) -> int:
+    def _parse_size(s: str) -> int | None:
         """Parse a size string like '0x40000', '256k', '4m' into bytes."""
         s = s.strip()
         if not s:
@@ -451,9 +500,12 @@ class FirmwareMetadataService:
             multiplier = 1024 * 1024 * 1024
             s = s[:-1]
 
-        if s.startswith("0x") or s.startswith("0X"):
-            return int(s, 16) * multiplier
-        return int(s) * multiplier
+        try:
+            if s.startswith(("0x", "0X")):
+                return int(s, 16) * multiplier
+            return int(s, 10) * multiplier
+        except ValueError:
+            return None
 
     def _to_cache(self, metadata: FirmwareImageMetadata) -> dict:
         """Serialize metadata to JSON-compatible dict for caching."""

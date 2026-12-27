@@ -14,27 +14,89 @@
 
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
-import ghidra.program.model.data.DataUtilities;
 import ghidra.program.model.listing.*;
-import ghidra.program.model.mem.Memory;
-import ghidra.program.model.mem.MemoryBlock;
 import ghidra.program.model.symbol.Reference;
 import ghidra.program.model.symbol.ReferenceIterator;
 import ghidra.program.model.symbol.ReferenceManager;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 
 public class FindStringRefs extends GhidraScript {
 
-    private static final int MAX_STRINGS = 500;
+    private static final int MAX_MATCHED_STRINGS = 500;
+    private static final int MAX_STRINGS_SCANNED = 250_000;
     private static final int MAX_REFS_PER_STRING = 50;
     private static final int MAX_TOTAL_REFS = 200;
+    private static final int MAX_PATTERN_LENGTH = 500;
+    private static final int MAX_REGEX_STEPS_PER_STRING = 100_000;
+
+    private static class RegexBudgetExceeded extends RuntimeException {}
+
+    /** CharSequence wrapper that caps backtracking steps to prevent ReDoS. */
+    private static class BoundedCharSequence implements CharSequence {
+        private final CharSequence inner;
+        private int remaining;
+
+        BoundedCharSequence(CharSequence inner, int maxSteps) {
+            this.inner = inner;
+            this.remaining = maxSteps;
+        }
+
+        @Override
+        public int length() {
+            return inner.length();
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (--remaining < 0) {
+                throw new RegexBudgetExceeded();
+            }
+            return inner.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return new BoundedCharSequence(inner.subSequence(start, end), Math.max(remaining, 0));
+        }
+
+        @Override
+        public String toString() {
+            return inner.toString();
+        }
+    }
+
+    private String[] resolveScriptArgs() throws Exception {
+        String argsFile = System.getenv("FIRMWAREGUARD_SCRIPT_ARGS_FILE");
+        if (argsFile != null && !argsFile.isEmpty()) {
+            Path p = Paths.get(argsFile);
+            if (Files.isRegularFile(p)) {
+                List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
+                List<String> decoded = new ArrayList<>();
+                for (String line : lines) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        decoded.add(new String(
+                            Base64.getDecoder().decode(trimmed),
+                            StandardCharsets.UTF_8
+                        ));
+                    }
+                }
+                return decoded.toArray(new String[0]);
+            }
+        }
+        return getScriptArgs();
+    }
 
     @Override
     public void run() throws Exception {
-        String[] args = getScriptArgs();
+        String[] args = resolveScriptArgs();
         if (args.length < 1) {
             println("ERROR: Regex pattern argument required");
             println("Usage: -postScript FindStringRefs.java <regex_pattern>");
@@ -42,6 +104,11 @@ public class FindStringRefs extends GhidraScript {
         }
 
         String patternStr = args[0];
+        if (patternStr.length() > MAX_PATTERN_LENGTH) {
+            println("ERROR: Regex pattern too long (max " + MAX_PATTERN_LENGTH + " chars)");
+            return;
+        }
+
         Pattern pattern;
         try {
             pattern = Pattern.compile(patternStr, Pattern.CASE_INSENSITIVE);
@@ -54,18 +121,20 @@ public class FindStringRefs extends GhidraScript {
         ReferenceManager refManager = currentProgram.getReferenceManager();
         FunctionManager funcManager = currentProgram.getFunctionManager();
 
-        // Find all defined strings matching the pattern
         List<Map<String, Object>> results = new ArrayList<>();
         int totalRefs = 0;
+        int matchedStrings = 0;
+        int scannedStrings = 0;
 
         DataIterator dataIter = listing.getDefinedData(true);
-        int stringsChecked = 0;
 
-        while (dataIter.hasNext() && stringsChecked < MAX_STRINGS && totalRefs < MAX_TOTAL_REFS) {
+        while (dataIter.hasNext()
+               && matchedStrings < MAX_MATCHED_STRINGS
+               && scannedStrings < MAX_STRINGS_SCANNED
+               && totalRefs < MAX_TOTAL_REFS) {
             Data data = dataIter.next();
             if (monitor.isCancelled()) break;
 
-            // Check if this is a string data type
             if (!data.hasStringValue()) continue;
 
             String strValue;
@@ -77,28 +146,37 @@ public class FindStringRefs extends GhidraScript {
                 continue;
             }
 
-            stringsChecked++;
+            scannedStrings++;
 
-            // Test against pattern
-            if (!pattern.matcher(strValue).find()) continue;
+            boolean matched;
+            try {
+                matched = pattern.matcher(
+                    new BoundedCharSequence(strValue, MAX_REGEX_STEPS_PER_STRING)
+                ).find();
+            } catch (RegexBudgetExceeded e) {
+                // Skip pathological backtracking on this string
+                continue;
+            }
 
-            // Found a matching string — get references to it
+            if (!matched) continue;
+
+            matchedStrings++;
+
             Address strAddr = data.getAddress();
-            Reference[] refs = refManager.getReferencesTo(strAddr);
-
-            if (refs.length == 0) continue;
+            ReferenceIterator refIter = refManager.getReferencesTo(strAddr);
+            if (!refIter.hasNext()) continue;
 
             List<Map<String, String>> refList = new ArrayList<>();
             int refsForThis = 0;
 
-            for (Reference ref : refs) {
+            while (refIter.hasNext()) {
+                Reference ref = refIter.next();
                 if (refsForThis >= MAX_REFS_PER_STRING || totalRefs >= MAX_TOTAL_REFS) break;
 
                 Address fromAddr = ref.getFromAddress();
                 Function containingFunc = funcManager.getFunctionContaining(fromAddr);
                 if (containingFunc == null) continue;
 
-                // Get the instruction at the reference site
                 Instruction insn = listing.getInstructionAt(fromAddr);
                 String insnStr = (insn != null) ? insn.toString() : "unknown";
 
@@ -122,13 +200,11 @@ public class FindStringRefs extends GhidraScript {
             }
         }
 
-        // Output JSON
         println("===STRING_REFS_START===");
         println(toJson(results));
         println("===STRING_REFS_END===");
     }
 
-    // Simple JSON serializer for our data structure
     private String toJson(List<Map<String, Object>> results) {
         StringBuilder sb = new StringBuilder();
         sb.append("[");
@@ -139,7 +215,7 @@ public class FindStringRefs extends GhidraScript {
 
             Map<String, Object> entry = results.get(i);
             sb.append("\"string_value\":").append(jsonString((String) entry.get("string_value"))).append(",");
-            sb.append("\"string_address\":\"").append(entry.get("string_address")).append("\",");
+            sb.append("\"string_address\":").append(jsonString((String) entry.get("string_address"))).append(",");
 
             @SuppressWarnings("unchecked")
             List<Map<String, String>> refs = (List<Map<String, String>>) entry.get("references");
@@ -150,8 +226,8 @@ public class FindStringRefs extends GhidraScript {
                 Map<String, String> ref = refs.get(j);
                 sb.append("{");
                 sb.append("\"function\":").append(jsonString(ref.get("function"))).append(",");
-                sb.append("\"function_address\":\"").append(ref.get("function_address")).append("\",");
-                sb.append("\"ref_address\":\"").append(ref.get("ref_address")).append("\",");
+                sb.append("\"function_address\":").append(jsonString(ref.get("function_address"))).append(",");
+                sb.append("\"ref_address\":").append(jsonString(ref.get("ref_address"))).append(",");
                 sb.append("\"instruction\":").append(jsonString(ref.get("instruction")));
                 sb.append("}");
             }
@@ -166,13 +242,16 @@ public class FindStringRefs extends GhidraScript {
     private String jsonString(String s) {
         if (s == null) return "null";
         StringBuilder sb = new StringBuilder("\"");
-        for (char c : s.toCharArray()) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
             switch (c) {
-                case '"': sb.append("\\\""); break;
+                case '"':  sb.append("\\\""); break;
                 case '\\': sb.append("\\\\"); break;
                 case '\n': sb.append("\\n"); break;
                 case '\r': sb.append("\\r"); break;
                 case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
                 default:
                     if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));

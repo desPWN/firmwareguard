@@ -119,16 +119,20 @@ UART serial console (live device interaction):
 - The device_path (e.g. /dev/ttyUSB0) and baudrate are specified when calling uart_connect, NOT when starting the bridge
 
 Setup instructions to give the user:
-1. Start the bridge on the host: python3 scripts/firmwareguard-uart-bridge.py --bind 0.0.0.0 --port 9999
-2. The bridge will print "UART bridge listening on ..." when ready
+1. Configure a shared secret UART_BRIDGE_TOKEN in .env (the bridge auto-loads it from .env, or pass --token)
+2. Start the bridge on the host bound to the docker0 bridge IP (Linux: e.g. --bind 172.17.0.1) or 127.0.0.1 (Windows/macOS Docker Desktop) instead of 0.0.0.0:
+   python3 scripts/firmwareguard-uart-bridge.py --bind 127.0.0.1 --port 9999
+   (On Linux Docker hosts where containers reach host.docker.internal via docker0, bind to the docker0 IP and keep UART_BRIDGE_TOKEN set.)
+3. The bridge will print "UART bridge listening on ..." when ready
 
 If uart_connect or uart_status returns "Bridge unreachable", instruct the user to check these things:
 1. Is the bridge running? (user should see the "listening" message)
 2. UART_BRIDGE_HOST in .env must be 'host.docker.internal' (NOT 'localhost') — the backend runs in Docker and 'localhost' refers to the container itself
-3. An iptables rule is needed to allow Docker bridge traffic to reach the host:
+3. Ensure UART_BRIDGE_TOKEN matches between .env and the bridge
+4. On Linux, an iptables rule restricted to docker0 may be needed to allow Docker bridge traffic to reach the host:
    sudo iptables -I INPUT -i docker0 -p tcp --dport 9999 -j ACCEPT
-4. After changing .env, restart the backend: docker compose restart backend
-5. After restarting the backend, the user must reconnect MCP (e.g. /mcp in Claude Code)
+5. After changing .env, restart the backend: docker compose restart backend
+6. After restarting the backend, the user must reconnect MCP (e.g. /mcp in Claude Code)
 
 Once connected, use uart_send_command for interactive shell commands, uart_read for passive output capture (boot logs), and uart_send_break to interrupt U-Boot autoboot. Always uart_disconnect when done.
 

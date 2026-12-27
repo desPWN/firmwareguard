@@ -23,21 +23,29 @@ type Tab = 'files' | 'binaries' | 'binary-detail'
 
 export default function ComparisonPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <ComparisonPageContent key={projectId} projectId={projectId} />
+}
 
+function ComparisonPageContent({ projectId }: { projectId: string | undefined }) {
   const [firmwareList, setFirmwareList] = useState<FirmwareDetail[]>([])
   const [fwAId, setFwAId] = useState('')
   const [fwBId, setFwBId] = useState('')
   const [loading, setLoading] = useState(false)
   const [fsDiff, setFsDiff] = useState<FirmwareDiff | null>(null)
   const [binDiff, setBinDiff] = useState<BinaryDiff | null>(null)
+  const [binPath, setBinPath] = useState<string | null>(null)
   const [binLoading, setBinLoading] = useState(false)
+  const [binError, setBinError] = useState<string | null>(null)
   const [tab, setTab] = useState<Tab>('files')
   const [error, setError] = useState<string | null>(null)
   const [statusFilter, setStatusFilter] = useState<string>('all')
 
   useEffect(() => {
-    if (projectId) {
-      listFirmware(projectId).then((list) => {
+    if (!projectId) return
+    let cancelled = false
+    listFirmware(projectId)
+      .then((list) => {
+        if (cancelled) return
         const unpacked = list.filter((fw) => fw.extracted_path)
         setFirmwareList(unpacked)
         if (unpacked.length >= 2) {
@@ -45,6 +53,15 @@ export default function ComparisonPage() {
           setFwBId(unpacked[1].id)
         }
       })
+      .catch((e: unknown) => {
+        if (cancelled) return
+        const msg =
+          (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+          (e instanceof Error ? e.message : 'Failed to load firmware versions')
+        setError(msg)
+      })
+    return () => {
+      cancelled = true
     }
   }, [projectId])
 
@@ -54,6 +71,8 @@ export default function ComparisonPage() {
     setError(null)
     setFsDiff(null)
     setBinDiff(null)
+    setBinPath(null)
+    setBinError(null)
     setTab('files')
     try {
       const result = await diffFirmware(projectId, fwAId, fwBId)
@@ -70,12 +89,17 @@ export default function ComparisonPage() {
     if (!projectId || !fwAId || !fwBId) return
     setBinLoading(true)
     setBinDiff(null)
+    setBinPath(path)
+    setBinError(null)
     setTab('binary-detail')
     try {
       const result = await diffBinary(projectId, fwAId, fwBId, path)
       setBinDiff(result)
-    } catch {
-      // ignore
+    } catch (e: unknown) {
+      const msg =
+        (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+        (e instanceof Error ? e.message : 'Binary diff failed')
+      setBinError(msg)
     } finally {
       setBinLoading(false)
     }
@@ -341,11 +365,16 @@ export default function ComparisonPage() {
                       return (
                         <div
                           key={i}
-                          className="flex items-center justify-between rounded px-3 py-2 hover:bg-muted/50 cursor-pointer"
-                          onClick={() => handleBinaryDiff(entry.path)}
+                          className="flex items-center justify-between gap-3 rounded px-3 py-2 hover:bg-muted/50"
                         >
-                          <span className="font-mono text-xs">{entry.path}</span>
-                          <div className="flex items-center gap-3 text-xs">
+                          <button
+                            type="button"
+                            onClick={() => void handleBinaryDiff(entry.path)}
+                            className="min-w-0 flex-1 truncate text-left font-mono text-xs hover:text-foreground cursor-pointer"
+                          >
+                            {entry.path}
+                          </button>
+                          <div className="flex items-center gap-3 text-xs shrink-0">
                             <span className="text-muted-foreground">
                               {entry.size_a != null ? formatFileSize(entry.size_a) : '?'} &rarr;{' '}
                               {entry.size_b != null ? formatFileSize(entry.size_b) : '?'}
@@ -355,7 +384,13 @@ export default function ComparisonPage() {
                                 {delta > 0 ? '+' : ''}{delta.toFixed(1)}%
                               </span>
                             )}
-                            <Button size="sm" variant="outline" className="h-6 text-xs">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              className="h-6 text-xs"
+                              onClick={() => void handleBinaryDiff(entry.path)}
+                            >
                               Diff
                             </Button>
                           </div>
@@ -374,7 +409,7 @@ export default function ComparisonPage() {
               <CardHeader className="pb-3">
                 <CardTitle className="text-base flex items-center gap-2">
                   <Binary className="h-4 w-4" />
-                  Binary Diff: {binDiff?.binary_path || 'Loading...'}
+                  Binary Diff: {binDiff?.binary_path || binPath || 'Binary'}
                 </CardTitle>
               </CardHeader>
               <CardContent>
@@ -382,6 +417,14 @@ export default function ComparisonPage() {
                   <div className="flex items-center gap-2 py-4 text-muted-foreground">
                     <Loader2 className="h-4 w-4 animate-spin" />
                     Analyzing binary differences...
+                  </div>
+                )}
+                {binError && !binLoading && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300"
+                  >
+                    {binError}
                   </div>
                 )}
                 {binDiff && !binLoading && (

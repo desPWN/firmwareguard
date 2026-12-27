@@ -5,7 +5,7 @@ import type {
   FirmwareDetail,
   FirmwareEntropy,
   FirmwareMetadata,
-  FirmwareSummary,
+  FirmwareUploadResponse,
 } from '@/types'
 
 export async function uploadFirmware(
@@ -13,14 +13,14 @@ export async function uploadFirmware(
   file: File,
   versionLabel?: string,
   onProgress?: (percent: number) => void,
-): Promise<FirmwareSummary> {
+): Promise<FirmwareUploadResponse> {
   const form = new FormData()
   form.append('file', file)
   if (versionLabel) {
     form.append('version_label', versionLabel)
   }
 
-  const { data } = await apiClient.post<FirmwareSummary>(
+  const { data } = await apiClient.post<FirmwareUploadResponse>(
     `/projects/${projectId}/firmware`,
     form,
     {

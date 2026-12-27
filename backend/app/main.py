@@ -38,8 +38,38 @@ from app.utils.sandbox import PathTraversalError
 logger = logging.getLogger(__name__)
 
 
+async def _sweep_orphaned_containers() -> None:
+    """Reconcile orphaned emulation and fuzzing Docker containers against DB state."""
+    try:
+        async with async_session_factory() as db:
+            emu_svc = EmulationService(db)
+            fuzz_svc = FuzzingService(db)
+            emu_orphans = 0
+            fuzz_orphans = 0
+
+            emu_fn = getattr(emu_svc, "cleanup_orphaned_containers", None)
+            if callable(emu_fn):
+                emu_orphans = await emu_fn() or 0
+
+            fuzz_fn = getattr(fuzz_svc, "cleanup_orphaned_containers", None)
+            if callable(fuzz_fn):
+                fuzz_orphans = await fuzz_fn() or 0
+
+            if emu_orphans or fuzz_orphans:
+                await db.commit()
+                logger.info(
+                    "Orphan sweep removed %d emulation and %d fuzzing container(s)",
+                    emu_orphans,
+                    fuzz_orphans,
+                )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Orphaned container sweep failed", exc_info=True)
+
+
 async def _periodic_cleanup_loop(interval_seconds: int) -> None:
-    """Periodically stop expired emulation sessions and fuzzing campaigns."""
+    """Periodically stop expired emulation sessions, fuzzing campaigns, and orphan containers."""
     interval = max(30, interval_seconds)
     while True:
         await asyncio.sleep(interval)
@@ -58,6 +88,7 @@ async def _periodic_cleanup_loop(interval_seconds: int) -> None:
             raise
         except Exception:
             logger.exception("Periodic container cleanup sweep failed")
+        await _sweep_orphaned_containers()
 
 
 @asynccontextmanager
@@ -65,6 +96,7 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     os.makedirs(settings.storage_root, exist_ok=True)
     os.makedirs(settings.emulation_kernel_dir, exist_ok=True)
+    await _sweep_orphaned_containers()
     cleanup_task = asyncio.create_task(
         _periodic_cleanup_loop(settings.cleanup_interval_seconds)
     )
@@ -94,14 +126,21 @@ async def auth_middleware(request: Request, call_next):
         and path.startswith("/api/v1/")
         and not path.startswith("/api/v1/auth/")
     ):
-        if not is_authenticated(request.cookies, request.headers, request.query_params):
+        if not is_authenticated(request.cookies, request.headers, allow_query_token=False):
             return JSONResponse(status_code=401, content={"detail": "Authentication required"})
     return await call_next(request)
 
 
+_settings = get_settings()
+_allowed_origins = [
+    origin.strip()
+    for origin in _settings.cors_origins.split(",")
+    if origin.strip() and origin.strip() != "*"
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
+    allow_origin_regex=_settings.cors_origin_regex or None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

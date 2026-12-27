@@ -1,7 +1,9 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { Loader2, FileSearch, AlertTriangle, Search, Save, Copy, Check } from 'lucide-react'
 import Editor from '@monaco-editor/react'
+import axios from 'axios'
 import { useParams } from 'react-router-dom'
+import '@/utils/monacoSetup'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { TabPanelTransition } from '@/components/ui/coderabbit-loader'
 import { useExplorerStore } from '@/stores/explorerStore'
@@ -9,30 +11,20 @@ import { getMonacoLanguage } from '@/utils/fileIcons'
 import { registerAssemblyLanguage } from '@/utils/monacoAssembly'
 import { registerShellLanguage } from '@/utils/monacoShell'
 import { formatFileSize } from '@/utils/format'
+import { copyToClipboard } from '@/utils/clipboard'
 import { listFunctions, listImports, disassembleFunction, decompileFunction, fetchCleanedCode } from '@/api/analysis'
 import type { FunctionInfo, ImportInfo } from '@/types'
 import HexViewer from './HexViewer'
 import BinaryInfo from './BinaryInfo'
 
-/** Map document filename extension to Monaco language */
-function getDocumentLanguage(filename: string): string {
-  const ext = filename.split('.').pop()?.toLowerCase()
-  switch (ext) {
-    case 'md':
-      return 'markdown'
-    case 'json':
-      return 'json'
-    case 'xml':
-    case 'html':
-      return 'html'
-    case 'csv':
-    case 'txt':
-    default:
-      return 'plaintext'
-  }
-}
-
-const EDITABLE_EXTENSIONS = new Set(['.md', '.txt', '.json', '.xml', '.html', '.csv'])
+/** Matches backend EDITABLE_EXTENSIONS in backend/app/routers/documents.py */
+const EDITABLE_EXTENSIONS = new Set([
+  '.md', '.txt', '.json', '.xml', '.html', '.csv',
+  '.py', '.sh', '.bash', '.js', '.ts',
+  '.c', '.h', '.cpp', '.rs', '.go', '.java',
+  '.yaml', '.yml', '.toml', '.ini', '.cfg',
+  '.rb', '.pl', '.lua',
+])
 
 function isDocumentEditable(filename: string): boolean {
   const dot = filename.lastIndexOf('.')
@@ -40,15 +32,36 @@ function isDocumentEditable(filename: string): boolean {
   return EDITABLE_EXTENSIONS.has(filename.slice(dot).toLowerCase())
 }
 
+function formatFunctionAddress(offset: string | number): string {
+  if (typeof offset === 'number') {
+    return `0x${offset.toString(16).padStart(8, '0')}`
+  }
+  const raw = String(offset).trim()
+  if (/^0x[0-9a-f]+$/i.test(raw)) {
+    return `0x${raw.slice(2).padStart(8, '0')}`
+  }
+  if (/^[0-9a-f]+$/i.test(raw)) {
+    return `0x${raw.padStart(8, '0')}`
+  }
+  return raw
+}
+
 export default function FileViewer() {
   const { projectId } = useParams<{ projectId: string }>()
   const {
     selectedNode, selectedPath, selectedDocumentId, documents,
     fileContent, fileInfo, contentLoading, infoLoading,
-    documentDirty, documentContent, setDocumentContent, saveDocument,
+    documentDirty, documentContent, documentError,
+    setDocumentContent, saveDocument,
   } = useExplorerStore()
 
   const saveRef = useRef<(() => void) | null>(null)
+
+  useEffect(() => {
+    saveRef.current = () => {
+      if (projectId && documentDirty) void saveDocument(projectId)
+    }
+  }, [projectId, documentDirty, saveDocument])
 
   // Document view mode
   if (selectedDocumentId) {
@@ -56,11 +69,6 @@ export default function FileViewer() {
     const filename = doc?.original_filename ?? 'Document'
     const editable = isDocumentEditable(filename)
     const displayContent = documentContent !== null ? documentContent : (fileContent?.content ?? '')
-
-    // Keep saveRef current for Ctrl+S keybinding
-    saveRef.current = () => {
-      if (projectId && documentDirty) saveDocument(projectId)
-    }
 
     return (
       <div className="flex h-full flex-col">
@@ -79,9 +87,10 @@ export default function FileViewer() {
             )}
             {editable && (
               <button
-                onClick={() => projectId && saveDocument(projectId)}
+                type="button"
+                onClick={() => projectId && void saveDocument(projectId)}
                 disabled={!documentDirty}
-                className="flex items-center gap-1 rounded px-2 py-1 text-xs hover:bg-accent hover:text-accent-foreground disabled:opacity-40"
+                className="flex items-center gap-1 rounded px-2 py-1 text-xs hover:bg-accent hover:text-accent-foreground disabled:opacity-40 cursor-pointer"
                 title="Save (Ctrl+S)"
               >
                 <Save className="h-3.5 w-3.5" />
@@ -91,6 +100,16 @@ export default function FileViewer() {
           </div>
         </div>
 
+        {documentError && (
+          <div
+            role="alert"
+            className="mx-4 mt-2 flex items-center gap-2 rounded-md border border-destructive/35 bg-destructive/10 px-3 py-1.5 text-xs text-rose-300"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>{documentError}</span>
+          </div>
+        )}
+
         {/* Document content */}
         {contentLoading ? (
           <div className="flex flex-1 items-center justify-center">
@@ -99,9 +118,13 @@ export default function FileViewer() {
         ) : fileContent ? (
           <div className="flex-1">
             <Editor
-              language={getDocumentLanguage(filename)}
+              language={getMonacoLanguage(filename, displayContent)}
               value={displayContent}
               theme="vs-dark"
+              beforeMount={(monaco) => {
+                registerAssemblyLanguage(monaco)
+                registerShellLanguage(monaco)
+              }}
               onChange={(value) => {
                 if (editable && value !== undefined) {
                   setDocumentContent(value)
@@ -178,6 +201,7 @@ export default function FileViewer() {
         </div>
       ) : isBinary && projectId && fileInfo ? (
         <BinaryTabs
+          key={selectedPath}
           projectId={projectId}
           filePath={selectedPath}
           fileInfo={fileInfo}
@@ -186,8 +210,8 @@ export default function FileViewer() {
         />
       ) : fileContent ? (
         <TextTabs
+          key={selectedPath}
           selectedNode={selectedNode}
-          selectedPath={selectedPath}
           fileContent={fileContent}
           fileInfo={fileInfo}
           infoLoading={infoLoading}
@@ -231,38 +255,44 @@ function BinaryTabs({
   const [cleanedCodeChecked, setCleanedCodeChecked] = useState(false)
   const [activeTab, setActiveTab] = useState('content')
 
-  // Reset state when file changes
+  const functionsAbortRef = useRef<AbortController | null>(null)
+  const disasmAbortRef = useRef<AbortController | null>(null)
+  const decompileAbortRef = useRef<AbortController | null>(null)
+
   useEffect(() => {
-    setFunctions([])
-    setImports([])
-    setFunctionsLoaded(false)
-    setFunctionsError(null)
-    setSelectedFunction(null)
-    setDisasm(null)
-    setDecompilation(null)
-    setDecompilationFunction(null)
-    setCleanedCode(null)
-    setCleanedCodeChecked(false)
-    setActiveTab('content')
-  }, [filePath])
+    return () => {
+      functionsAbortRef.current?.abort()
+      disasmAbortRef.current?.abort()
+      decompileAbortRef.current?.abort()
+    }
+  }, [])
 
   // Load functions when Functions tab is first selected; load decompilation when Decompile tab selected
   const handleTabChange = useCallback(
     (tab: string) => {
       setActiveTab(tab)
       if (tab === 'functions' && !functionsLoaded && !functionsLoading && isElf) {
+        functionsAbortRef.current?.abort()
+        const controller = new AbortController()
+        functionsAbortRef.current = controller
+
         setFunctionsLoading(true)
         setFunctionsError(null)
         Promise.all([
-          listFunctions(projectId, filePath),
-          listImports(projectId, filePath).catch(() => ({ imports: [] as ImportInfo[] })),
+          listFunctions(projectId, filePath, controller.signal),
+          listImports(projectId, filePath, controller.signal).catch((err) => {
+            if (axios.isCancel(err)) throw err
+            return { imports: [] as ImportInfo[] }
+          }),
         ])
           .then(([funcResp, impResp]) => {
+            if (controller.signal.aborted) return
             setFunctions(funcResp.functions)
             setImports(impResp.imports)
             setFunctionsLoaded(true)
           })
           .catch((err) => {
+            if (controller.signal.aborted || axios.isCancel(err)) return
             const detail = err?.response?.data?.detail
             const status = err?.response?.status
             if (status === 504 || (typeof detail === 'string' && detail.toLowerCase().includes('timed out'))) {
@@ -272,24 +302,46 @@ function BinaryTabs({
             }
             setFunctions([])
           })
-          .finally(() => setFunctionsLoading(false))
+          .finally(() => {
+            if (!controller.signal.aborted) setFunctionsLoading(false)
+          })
       }
       if (tab === 'decompile' && selectedFunction && decompilationFunction !== selectedFunction) {
+        decompileAbortRef.current?.abort()
+        const controller = new AbortController()
+        decompileAbortRef.current = controller
+
         setDecompilation(null)
         setDecompilationFunction(selectedFunction)
         setDecompilationLoading(true)
         setCleanedCode(null)
         setCleanedCodeChecked(false)
-        decompileFunction(projectId, filePath, selectedFunction)
-          .then((resp) => setDecompilation(resp.decompiled_code))
-          .catch(() => setDecompilation('Decompilation failed.'))
-          .finally(() => setDecompilationLoading(false))
-        fetchCleanedCode(projectId, filePath, selectedFunction)
+
+        decompileFunction(projectId, filePath, selectedFunction, controller.signal)
           .then((resp) => {
-            setCleanedCode(resp.available ? resp.cleaned_code : null)
-            setCleanedCodeChecked(true)
+            if (!controller.signal.aborted) setDecompilation(resp.decompiled_code)
           })
-          .catch(() => setCleanedCodeChecked(true))
+          .catch((err) => {
+            if (!controller.signal.aborted && !axios.isCancel(err)) {
+              setDecompilation('Decompilation failed.')
+            }
+          })
+          .finally(() => {
+            if (!controller.signal.aborted) setDecompilationLoading(false)
+          })
+
+        fetchCleanedCode(projectId, filePath, selectedFunction, controller.signal)
+          .then((resp) => {
+            if (!controller.signal.aborted) {
+              setCleanedCode(resp.available ? resp.cleaned_code : null)
+              setCleanedCodeChecked(true)
+            }
+          })
+          .catch((err) => {
+            if (!controller.signal.aborted && !axios.isCancel(err)) {
+              setCleanedCodeChecked(true)
+            }
+          })
       }
     },
     [projectId, filePath, functionsLoaded, functionsLoading, isElf, selectedFunction, decompilationFunction],
@@ -298,14 +350,27 @@ function BinaryTabs({
   // Load disassembly when a function is selected
   const handleSelectFunction = useCallback(
     (funcName: string) => {
+      disasmAbortRef.current?.abort()
+      const controller = new AbortController()
+      disasmAbortRef.current = controller
+
       setSelectedFunction(funcName)
       setDisasm(null)
       setDisasmLoading(true)
       setActiveTab('disasm')
-      disassembleFunction(projectId, filePath, funcName)
-        .then((resp) => setDisasm(resp.disassembly))
-        .catch(() => setDisasm('Failed to disassemble function.'))
-        .finally(() => setDisasmLoading(false))
+
+      disassembleFunction(projectId, filePath, funcName, 100, controller.signal)
+        .then((resp) => {
+          if (!controller.signal.aborted) setDisasm(resp.disassembly)
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && !axios.isCancel(err)) {
+            setDisasm('Failed to disassemble function.')
+          }
+        })
+        .finally(() => {
+          if (!controller.signal.aborted) setDisasmLoading(false)
+        })
     },
     [projectId, filePath],
   )
@@ -328,7 +393,7 @@ function BinaryTabs({
       >
         <TabsContent value="content" className="flex flex-1 flex-col overflow-hidden mt-0 p-0">
           <div className="flex-1 overflow-hidden">
-            <HexViewer projectId={projectId} filePath={filePath} fileSize={fileInfo.size} />
+            <HexViewer key={filePath} projectId={projectId} filePath={filePath} fileSize={fileInfo.size} />
           </div>
           {fileInfo.elf_info && (
             <div className="border-t border-border p-4">
@@ -363,6 +428,7 @@ function BinaryTabs({
         {isElf && selectedFunction && (
           <TabsContent value="decompile" className="flex-1 overflow-hidden mt-0 p-0">
             <DecompilationPanel
+              key={selectedFunction}
               functionName={selectedFunction}
               binaryPath={filePath}
               decompilation={decompilation}
@@ -400,7 +466,6 @@ function FunctionListPanel({
 }) {
   const [filter, setFilter] = useState('')
 
-  // Build a lookup: function name → library name from imports
   const importMap = useMemo(() => {
     const map = new Map<string, string>()
     for (const imp of imports) {
@@ -416,7 +481,6 @@ function FunctionListPanel({
     const lower = filter.toLowerCase()
     return functions.filter((f) => {
       if (f.name.toLowerCase().includes(lower)) return true
-      // Also match on library name
       const lib = importMap.get(f.name)
       if (lib && lib.toLowerCase().includes(lower)) return true
       return false
@@ -453,6 +517,7 @@ function FunctionListPanel({
         <input
           type="text"
           placeholder="Filter functions…"
+          aria-label="Filter functions"
           value={filter}
           onChange={(e) => setFilter(e.target.value)}
           className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
@@ -483,7 +548,7 @@ function FunctionListPanel({
                 const lib = importMap.get(fn.name)
                 return (
                   <tr
-                    key={fn.name}
+                    key={`${fn.name}-${String(fn.offset)}`}
                     onClick={() => onSelectFunction(fn.name)}
                     className={`cursor-pointer border-b border-border/50 ${
                       fn.name === selectedFunction
@@ -499,7 +564,7 @@ function FunctionListPanel({
                       {fn.size} B
                     </td>
                     <td className="px-4 py-1.5 text-right font-mono text-muted-foreground">
-                      0x{fn.offset.toString(16).padStart(8, '0')}
+                      {formatFunctionAddress(fn.offset)}
                     </td>
                   </tr>
                 )
@@ -591,19 +656,23 @@ function DecompilationPanel({
 }) {
   const [decompileView, setDecompileView] = useState<'raw' | 'cleaned'>('raw')
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Reset view to raw when function changes
   useEffect(() => {
-    setDecompileView('raw')
-  }, [functionName])
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
 
   const promptText = `Please clean up the decompiled code for function ${functionName} in ${binaryPath} — rename variables, add comments, and annotate security-relevant patterns. Then save it using the save_code_cleanup tool.`
 
-  const handleCopy = useCallback(() => {
-    navigator.clipboard.writeText(promptText).then(() => {
+  const handleCopy = useCallback(async () => {
+    const ok = await copyToClipboard(promptText)
+    if (ok) {
       setCopied(true)
-      setTimeout(() => setCopied(false), 2000)
-    })
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopied(false), 2000)
+    }
   }, [promptText])
 
   if (loading) {
@@ -633,8 +702,9 @@ function DecompilationPanel({
         </span>
         <div className="ml-auto flex items-center rounded-md border border-border text-xs">
           <button
+            type="button"
             onClick={() => setDecompileView('raw')}
-            className={`px-2.5 py-1 rounded-l-md transition-colors ${
+            className={`px-2.5 py-1 rounded-l-md transition-colors cursor-pointer ${
               decompileView === 'raw'
                 ? 'bg-accent text-accent-foreground'
                 : 'text-muted-foreground hover:text-foreground'
@@ -643,8 +713,9 @@ function DecompilationPanel({
             Raw
           </button>
           <button
+            type="button"
             onClick={() => setDecompileView('cleaned')}
-            className={`px-2.5 py-1 rounded-r-md border-l border-border transition-colors ${
+            className={`px-2.5 py-1 rounded-r-md border-l border-border transition-colors cursor-pointer ${
               decompileView === 'cleaned'
                 ? 'bg-accent text-accent-foreground'
                 : 'text-muted-foreground hover:text-foreground'
@@ -709,9 +780,11 @@ function DecompilationPanel({
                     {promptText}
                   </pre>
                   <button
-                    onClick={handleCopy}
-                    className="absolute right-2 top-2 rounded p-1 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+                    type="button"
+                    onClick={() => void handleCopy()}
+                    className="absolute right-2 top-2 rounded p-1 text-muted-foreground hover:bg-accent hover:text-accent-foreground cursor-pointer"
                     title="Copy to clipboard"
+                    aria-label="Copy prompt to clipboard"
                   >
                     {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
                   </button>
@@ -729,22 +802,16 @@ function DecompilationPanel({
 
 function TextTabs({
   selectedNode,
-  selectedPath,
   fileContent,
   fileInfo,
   infoLoading,
 }: {
   selectedNode: import('@/stores/explorerStore').TreeNode | null
-  selectedPath: string
   fileContent: import('@/types').FileContent
   fileInfo: import('@/types').FileInfo | null
   infoLoading: boolean
 }) {
   const [textTab, setTextTab] = useState('content')
-
-  useEffect(() => {
-    setTextTab('content')
-  }, [selectedPath])
 
   return (
     <Tabs value={textTab} onValueChange={setTextTab} className="flex flex-1 flex-col overflow-hidden">

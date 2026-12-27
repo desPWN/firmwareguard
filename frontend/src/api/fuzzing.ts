@@ -109,3 +109,16 @@ export async function triageCrash(
   )
   return data
 }
+
+export async function linkCrashFinding(
+  projectId: string,
+  campaignId: string,
+  crashId: string,
+  findingId: string,
+): Promise<FuzzingCrash> {
+  const { data } = await apiClient.patch<FuzzingCrash>(
+    `/projects/${projectId}/fuzzing/campaigns/${campaignId}/crashes/${crashId}/finding`,
+    { finding_id: findingId },
+  )
+  return data
+}

@@ -16,14 +16,17 @@ interface ProjectState {
 
 interface ProjectActions {
   fetchProjects: () => Promise<void>
-  fetchProject: (id: string) => Promise<void>
+  fetchProject: (id: string, options?: { silent?: boolean }) => Promise<void>
   createProject: (name: string, description?: string) => Promise<ProjectDetail>
   removeProject: (id: string) => Promise<void>
   uploadFirmware: (projectId: string, file: File, versionLabel?: string) => Promise<void>
   unpackFirmware: (projectId: string, firmwareId: string) => Promise<void>
+  syncProject: (detail: ProjectDetail) => void
   clearError: () => void
   clearCurrentProject: () => void
 }
+
+let fetchProjectSeq = 0
 
 export const useProjectStore = create<ProjectState & ProjectActions>((set, get) => ({
   projects: [],
@@ -45,13 +48,24 @@ export const useProjectStore = create<ProjectState & ProjectActions>((set, get) 
     }
   },
 
-  fetchProject: async (id) => {
-    set({ loading: true, error: null })
+  fetchProject: async (id, options) => {
+    const seq = ++fetchProjectSeq
+    const silent = Boolean(options?.silent)
+    if (!silent) {
+      set({ loading: true, error: null })
+    }
     try {
       const project = await getProject(id)
-      set({ currentProject: project, loading: false })
+      if (seq !== fetchProjectSeq) return
+      set({ currentProject: project, loading: false, error: null })
+      syncProjectInList(set, get, project)
     } catch (e) {
-      set({ loading: false, error: extractError(e) })
+      if (seq !== fetchProjectSeq) return
+      if (silent) {
+        set({ error: extractError(e) })
+      } else {
+        set({ currentProject: null, loading: false, error: extractError(e) })
+      }
     }
   },
 
@@ -68,6 +82,7 @@ export const useProjectStore = create<ProjectState & ProjectActions>((set, get) 
   },
 
   removeProject: async (id) => {
+    set({ error: null })
     try {
       await deleteProject(id)
       set((s) => ({
@@ -76,6 +91,7 @@ export const useProjectStore = create<ProjectState & ProjectActions>((set, get) 
       }))
     } catch (e) {
       set({ error: extractError(e) })
+      throw e
     }
   },
 
@@ -83,10 +99,8 @@ export const useProjectStore = create<ProjectState & ProjectActions>((set, get) 
     set({ uploading: true, uploadProgress: 0, error: null })
     try {
       await apiFirmwareUpload(projectId, file, versionLabel, (pct) => set({ uploadProgress: pct }))
-      // Refresh project to get firmware info
       const project = await getProject(projectId)
       set({ uploading: false, uploadProgress: 100, currentProject: project })
-      // Sync into projects list
       syncProjectInList(set, get, project)
     } catch (e) {
       set({ uploading: false, error: extractError(e) })
@@ -98,7 +112,6 @@ export const useProjectStore = create<ProjectState & ProjectActions>((set, get) 
     set({ unpacking: true, error: null })
     try {
       await apiUnpackFirmware(projectId, firmwareId)
-      // Endpoint returns 202 immediately; refresh project to show "unpacking" status
       const project = await getProject(projectId)
       set({ unpacking: false, currentProject: project })
       syncProjectInList(set, get, project)
@@ -108,13 +121,27 @@ export const useProjectStore = create<ProjectState & ProjectActions>((set, get) 
     }
   },
 
+  syncProject: (detail) => {
+    set({ currentProject: detail })
+    syncProjectInList(set, get, detail)
+  },
+
   clearError: () => set({ error: null }),
-  clearCurrentProject: () => set({ currentProject: null }),
+  clearCurrentProject: () => {
+    fetchProjectSeq += 1
+    set({ currentProject: null, error: null })
+  },
 }))
 
 function projectFromDetail(d: ProjectDetail): Project {
-  const { firmware: _, ...project } = d
-  return project
+  return {
+    id: d.id,
+    name: d.name,
+    description: d.description,
+    status: d.status,
+    created_at: d.created_at,
+    updated_at: d.updated_at,
+  }
 }
 
 function syncProjectInList(

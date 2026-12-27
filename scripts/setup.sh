@@ -18,7 +18,7 @@ done
 if [ ! -f "$PROJECT_ROOT/.env" ]; then
     echo "Creating .env from .env.example..."
     cp "$PROJECT_ROOT/.env.example" "$PROJECT_ROOT/.env"
-    echo "Please edit .env and set your ANTHROPIC_API_KEY"
+    echo "Created .env — review AUTH_PASSWORD, NVD_API_KEY, and bridge tokens as needed."
 fi
 
 # Start services
@@ -27,7 +27,7 @@ docker compose -f "$PROJECT_ROOT/docker-compose.yml" up -d postgres redis
 
 # Wait for postgres
 echo "Waiting for PostgreSQL to be ready..."
-until docker compose -f "$PROJECT_ROOT/docker-compose.yml" exec -T postgres pg_isready -U firmwareguard &> /dev/null; do
+until docker compose -f "$PROJECT_ROOT/docker-compose.yml" exec -T postgres pg_isready -U "${POSTGRES_USER:-firmwareguard}" &> /dev/null; do
     sleep 1
 done
 echo "PostgreSQL is ready."
@@ -44,5 +44,5 @@ fi
 
 echo ""
 echo "=== Setup complete! ==="
-echo "Start the backend:  cd backend && uv run uvicorn app.main:app --reload"
-echo "Or use Docker:      docker compose up --build"
+echo "Start the backend:  cd backend && uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000"
+echo "Or use Docker:      docker compose up -d --build"

@@ -6,8 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class PortForward(BaseModel):
-    host: int
-    guest: int
+    host: int = Field(..., ge=1, le=65535)
+    guest: int = Field(..., ge=1, le=65535)
 
 
 class EmulationStartRequest(BaseModel):
@@ -56,8 +56,8 @@ class EmulationExecResponse(BaseModel):
 
 
 class PortForwardItem(BaseModel):
-    host: int
-    guest: int
+    host: int = Field(..., ge=1, le=65535)
+    guest: int = Field(..., ge=1, le=65535)
 
 
 class EmulationPresetCreate(BaseModel):

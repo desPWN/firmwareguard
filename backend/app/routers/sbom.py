@@ -117,39 +117,62 @@ async def generate_sbom(
                 cached=True,
             )
 
-    # Clear existing components if force_rescan
+    # Run SBOM generation BEFORE mutating DB so scan failures never wipe existing data
+    service = SbomService(firmware.extracted_path)
+    try:
+        component_dicts = await asyncio.to_thread(service.generate_sbom)
+    except Exception:
+        raise HTTPException(500, "Failed to generate SBOM")
+
+    # Upsert components by (name.lower(), version) so force_rescan preserves
+    # existing SbomComponent IDs, linked SbomVulnerability triage, and Finding references
+    existing_by_key: dict[tuple[str, str | None], SbomComponent] = {}
     if force_rescan:
         stmt = select(SbomComponent).where(SbomComponent.firmware_id == firmware.id)
         result = await db.execute(stmt)
-        existing = result.scalars().all()
-        for comp in existing:
-            await db.delete(comp)
-        await db.flush()
+        for comp in result.scalars().all():
+            key = (comp.name.lower(), comp.version)
+            if key not in existing_by_key:
+                existing_by_key[key] = comp
+            else:
+                await db.delete(comp)
 
-    # Run SBOM generation (CPU-bound, run in thread)
-    service = SbomService(firmware.extracted_path)
-    loop = asyncio.get_event_loop()
-    try:
-        component_dicts = await loop.run_in_executor(None, service.generate_sbom)
-    except Exception as e:
-        raise HTTPException(500, f"Failed to generate SBOM: {e}")
-
-    # Persist to database
+    matched_keys: set[tuple[str, str | None]] = set()
     for comp_dict in component_dicts:
-        db_comp = SbomComponent(
-            firmware_id=firmware.id,
-            name=comp_dict["name"],
-            version=comp_dict["version"],
-            type=comp_dict["type"],
-            cpe=comp_dict["cpe"],
-            purl=comp_dict["purl"],
-            supplier=comp_dict["supplier"],
-            detection_source=comp_dict["detection_source"],
-            detection_confidence=comp_dict["detection_confidence"],
-            file_paths=comp_dict["file_paths"],
-            metadata_=comp_dict["metadata"],
-        )
-        db.add(db_comp)
+        key = (comp_dict["name"].lower(), comp_dict["version"])
+        matched_keys.add(key)
+        existing = existing_by_key.get(key)
+        if existing is not None:
+            existing.name = comp_dict["name"]
+            existing.type = comp_dict["type"]
+            existing.cpe = comp_dict["cpe"]
+            existing.purl = comp_dict["purl"]
+            existing.supplier = comp_dict["supplier"]
+            existing.detection_source = comp_dict["detection_source"]
+            existing.detection_confidence = comp_dict["detection_confidence"]
+            existing.file_paths = comp_dict["file_paths"]
+            existing.metadata_ = comp_dict["metadata"]
+        else:
+            db.add(
+                SbomComponent(
+                    firmware_id=firmware.id,
+                    name=comp_dict["name"],
+                    version=comp_dict["version"],
+                    type=comp_dict["type"],
+                    cpe=comp_dict["cpe"],
+                    purl=comp_dict["purl"],
+                    supplier=comp_dict["supplier"],
+                    detection_source=comp_dict["detection_source"],
+                    detection_confidence=comp_dict["detection_confidence"],
+                    file_paths=comp_dict["file_paths"],
+                    metadata_=comp_dict["metadata"],
+                )
+            )
+
+    if force_rescan:
+        for key, old_comp in existing_by_key.items():
+            if key not in matched_keys:
+                await db.delete(old_comp)
 
     await db.commit()
 
@@ -297,6 +320,12 @@ async def list_vulnerabilities(
     db: AsyncSession = Depends(get_db),
 ):
     """List vulnerability matches for this firmware's SBOM."""
+    eff_sev = func.coalesce(
+        SbomVulnerability.adjusted_severity, SbomVulnerability.severity
+    )
+    eff_score = func.coalesce(
+        SbomVulnerability.adjusted_cvss_score, SbomVulnerability.cvss_score
+    )
     stmt = (
         select(SbomVulnerability, SbomComponent.name, SbomComponent.version)
         .join(
@@ -304,11 +333,11 @@ async def list_vulnerabilities(
             SbomVulnerability.component_id == SbomComponent.id,
         )
         .where(SbomVulnerability.firmware_id == firmware.id)
-        .order_by(SbomVulnerability.cvss_score.desc().nullslast())
+        .order_by(eff_score.desc().nullslast())
     )
 
     if severity:
-        stmt = stmt.where(SbomVulnerability.severity == severity)
+        stmt = stmt.where(eff_sev == severity)
     if component_id:
         stmt = stmt.where(SbomVulnerability.component_id == component_id)
     if cve_id:
@@ -357,7 +386,7 @@ async def update_vulnerability(
 
         if new_status in ("resolved", "ignored", "false_positive"):
             vuln.resolved_by = "user"
-            vuln.resolved_at = datetime.utcnow()
+            vuln.resolved_at = datetime.now(timezone.utc)
         elif new_status == "open":
             # Reopening — clear resolution metadata
             vuln.resolved_by = None

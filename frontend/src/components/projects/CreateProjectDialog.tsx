@@ -24,7 +24,7 @@ interface CreateProjectDialogProps {
 
 export default function CreateProjectDialog({ open, onOpenChange }: CreateProjectDialogProps) {
   const navigate = useNavigate()
-  const { createProject, creating } = useProjectStore()
+  const { createProject, creating, error, clearError } = useProjectStore()
 
   const [step, setStep] = useState<Step>('details')
   const [name, setName] = useState('')
@@ -36,10 +36,12 @@ export default function CreateProjectDialog({ open, onOpenChange }: CreateProjec
     setName('')
     setDescription('')
     setProjectId(null)
+    clearError()
   }
 
   const handleClose = (v: boolean) => {
     if (!v) reset()
+    else clearError()
     onOpenChange(v)
   }
 
@@ -84,6 +86,14 @@ export default function CreateProjectDialog({ open, onOpenChange }: CreateProjec
                   rows={3}
                 />
               </div>
+              {error && (
+                <p
+                  role="alert"
+                  className="rounded-md border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300"
+                >
+                  {error}
+                </p>
+              )}
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => handleClose(false)}>

@@ -5,17 +5,92 @@ in running sessions, checking session status, listing available kernels,
 reading boot logs, and diagnosing firmware emulation issues.
 """
 
+import asyncio
 import os
+import re
+import shlex
+import uuid as uuid_mod
+from datetime import datetime, timezone
+from uuid import UUID
+
+from sqlalchemy import select
 
 from app.ai.tool_registry import ToolContext, ToolRegistry
 from app.config import get_settings
-from app.models.emulation_preset import EmulationPreset
 from app.models.emulation_session import EmulationSession
 from app.models.firmware import Firmware
 from app.services.emulation_service import EmulationService
 from app.services.kernel_service import KernelService
+from app.utils.sandbox import is_within_root
 
-from sqlalchemy import select
+# Strict allowlist of safe read/inspect/debug GDB commands (Critical #8)
+_ALLOWED_GDB_COMMANDS = frozenset({
+    "info", "i",
+    "x",
+    "print", "p", "ptype", "whatis", "printf", "find",
+    "bt", "backtrace", "where", "frame", "f", "up", "down",
+    "disassemble", "disas", "list", "l", "show",
+    "break", "b", "hbreak", "tbreak",
+    "watch", "rwatch", "awatch",
+    "delete", "d", "clear", "disable", "enable",
+    "continue", "c", "step", "s", "stepi", "si",
+    "next", "n", "nexti", "ni", "finish", "fin", "until", "u",
+})
+
+_BLOCKED_GDB_PREFIXES = (
+    "shell", "!", "python", "pi", "py", "source", "dump", "append",
+    "set logging", "define", "document", "eval", "pipe", "file",
+    "exec-file", "add-symbol-file", "symbol-file", "load", "restore",
+    "make", "cd", "call", "compile", "guile", "gu", "monitor", "mon",
+    "maint", "maintenance", "target", "remote", "save", "edit",
+)
+
+_GDB_CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
+def _validate_gdb_commands(raw_commands: str) -> tuple[list[str], str | None]:
+    """Validate and parse user GDB commands against a strict safe allowlist."""
+    normalized = raw_commands.replace("\r\n", "\n").replace("\r", "\n")
+    commands: list[str] = []
+
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _GDB_CTRL_RE.search(line):
+            return [], "Error: GDB command contains disallowed control characters."
+        # Block shell piping/chaining or redirections inside GDB lines
+        if "|" in line or "`" in line or "$(" in line or ";" in line:
+            return [], f"Error: GDB command contains disallowed operator: '{line}'."
+
+        lower = line.lower()
+        for blocked in _BLOCKED_GDB_PREFIXES:
+            if blocked == "!":
+                if lower.startswith("!"):
+                    return [], f"Error: GDB command '{line}' is blocked for security."
+            elif lower == blocked or lower.startswith(blocked + " ") or lower.startswith(blocked + "\t") or lower.startswith(blocked + "/"):
+                return [], f"Error: GDB command '{line}' is blocked for security."
+
+        verb = re.split(r"[\s/]", lower, maxsplit=1)[0]
+        if verb not in _ALLOWED_GDB_COMMANDS:
+            return [], (
+                f"Error: GDB command '{verb}' is not allowed. "
+                "Only safe read/inspect and breakpoint/stepping commands are permitted."
+            )
+        commands.append(line)
+
+    if not commands:
+        return [], "Error: gdb_commands must contain at least one valid GDB command."
+
+    return commands, None
+
+
+def _trim_utf8_start(data: bytes) -> bytes:
+    """Advance past any leading UTF-8 continuation bytes after tail slicing."""
+    idx = 0
+    while idx < len(data) and (data[idx] & 0xC0) == 0x80:
+        idx += 1
+    return data[idx:]
 
 
 def register_emulation_tools(registry: ToolRegistry) -> None:
@@ -65,7 +140,7 @@ def register_emulation_tools(registry: ToolRegistry) -> None:
             "properties": {
                 "url": {
                     "type": "string",
-                    "description": "Direct download URL for the kernel binary (must be https)",
+                    "description": "Direct download URL for the kernel binary (HTTPS strongly recommended; HTTP also supported)",
                 },
                 "name": {
                     "type": "string",
@@ -222,7 +297,10 @@ def register_emulation_tools(registry: ToolRegistry) -> None:
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Command timeout in seconds (default 30, max 120)",
+                    "minimum": 1,
+                    "maximum": 120,
+                    "default": 30,
+                    "description": "Command timeout in seconds (1-120, default 30)",
                 },
                 "environment": {
                     "type": "object",
@@ -379,12 +457,12 @@ def register_emulation_tools(registry: ToolRegistry) -> None:
     registry.register(
         name="get_crash_dump",
         description=(
-            "Capture and analyze core dumps from a running system-mode emulation "
-            "session. Checks /tmp/cores/ for core files, then uses gdb-multiarch "
-            "to extract backtrace, register state, and faulting instruction. "
-            "Core dumps are enabled automatically by the init wrapper "
-            "(ulimit -c unlimited, core_pattern=/tmp/cores/core.%e.%p). "
-            "Use this after a binary crashes to understand the crash cause."
+            "Inspect core dumps captured in /tmp/cores/ inside a running system-mode "
+            "emulation session. Reports core filenames, sizes, detected binary path, "
+            "`file` metadata (when available in guest), and related kernel `dmesg` "
+            "segfault/signal messages. Core dumps are enabled automatically by the "
+            "init wrapper (ulimit -c unlimited, core_pattern=/tmp/cores/core.%e.%p). "
+            "For live GDB backtraces and register inspection, use run_gdb_command."
         ),
         input_schema={
             "type": "object",
@@ -397,7 +475,7 @@ def register_emulation_tools(registry: ToolRegistry) -> None:
                     "type": "string",
                     "description": (
                         "Optional: path to the binary that crashed (within firmware filesystem). "
-                        "If omitted, analyzes the most recent core dump found."
+                        "If omitted, inspects the most recent/largest core dump found."
                     ),
                 },
             },
@@ -753,7 +831,10 @@ async def _handle_run_command(input: dict, context: ToolContext) -> str:
     """Execute a command in a running emulation session."""
     session_id = input.get("session_id")
     command = input.get("command")
-    timeout = min(input.get("timeout", 30), 120)
+    raw_timeout = int(input.get("timeout", 30))
+    if raw_timeout < 1:
+        return "Error: timeout must be between 1 and 120 seconds."
+    timeout = min(raw_timeout, 120)
     environment = input.get("environment")
     send_ctrl_c = input.get("send_ctrl_c", False)
 
@@ -773,28 +854,30 @@ async def _handle_run_command(input: dict, context: ToolContext) -> str:
                 f"'timeout 5 {cmd_stripped}'"
             )
 
+    try:
+        sid = UUID(session_id)
+    except ValueError:
+        return f"Error: invalid session_id '{session_id}'."
+
     svc = EmulationService(context.db)
 
     # Send Ctrl-C first if requested (to recover from stuck foreground process)
     if send_ctrl_c:
         try:
-            from uuid import UUID as _UUID
-            ctrl_c_result = await svc.send_ctrl_c(_UUID(session_id))
+            ctrl_c_result = await svc.send_ctrl_c(sid, project_id=context.project_id)
             if not ctrl_c_result.get("success"):
                 return f"Error sending Ctrl-C: {ctrl_c_result.get('message', 'unknown error')}"
-            # Brief pause to let the shell settle after Ctrl-C
-            import asyncio
             await asyncio.sleep(0.5)
         except ValueError as exc:
             return f"Error sending Ctrl-C: {exc}"
 
     try:
-        from uuid import UUID
         result = await svc.exec_command(
-            session_id=UUID(session_id),
+            session_id=sid,
             command=command,
             timeout=timeout,
             environment=environment,
+            project_id=context.project_id,
         )
     except ValueError as exc:
         return f"Error: {exc}"
@@ -812,14 +895,7 @@ async def _handle_run_command(input: dict, context: ToolContext) -> str:
 
     lines.append(f"exit_code: {result['exit_code']}")
 
-    # Truncate output
-    settings = get_settings()
-    max_bytes = settings.max_tool_output_kb * 1024
-    output = "\n".join(lines)
-    if len(output) > max_bytes:
-        output = output[:max_bytes] + f"\n... [output truncated at {settings.max_tool_output_kb}KB]"
-
-    return output
+    return "\n".join(lines)
 
 
 async def _handle_stop_emulation(input: dict, context: ToolContext) -> str:
@@ -830,8 +906,7 @@ async def _handle_stop_emulation(input: dict, context: ToolContext) -> str:
 
     svc = EmulationService(context.db)
     try:
-        from uuid import UUID
-        session = await svc.stop_session(UUID(session_id))
+        session = await svc.stop_session(UUID(session_id), project_id=context.project_id)
         await context.db.commit()
     except ValueError as exc:
         return f"Error: {exc}"
@@ -849,8 +924,7 @@ async def _handle_check_status(input: dict, context: ToolContext) -> str:
 
     if session_id:
         try:
-            from uuid import UUID
-            session = await svc.get_status(UUID(session_id))
+            session = await svc.get_status(UUID(session_id), project_id=context.project_id)
         except ValueError as exc:
             return f"Error: {exc}"
 
@@ -863,7 +937,6 @@ async def _handle_check_status(input: dict, context: ToolContext) -> str:
         if session.binary_path:
             lines.append(f"  Binary: {session.binary_path}")
         if session.started_at:
-            from datetime import datetime, timezone
             uptime = datetime.now(timezone.utc) - session.started_at.replace(
                 tzinfo=timezone.utc if session.started_at.tzinfo is None else session.started_at.tzinfo
             )
@@ -902,58 +975,64 @@ async def _handle_check_status(input: dict, context: ToolContext) -> str:
 
 
 async def _handle_get_logs(input: dict, context: ToolContext) -> str:
-    """Read QEMU boot logs from an emulation session."""
+    """Read QEMU boot logs from an emulation session, preserving the tail within byte limits."""
     session_id = input.get("session_id")
     if not session_id:
         return "Error: session_id is required."
 
     svc = EmulationService(context.db)
     try:
-        from uuid import UUID
-        logs = await svc.get_session_logs(UUID(session_id))
+        logs = await svc.get_session_logs(UUID(session_id), project_id=context.project_id)
     except ValueError as exc:
         return f"Error: {exc}"
     except Exception as exc:
         return f"Error reading logs: {exc}"
 
-    # Truncate if needed
+    header = "=== Emulation Boot Logs ===\n"
     settings = get_settings()
-    max_bytes = settings.max_tool_output_kb * 1024
-    if len(logs) > max_bytes:
-        logs = logs[-max_bytes:] + f"\n... [truncated to last {settings.max_tool_output_kb}KB]"
+    max_bytes = max(1024, int(settings.max_tool_output_kb) * 1024)
+    logs_bytes = logs.encode("utf-8")
+    header_bytes = header.encode("utf-8")
 
-    return f"=== Emulation Boot Logs ===\n{logs}"
+    if len(header_bytes) + len(logs_bytes) <= max_bytes:
+        return f"{header}{logs}"
+
+    # Reserve UTF-8 byte budget for header and notice so ToolRegistry does not chop the tail
+    notice = f"... [showing tail: last ~{settings.max_tool_output_kb}KB of {len(logs_bytes) / 1024:.0f}KB]\n"
+    notice_bytes = notice.encode("utf-8")
+    tail_budget = max(256, max_bytes - len(header_bytes) - len(notice_bytes) - 32)
+    tail_slice = _trim_utf8_start(logs_bytes[-tail_budget:])
+    nl = tail_slice.find(b"\n")
+    if 0 < nl < len(tail_slice) - 1:
+        tail_slice = tail_slice[nl + 1:]
+
+    return f"{header}{notice}{tail_slice.decode('utf-8', errors='replace')}"
 
 
-async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str:
-    """Pre-flight check of firmware filesystem for emulation compatibility."""
-    # Get firmware record
-    result = await context.db.execute(
-        select(Firmware).where(Firmware.id == context.firmware_id)
-    )
-    firmware = result.scalar_one_or_none()
-    if not firmware:
-        return "Error: firmware not found."
-
-    if not firmware.extracted_path:
-        return "Error: firmware has not been unpacked yet."
-
-    fs_root = firmware.extracted_path
-    if not os.path.isdir(fs_root):
-        return f"Error: extracted filesystem not found at {fs_root}"
-
-    arch = firmware.architecture or "unknown"
+def _diagnose_filesystem_sync(
+    fs_root: str, arch: str, endianness: str | None, original_filename: str
+) -> str:
+    """Blocking filesystem and kernel diagnostics run in a worker thread."""
     issues: list[str] = []
     info: list[str] = []
     suggestions: list[str] = []
 
+    def _safe_file(candidate: str) -> bool:
+        return is_within_root(fs_root, candidate) and os.path.isfile(candidate)
+
+    def _safe_dir(candidate: str) -> bool:
+        return is_within_root(fs_root, candidate) and os.path.isdir(candidate)
+
     # --- 1. Check for broken /dev/null symlinks ---
     broken_symlinks = []
     for dirname in ["etc", "tmp", "home", "root", "var", "run",
-                     "debug", "webroot", "media"]:
+                    "debug", "webroot", "media"]:
         path = os.path.join(fs_root, dirname)
         if os.path.islink(path):
-            target = os.readlink(path)
+            try:
+                target = os.readlink(path)
+            except OSError:
+                continue
             if target in ("/dev/null", "dev/null") or target.startswith("/dev/"):
                 broken_symlinks.append(f"/{dirname} -> {target}")
     if broken_symlinks:
@@ -970,13 +1049,13 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
 
     # --- 2. Check for /etc_ro (common in Tenda, TP-Link, etc.) ---
     etc_ro = os.path.join(fs_root, "etc_ro")
-    has_etc_ro = os.path.isdir(etc_ro)
+    has_etc_ro = _safe_dir(etc_ro)
     if has_etc_ro:
         etc_path = os.path.join(fs_root, "etc")
         etc_is_link = os.path.islink(etc_path)
         etc_is_empty = (
-            os.path.isdir(etc_path)
-            and not os.path.islink(etc_path)
+            _safe_dir(etc_path)
+            and not etc_is_link
             and len(os.listdir(etc_path)) == 0
         )
         if etc_is_link or etc_is_empty:
@@ -999,12 +1078,14 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
     found_inits = []
     for candidate in init_candidates:
         path = os.path.join(fs_root, candidate)
-        if os.path.exists(path) or os.path.islink(path):
-            if os.path.islink(path):
+        if os.path.islink(path):
+            try:
                 target = os.readlink(path)
                 found_inits.append(f"/{candidate} -> {target}")
-            else:
-                found_inits.append(f"/{candidate}")
+            except OSError:
+                pass
+        elif _safe_file(path):
+            found_inits.append(f"/{candidate}")
 
     if not found_inits:
         issues.append(
@@ -1023,7 +1104,7 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
     found_bb = None
     for bp in bb_paths:
         full = os.path.join(fs_root, bp)
-        if os.path.isfile(full) and not os.path.islink(full):
+        if _safe_file(full) and not os.path.islink(full):
             try:
                 size = os.path.getsize(full)
                 if size > 1000:
@@ -1046,14 +1127,13 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
     found_passwd = False
     for pp in passwd_paths:
         full = os.path.join(fs_root, pp)
-        if os.path.isfile(full):
+        if _safe_file(full):
             try:
-                with open(full) as f:
+                with open(full, "r", errors="replace") as f:
                     content = f.read(512)
                 content = content.replace("\x00", "").strip()
                 if content and "root:" in content:
                     found_passwd = True
-                    # Check if root has a password
                     for line in content.split("\n"):
                         if line.startswith("root:"):
                             parts = line.split(":")
@@ -1091,17 +1171,14 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
             )
 
     # --- 6. Check /etc/inittab or init scripts ---
-    inittab = os.path.join(fs_root, "etc", "inittab")
-    inittab_ro = os.path.join(fs_root, "etc_ro", "inittab")
-    found_inittab = None
-    for itab in [inittab, inittab_ro]:
-        if os.path.isfile(itab):
+    for rel_itab in ("etc/inittab", "etc_ro/inittab"):
+        itab = os.path.join(fs_root, rel_itab)
+        if _safe_file(itab):
             try:
-                with open(itab) as f:
+                with open(itab, "r", errors="replace") as f:
                     content = f.read(2048).replace("\x00", "").strip()
                 if content:
-                    found_inittab = itab.replace(fs_root, "")
-                    # Check for sulogin/askfirst entries
+                    found_inittab = f"/{rel_itab}"
                     if "sulogin" in content:
                         issues.append(
                             f"SULOGIN in {found_inittab}: inittab uses "
@@ -1124,24 +1201,17 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
                 pass
 
     # --- 7. Check init.d/rcS for startup scripts ---
-    rcs_dirs = ["etc/init.d", "etc_ro/init.d"]
-    for rcs_dir in rcs_dirs:
+    for rcs_dir in ("etc/init.d", "etc_ro/init.d"):
         full = os.path.join(fs_root, rcs_dir)
-        if os.path.isdir(full):
+        if _safe_dir(full):
             try:
-                scripts = [f for f in os.listdir(full)
-                           if not f.startswith(".")]
-                info.append(
-                    f"/{rcs_dir}/: {len(scripts)} init scripts"
-                )
-                # Check for rcS specifically
+                scripts = [f for f in os.listdir(full) if not f.startswith(".")]
+                info.append(f"/{rcs_dir}/: {len(scripts)} init scripts")
                 rcs = os.path.join(full, "rcS")
-                if os.path.isfile(rcs):
+                if _safe_file(rcs):
                     try:
-                        with open(rcs) as f:
-                            rcs_content = f.read(4096)
-                        rcs_content = rcs_content.replace("\x00", "")
-                        # Look for common patterns that fail in emulation
+                        with open(rcs, "r", errors="replace") as f:
+                            rcs_content = f.read(4096).replace("\x00", "")
                         if "mount" in rcs_content and "mtd" in rcs_content:
                             issues.append(
                                 f"/{rcs_dir}/rcS: references MTD flash "
@@ -1160,17 +1230,16 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
                 pass
 
     # --- 8. Check for MTD flash dependencies ---
-    # Scan key binaries for get_mtd_size/get_mtd_num string references.
-    # If found, the firmware likely needs the fake_mtd stub via LD_PRELOAD.
     mtd_binaries: list[str] = []
-    mtd_scan_dirs = ["bin", "sbin", "usr/bin", "usr/sbin"]
-    for scan_dir in mtd_scan_dirs:
+    for scan_dir in ("bin", "sbin", "usr/bin", "usr/sbin"):
         full_dir = os.path.join(fs_root, scan_dir)
-        if not os.path.isdir(full_dir):
+        if not _safe_dir(full_dir):
             continue
         try:
             for entry in os.scandir(full_dir):
-                if not entry.is_file() or entry.is_symlink():
+                if not entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    continue
+                if not is_within_root(fs_root, entry.path):
                     continue
                 try:
                     size = entry.stat().st_size
@@ -1209,9 +1278,9 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
             "EM_AARCH64": "aarch64", "EM_386": "x86",
             "EM_X86_64": "x86_64",
         }
-        for check_bin in ["bin/busybox", "sbin/init", "bin/sh"]:
+        for check_bin in ("bin/busybox", "sbin/init", "bin/sh"):
             full = os.path.join(fs_root, check_bin)
-            if os.path.isfile(full) and not os.path.islink(full):
+            if _safe_file(full) and not os.path.islink(full):
                 try:
                     with open(full, "rb") as f:
                         if f.read(4) == b"\x7fELF":
@@ -1224,10 +1293,7 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
                             endian = "LE" if elf.little_endian else "BE"
                             if bin_arch == "mips" and elf.little_endian:
                                 bin_arch = "mipsel"
-                            info.append(
-                                f"/{check_bin}: {bin_arch} ({endian})"
-                            )
-                            # Check for architecture mismatch
+                            info.append(f"/{check_bin}: {bin_arch} ({endian})")
                             if arch != "unknown" and bin_arch != arch:
                                 issues.append(
                                     f"ARCH MISMATCH: /{check_bin} is "
@@ -1241,11 +1307,10 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
         pass
 
     # --- 10. Check shared library availability ---
-    lib_dirs = ["lib", "usr/lib", "lib32"]
     total_libs = 0
-    for ld in lib_dirs:
+    for ld in ("lib", "usr/lib", "lib32", "lib64", "usr/lib64"):
         full = os.path.join(fs_root, ld)
-        if os.path.isdir(full):
+        if _safe_dir(full):
             try:
                 libs = [f for f in os.listdir(full)
                         if f.endswith(".so") or ".so." in f]
@@ -1290,12 +1355,10 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
             "the kernel management page."
         )
 
-    # --- Build report ---
     lines = [
-        f"=== Emulation Pre-Flight Diagnosis ===",
-        f"Firmware: {firmware.original_filename}",
-        f"Architecture: {arch} ({firmware.endianness or 'unknown'} endian)",
-        f"Filesystem root: {fs_root}",
+        "=== Emulation Pre-Flight Diagnosis ===",
+        f"Firmware: {original_filename}",
+        f"Architecture: {arch} ({endianness or 'unknown'} endian)",
         "",
     ]
 
@@ -1327,18 +1390,40 @@ async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str
     return "\n".join(lines)
 
 
-def _parse_proc_net_tcp(content: str) -> list[dict[str, str]]:
+async def _handle_diagnose_environment(input: dict, context: ToolContext) -> str:
+    """Pre-flight check of firmware filesystem for emulation compatibility."""
+    result = await context.db.execute(
+        select(Firmware).where(Firmware.id == context.firmware_id)
+    )
+    firmware = result.scalar_one_or_none()
+    if not firmware:
+        return "Error: firmware not found."
+
+    fs_root = context.extracted_path
+    if not fs_root or not os.path.isdir(fs_root):
+        return "Error: extracted firmware filesystem not found on disk."
+
+    arch = firmware.architecture or "unknown"
+    return await asyncio.to_thread(
+        _diagnose_filesystem_sync,
+        fs_root,
+        arch,
+        firmware.endianness,
+        firmware.original_filename or "unknown",
+    )
+
+
+def _parse_proc_net_tcp(content: str, big_endian: bool = False) -> list[dict[str, str]]:
     """Parse /proc/net/tcp or /proc/net/tcp6 hex format.
 
-    Returns list of {local_addr, local_port, state} for LISTEN entries.
-    State 0A = LISTEN in the kernel's TCP state machine.
+    Returns list of {address, port, protocol} for LISTEN entries (state 0A).
+    Supports both little-endian (default) and big-endian (MIPS/ARM-BE) hosts.
     """
     listeners: list[dict[str, str]] = []
     for line in content.strip().splitlines()[1:]:  # skip header
         parts = line.strip().split()
         if len(parts) < 4:
             continue
-        # parts[1] = local_address:port in hex, parts[3] = state in hex
         state = parts[3]
         if state != "0A":  # 0A = LISTEN
             continue
@@ -1346,11 +1431,12 @@ def _parse_proc_net_tcp(content: str) -> list[dict[str, str]]:
         try:
             addr_hex, port_hex = local.split(":")
             port = int(port_hex, 16)
-            # Decode IP address (stored in little-endian on little-endian systems)
             if len(addr_hex) == 8:
-                # IPv4
                 ip_int = int(addr_hex, 16)
-                ip = ".".join(str((ip_int >> (8 * i)) & 0xFF) for i in range(4))
+                if big_endian:
+                    ip = ".".join(str((ip_int >> (8 * (3 - i))) & 0xFF) for i in range(4))
+                else:
+                    ip = ".".join(str((ip_int >> (8 * i)) & 0xFF) for i in range(4))
             else:
                 ip = "[::]"
             listeners.append({
@@ -1369,25 +1455,47 @@ async def _handle_enumerate_services(input: dict, context: ToolContext) -> str:
     if not session_id:
         return "Error: session_id is required."
 
-    from uuid import UUID
+    try:
+        sid = UUID(session_id)
+    except ValueError:
+        return f"Error: invalid session_id '{session_id}'."
+
     svc = EmulationService(context.db)
 
-    # Try netstat -tlnp first
+    # Determine firmware endianness for /proc/net/tcp IPv4 decoding
+    big_endian = False
+    try:
+        sess = await svc.get_status(sid, project_id=context.project_id)
+        if sess.architecture == "mips":
+            big_endian = True
+    except ValueError as exc:
+        return f"Error: {exc}"
+
+    fw_res = await context.db.execute(
+        select(Firmware).where(Firmware.id == context.firmware_id)
+    )
+    firmware = fw_res.scalar_one_or_none()
+    if firmware and firmware.endianness:
+        if firmware.endianness.lower() in ("big", "be"):
+            big_endian = True
+        elif firmware.endianness.lower() in ("little", "le"):
+            big_endian = False
+
     listeners: list[dict[str, str]] = []
     netstat_output = ""
 
     try:
         result = await svc.exec_command(
-            session_id=UUID(session_id),
+            session_id=sid,
             command="netstat -tlnp",
             timeout=10,
+            project_id=context.project_id,
         )
         netstat_output = result.get("stdout", "")
     except Exception:
         pass
 
     if netstat_output and "Active Internet" in netstat_output:
-        # Parse netstat output
         for line in netstat_output.splitlines():
             line = line.strip()
             if not line.startswith("tcp"):
@@ -1408,46 +1516,47 @@ async def _handle_enumerate_services(input: dict, context: ToolContext) -> str:
                 "program": program,
             })
     else:
-        # Fallback: parse /proc/net/tcp
         try:
             result = await svc.exec_command(
-                session_id=UUID(session_id),
+                session_id=sid,
                 command="cat /proc/net/tcp",
                 timeout=10,
+                project_id=context.project_id,
             )
             tcp_content = result.get("stdout", "")
             if tcp_content:
-                listeners = _parse_proc_net_tcp(tcp_content)
+                listeners = _parse_proc_net_tcp(tcp_content, big_endian=big_endian)
         except Exception:
             pass
 
-        # Also try /proc/net/tcp6
         try:
             result = await svc.exec_command(
-                session_id=UUID(session_id),
+                session_id=sid,
                 command="cat /proc/net/tcp6",
                 timeout=10,
+                project_id=context.project_id,
             )
             tcp6_content = result.get("stdout", "")
             if tcp6_content:
-                listeners.extend(_parse_proc_net_tcp(tcp6_content))
+                listeners.extend(_parse_proc_net_tcp(tcp6_content, big_endian=big_endian))
         except Exception:
             pass
 
-    # Get process list for context
     ps_output = ""
     try:
         result = await svc.exec_command(
-            session_id=UUID(session_id),
+            session_id=sid,
             command="ps -ef",
             timeout=10,
+            project_id=context.project_id,
         )
         ps_output = result.get("stdout", "")
         if not ps_output:
             result = await svc.exec_command(
-                session_id=UUID(session_id),
+                session_id=sid,
                 command="ps",
                 timeout=10,
+                project_id=context.project_id,
             )
             ps_output = result.get("stdout", "")
     except Exception:
@@ -1472,7 +1581,6 @@ async def _handle_enumerate_services(input: dict, context: ToolContext) -> str:
     if ps_output:
         lines.append("")
         lines.append("Running processes:")
-        # Truncate to keep output reasonable
         ps_lines = ps_output.splitlines()
         for pl in ps_lines[:30]:
             lines.append(f"  {pl}")
@@ -1482,52 +1590,61 @@ async def _handle_enumerate_services(input: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _detect_troubleshoot_traits_sync(fs_root: str) -> tuple[bool, bool, bool]:
+    """Safely inspect firmware rootfs in a worker thread for troubleshooting hints."""
+    has_etc_ro = False
+    has_mtd_deps = False
+    has_webroot = False
+    if not fs_root or not os.path.isdir(fs_root):
+        return has_etc_ro, has_mtd_deps, has_webroot
+
+    etc_ro = os.path.join(fs_root, "etc_ro")
+    webroot = os.path.join(fs_root, "webroot")
+    has_etc_ro = is_within_root(fs_root, etc_ro) and os.path.isdir(etc_ro)
+    has_webroot = is_within_root(fs_root, webroot) and os.path.isdir(webroot)
+
+    for scan_dir in ("bin", "sbin", "usr/bin", "usr/sbin"):
+        full_dir = os.path.join(fs_root, scan_dir)
+        if not is_within_root(fs_root, full_dir) or not os.path.isdir(full_dir):
+            continue
+        try:
+            for entry in os.scandir(full_dir):
+                if has_mtd_deps:
+                    break
+                if not entry.is_file(follow_symlinks=False) or entry.is_symlink():
+                    continue
+                if not is_within_root(fs_root, entry.path):
+                    continue
+                try:
+                    size = entry.stat().st_size
+                    if size < 1000 or size > 50_000_000:
+                        continue
+                    with open(entry.path, "rb") as bf:
+                        data = bf.read(min(size, 500_000))
+                    if b"get_mtd_size" in data or b"get_mtd_num" in data:
+                        has_mtd_deps = True
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    return has_etc_ro, has_mtd_deps, has_webroot
+
+
 async def _handle_troubleshoot_emulation(input: dict, context: ToolContext) -> str:
     """Return a firmware-aware troubleshooting guide for emulation issues."""
 
     symptom = (input.get("symptom") or "").strip().lower()
 
-    # ── Detect firmware characteristics ──
-    has_etc_ro = False
-    has_mtd_deps = False
-    has_webroot = False
-    arch = "unknown"
-
     result = await context.db.execute(
         select(Firmware).where(Firmware.id == context.firmware_id)
     )
     firmware = result.scalar_one_or_none()
+    arch = (firmware.architecture if firmware else None) or "unknown"
 
-    if firmware:
-        arch = firmware.architecture or "unknown"
-        fs_root = firmware.extracted_path or ""
-        if fs_root and os.path.isdir(fs_root):
-            has_etc_ro = os.path.isdir(os.path.join(fs_root, "etc_ro"))
-            has_webroot = os.path.isdir(os.path.join(fs_root, "webroot"))
-
-            # Quick MTD scan on a few key binaries
-            for scan_dir in ["bin", "sbin", "usr/bin", "usr/sbin"]:
-                full_dir = os.path.join(fs_root, scan_dir)
-                if not os.path.isdir(full_dir):
-                    continue
-                try:
-                    for entry in os.scandir(full_dir):
-                        if has_mtd_deps:
-                            break
-                        if not entry.is_file() or entry.is_symlink():
-                            continue
-                        try:
-                            size = entry.stat().st_size
-                            if size < 1000 or size > 50_000_000:
-                                continue
-                            with open(entry.path, "rb") as bf:
-                                data = bf.read(min(size, 500_000))
-                            if b"get_mtd_size" in data or b"get_mtd_num" in data:
-                                has_mtd_deps = True
-                        except OSError:
-                            pass
-                except OSError:
-                    pass
+    has_etc_ro, has_mtd_deps, has_webroot = await asyncio.to_thread(
+        _detect_troubleshoot_traits_sync, context.extracted_path
+    )
 
     # ── Build guide sections ──
 
@@ -1808,22 +1925,37 @@ async def _handle_troubleshoot_emulation(input: dict, context: ToolContext) -> s
 
 
 async def _handle_get_crash_dump(input: dict, context: ToolContext) -> str:
-    """Capture and analyze core dumps from emulation."""
+    """Inspect core dumps captured in /tmp/cores/ inside an emulation session."""
     session_id = input.get("session_id")
     binary_path = input.get("binary_path")
 
     if not session_id:
         return "Error: session_id is required."
 
-    from uuid import UUID
+    try:
+        sid = UUID(session_id)
+    except ValueError:
+        return f"Error: invalid session_id '{session_id}'."
+
     svc = EmulationService(context.db)
+
+    # Verify session ownership explicitly
+    sess_res = await context.db.execute(
+        select(EmulationSession).where(
+            EmulationSession.id == sid,
+            EmulationSession.project_id == context.project_id,
+        )
+    )
+    if sess_res.scalar_one_or_none() is None:
+        return f"Error: emulation session {session_id} not found in this project."
 
     # Step 1: List core files
     try:
         result = await svc.exec_command(
-            session_id=UUID(session_id),
+            session_id=sid,
             command="ls -la /tmp/cores/",
             timeout=10,
+            project_id=context.project_id,
         )
     except ValueError as exc:
         return f"Error: {exc}"
@@ -1843,13 +1975,14 @@ async def _handle_get_crash_dump(input: dict, context: ToolContext) -> str:
     # Step 2: Find the most recent / largest core file
     try:
         result = await svc.exec_command(
-            session_id=UUID(session_id),
+            session_id=sid,
             command="ls -S /tmp/cores/",
             timeout=10,
+            project_id=context.project_id,
         )
         core_files = [
             f.strip() for f in result.get("stdout", "").splitlines()
-            if f.strip().startswith("core.")
+            if f.strip().startswith("core.") and "/" not in f and ".." not in f
         ]
     except Exception:
         core_files = []
@@ -1867,138 +2000,82 @@ async def _handle_get_crash_dump(input: dict, context: ToolContext) -> str:
                 break
 
     core_path = f"/tmp/cores/{target_core}"
+    quoted_core = shlex.quote(core_path)
 
-    # Step 3: Determine the binary path for GDB
-    # Extract binary name from core filename (format: core.<binary_name>.<pid>)
+    # Step 3: Determine the binary path from core filename (core.<binary_name>.<pid>)
     parts = target_core.split(".")
     core_binary_name = parts[1] if len(parts) >= 2 else ""
 
-    # Build GDB binary argument
-    gdb_binary = ""
+    detected_binary = ""
     if binary_path:
-        gdb_binary = binary_path
+        detected_binary = binary_path
     elif core_binary_name:
-        # Try common locations
-        for prefix in ["/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"]:
+        for prefix in ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/"):
             candidate = prefix + core_binary_name
             try:
                 check = await svc.exec_command(
-                    session_id=UUID(session_id),
-                    command=f"test -f {candidate}",
+                    session_id=sid,
+                    command=f"test -f {shlex.quote(candidate)}",
                     timeout=5,
+                    project_id=context.project_id,
                 )
                 if check.get("exit_code") == 0:
-                    gdb_binary = candidate
+                    detected_binary = candidate
                     break
             except Exception:
                 continue
 
-    # Step 4: Run GDB analysis on the core dump
-    # Note: We run gdb-multiarch in the Docker container (not inside the guest)
-    # So we need to access files via the rootfs mount
-    result_obj = await context.db.execute(
-        select(EmulationSession).where(EmulationSession.id == UUID(session_id))
-    )
-    session = result_obj.scalar_one_or_none()
-    if not session or not session.container_id:
-        return "Error: session not found or no container."
-
-    import docker
-    client = docker.from_env()
     try:
-        container = client.containers.get(session.container_id)
-    except docker.errors.NotFound:
-        return "Error: emulation container not found."
-
-    # First, copy core file out of the guest rootfs to the container's /tmp
-    # The core is already at /tmp/cores/ inside the guest, but we need to
-    # access it from outside QEMU. Use serial-exec to copy it.
-    try:
-        result = await svc.exec_command(
-            session_id=UUID(session_id),
-            command=f"wc -c < {core_path}",
+        size_res = await svc.exec_command(
+            session_id=sid,
+            command=f"wc -c < {quoted_core}",
             timeout=10,
+            project_id=context.project_id,
         )
-        core_size = result.get("stdout", "").strip()
+        core_size = size_res.get("stdout", "").strip() or "unknown"
     except Exception:
         core_size = "unknown"
 
-    # Run GDB in the container against the core file
-    # We need the core and binary accessible to gdb-multiarch running in the container
-    # The guest's /tmp/cores is inside the ext4 rootfs image, not directly accessible.
-    # Use a simpler approach: run gdb inside the emulated guest via serial console
-    gdb_cmd_parts = ["gdb-multiarch", "-batch"]
-    if gdb_binary:
-        gdb_cmd_parts.extend(["-ex", f"file {gdb_binary}"])
-    gdb_cmd_parts.extend([
-        "-ex", f"core-file {core_path}",
-        "-ex", "bt",
-        "-ex", "info registers",
-        "-ex", "x/10i $pc-16",
-        "-ex", "info signal",
-    ])
-
-    # Run via serial console (gdb-multiarch should be available in initramfs or firmware)
-    # Actually, gdb won't be in the guest. Let's try a different approach:
-    # Mount the ext4 image and run gdb in the container context.
-    gdb_script = (
-        "set pagination off\n"
-        "set confirm off\n"
-    )
-    if gdb_binary:
-        gdb_script += f"file {gdb_binary}\n"
-    gdb_script += (
-        f"core-file {core_path}\n"
-        "echo === BACKTRACE ===\\n\n"
-        "bt\n"
-        "echo === REGISTERS ===\\n\n"
-        "info registers\n"
-        "echo === FAULTING INSTRUCTION ===\\n\n"
-        "x/10i $pc-16\n"
-        "echo === SIGNAL INFO ===\\n\n"
-        "info signal\n"
-        "quit\n"
-    )
-
-    # Run inside guest via serial — gdb-multiarch won't be there.
-    # Alternative: tell user the core location and size.
     lines = [
-        f"Core Dump Analysis",
+        "Core Dump Inspection",
         f"  Core file: {core_path} ({core_size} bytes)",
-        f"  Binary: {gdb_binary or '(unknown)'}",
+        f"  Binary: {detected_binary or '(unknown)'}",
         "",
         "Core files found:",
     ]
     for cf in core_files[:10]:
         lines.append(f"  {cf}")
 
-    # Try basic analysis via the guest's file command if available
     try:
-        result = await svc.exec_command(
-            session_id=UUID(session_id),
-            command=f"file {core_path}",
+        file_res = await svc.exec_command(
+            session_id=sid,
+            command=f"file {quoted_core}",
             timeout=10,
+            project_id=context.project_id,
         )
-        file_output = result.get("stdout", "").strip()
+        file_output = file_res.get("stdout", "").strip()
         if file_output:
             lines.append("")
             lines.append(f"File type: {file_output}")
     except Exception:
         pass
 
-    # Try to get a basic signal from /proc if the process is still running
     if core_binary_name:
         try:
-            result = await svc.exec_command(
-                session_id=UUID(session_id),
-                command=f"dmesg",
+            dmesg_res = await svc.exec_command(
+                session_id=sid,
+                command="dmesg",
                 timeout=10,
+                project_id=context.project_id,
             )
-            dmesg = result.get("stdout", "")
-            # Look for segfault/signal messages related to the binary
+            dmesg = dmesg_res.get("stdout", "")
             crash_lines = [
                 l for l in dmesg.splitlines()
-                if core_binary_name in l and ("segfault" in l.lower() or "signal" in l.lower() or "killed" in l.lower())
+                if core_binary_name in l and (
+                    "segfault" in l.lower()
+                    or "signal" in l.lower()
+                    or "killed" in l.lower()
+                )
             ]
             if crash_lines:
                 lines.append("")
@@ -2010,15 +2087,55 @@ async def _handle_get_crash_dump(input: dict, context: ToolContext) -> str:
 
     lines.append("")
     lines.append(
-        "Note: To perform full GDB triage, use run_gdb_command to connect "
-        "to the QEMU GDB stub and set breakpoints before triggering the crash again."
+        "Note: To capture live backtraces and register state, use run_gdb_command "
+        "to connect to the QEMU GDB stub and set breakpoints before triggering the crash."
     )
 
     return "\n".join(lines)
 
 
+def _exec_gdb_in_container_sync(
+    container_id: str, gdb_script: str
+) -> tuple[int, str, str, str | None]:
+    """Upload GDB script via put_archive, execute with timeout, and clean up."""
+    import docker
+    import docker.errors
+
+    client = docker.from_env()
+    tmp_script_path = f"/tmp/gdb_{uuid_mod.uuid4().hex}.gdb"
+    container = None
+    try:
+        try:
+            container = client.containers.get(container_id)
+        except docker.errors.NotFound:
+            return 1, "", "", "Error: emulation container not found."
+
+        EmulationService._put_file_in_container(
+            container, tmp_script_path, gdb_script, mode=0o600
+        )
+        exec_result = container.exec_run(
+            ["timeout", "30", "gdb-multiarch", "-batch", "-x", tmp_script_path],
+            demux=True,
+        )
+        stdout = (exec_result.output[0] or b"").decode("utf-8", errors="replace")
+        stderr = (exec_result.output[1] or b"").decode("utf-8", errors="replace")
+        return exec_result.exit_code, stdout, stderr, None
+    except Exception as exc:
+        return 1, "", "", f"Error running GDB: {exc}"
+    finally:
+        if container is not None:
+            try:
+                container.exec_run(["rm", "-f", tmp_script_path])
+            except Exception:
+                pass
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 async def _handle_run_gdb_command(input: dict, context: ToolContext) -> str:
-    """Execute GDB commands via QEMU's built-in GDB stub."""
+    """Execute allowlisted GDB commands via QEMU's built-in GDB stub."""
     session_id = input.get("session_id")
     gdb_commands = input.get("gdb_commands", "")
     binary_path = input.get("binary_path")
@@ -2026,11 +2143,21 @@ async def _handle_run_gdb_command(input: dict, context: ToolContext) -> str:
     if not session_id or not gdb_commands:
         return "Error: session_id and gdb_commands are required."
 
-    from uuid import UUID
+    try:
+        sid = UUID(session_id)
+    except ValueError:
+        return f"Error: invalid session_id '{session_id}'."
 
-    # Get session and container
+    validated_cmds, cmd_err = _validate_gdb_commands(gdb_commands)
+    if cmd_err:
+        return cmd_err
+
+    # Enforce project ownership on session lookup
     result = await context.db.execute(
-        select(EmulationSession).where(EmulationSession.id == UUID(session_id))
+        select(EmulationSession).where(
+            EmulationSession.id == sid,
+            EmulationSession.project_id == context.project_id,
+        )
     )
     session = result.scalar_one_or_none()
     if not session:
@@ -2042,14 +2169,38 @@ async def _handle_run_gdb_command(input: dict, context: ToolContext) -> str:
     if not session.container_id:
         return "Error: no container associated with this session."
 
-    import docker
-    client = docker.from_env()
-    try:
-        container = client.containers.get(session.container_id)
-    except docker.errors.NotFound:
-        return "Error: emulation container not found."
+    # Validate and normalize optional binary_path against firmware rootfs
+    fw_binary: str | None = None
+    if binary_path:
+        if any(c in binary_path for c in ("\n", "\r", "\x00")) or any(
+            c.isspace() for c in binary_path
+        ):
+            return "Error: binary_path contains disallowed characters."
+        norm_bp = binary_path.strip()
+        if norm_bp.startswith("/firmware/"):
+            norm_bp = norm_bp[len("/firmware"):]
+        if norm_bp.startswith("/rootfs/"):
+            norm_bp = norm_bp[len("/rootfs"):]
+        elif norm_bp.startswith("rootfs/"):
+            norm_bp = "/" + norm_bp[len("rootfs/"):]
+        if not norm_bp.startswith("/"):
+            norm_bp = "/" + norm_bp
+        if ".." in norm_bp.split("/"):
+            return "Error: path traversal in binary_path is not allowed."
+        # Verify the path is contained within the firmware rootfs
+        try:
+            resolved = context.resolve_path(
+                f"/rootfs{norm_bp}" if context.extraction_dir else norm_bp
+            )
+        except Exception as exc:
+            return f"Error: invalid binary_path '{binary_path}': {exc}"
+        if not is_within_root(context.extracted_path, resolved):
+            return f"Error: binary_path '{binary_path}' must be inside firmware rootfs."
+        rel_in_rootfs = os.path.relpath(
+            os.path.realpath(resolved), os.path.realpath(context.extracted_path)
+        ).replace("\\", "/")
+        fw_binary = f"/firmware/{rel_in_rootfs.lstrip('/')}"
 
-    # Build GDB script with correct architecture settings
     GDB_ARCH_MAP = {
         "arm": ("arm", "little"),
         "aarch64": ("aarch64", "little"),
@@ -2061,50 +2212,30 @@ async def _handle_run_gdb_command(input: dict, context: ToolContext) -> str:
     arch = session.architecture or "arm"
     gdb_arch, gdb_endian = GDB_ARCH_MAP.get(arch, ("arm", "little"))
 
-    gdb_script = "set pagination off\nset confirm off\n"
-    gdb_script += f"set architecture {gdb_arch}\n"
-    gdb_script += f"set endian {gdb_endian}\n"
-    gdb_script += "target remote localhost:1234\n"
-
-    # Load symbols from binary if specified
-    if binary_path:
-        # The binary is at /firmware/<path> inside the container
-        fw_binary = f"/firmware{binary_path}" if not binary_path.startswith("/firmware") else binary_path
-        gdb_script += f"file {fw_binary}\n"
-
-    # Add user commands
-    for cmd_line in gdb_commands.split("\\n"):
-        cmd_line = cmd_line.strip()
-        if cmd_line:
-            gdb_script += cmd_line + "\n"
-
-    # Always detach at end to resume the VM
-    gdb_script += "detach\nquit\n"
-
-    # Write the script to a temp file in the container and execute
-    import shlex
-    escaped_script = gdb_script.replace("'", "'\\''")
-
-    exec_cmd = [
-        "sh", "-c",
-        f"echo '{escaped_script}' > /tmp/gdb_script.gdb && "
-        "gdb-multiarch -batch -x /tmp/gdb_script.gdb 2>&1"
+    script_lines = [
+        "set pagination off",
+        "set confirm off",
+        f"set architecture {gdb_arch}",
+        f"set endian {gdb_endian}",
+        "target remote 127.0.0.1:1234",
     ]
+    if fw_binary:
+        script_lines.append(f"file {fw_binary}")
+    script_lines.extend(validated_cmds)
+    script_lines.extend(["detach", "quit"])
+    gdb_script = "\n".join(script_lines) + "\n"
 
-    try:
-        exec_result = container.exec_run(exec_cmd, demux=True)
-        stdout = (exec_result.output[0] or b"").decode("utf-8", errors="replace")
-        stderr = (exec_result.output[1] or b"").decode("utf-8", errors="replace")
-    except Exception as exc:
-        return f"Error running GDB: {exc}"
+    exit_code, stdout, stderr, exec_err = await asyncio.to_thread(
+        _exec_gdb_in_container_sync, session.container_id, gdb_script
+    )
+    if exec_err:
+        return exec_err
 
     lines = ["GDB Output:", ""]
 
     if stdout:
-        # Filter out GDB noise
         filtered = []
         for line in stdout.splitlines():
-            # Skip common GDB startup noise
             if any(skip in line for skip in [
                 "Reading symbols", "This GDB was configured",
                 "(gdb)", "For help,", "GNU gdb",
@@ -2117,15 +2248,15 @@ async def _handle_run_gdb_command(input: dict, context: ToolContext) -> str:
         lines.append("\n".join(filtered))
 
     if stderr:
-        # Filter warnings but keep errors
         err_lines = [l for l in stderr.splitlines() if "warning:" not in l.lower()]
         if err_lines:
             lines.append("")
             lines.append("Errors:")
             lines.append("\n".join(err_lines))
 
-    exit_code = exec_result.exit_code
-    if exit_code != 0:
+    if exit_code == 124:
+        lines.append("\nGDB timed out after 30s.")
+    elif exit_code != 0:
         lines.append(f"\nGDB exit code: {exit_code}")
 
     lines.append("")
@@ -2134,14 +2265,7 @@ async def _handle_run_gdb_command(input: dict, context: ToolContext) -> str:
         "resumed (detached). Serial console commands should work normally again."
     )
 
-    # Truncate if needed
-    settings = get_settings()
-    max_bytes = settings.max_tool_output_kb * 1024
-    output = "\n".join(lines)
-    if len(output) > max_bytes:
-        output = output[:max_bytes] + f"\n... [truncated at {settings.max_tool_output_kb}KB]"
-
-    return output
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -2224,8 +2348,8 @@ async def _handle_list_presets(input: dict, context: ToolContext) -> str:
 
 async def _handle_start_from_preset(input: dict, context: ToolContext) -> str:
     """Start an emulation session from a saved preset."""
-    preset_name = input.get("preset_name", "").strip()
-    preset_id = input.get("preset_id", "").strip()
+    preset_name = (input.get("preset_name") or "").strip()
+    preset_id = (input.get("preset_id") or "").strip()
 
     if not preset_name and not preset_id:
         return "Error: either preset_name or preset_id is required."
@@ -2236,8 +2360,7 @@ async def _handle_start_from_preset(input: dict, context: ToolContext) -> str:
     preset = None
     if preset_id:
         try:
-            from uuid import UUID
-            preset = await svc.get_preset(UUID(preset_id))
+            preset = await svc.get_preset(UUID(preset_id), project_id=context.project_id)
         except ValueError:
             return f"Error: preset with ID '{preset_id}' not found."
     else:

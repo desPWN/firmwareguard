@@ -1,21 +1,10 @@
-// Ghidra headless script: Intraprocedural source-to-sink dataflow analysis.
+// Ghidra headless script: Source-to-sink call-graph & intraprocedural path analysis.
 //
 // Usage with analyzeHeadless:
 //   analyzeHeadless <project_dir> <project_name> \
 //     -import <binary_path> \
 //     -postScript TaintAnalysis.java <sources_csv> <sinks_csv> \
 //     -deleteProject
-//
-// Args:
-//   sources_csv: comma-separated source function names (e.g. "getenv,recv,read")
-//   sinks_csv:   comma-separated sink function names (e.g. "system,popen,strcpy")
-//
-// Algorithm:
-//   For each function in the binary, find calls to source and sink functions.
-//   If a source call appears before a sink call within the same function (by address),
-//   report it as a potential tainted dataflow path.
-//   Also performs interprocedural heuristic: if function A calls a source and also
-//   calls function B which contains a sink, flag with lower confidence.
 //
 // Outputs JSON between ===TAINT_START=== / ===TAINT_END===
 //
@@ -27,74 +16,168 @@ import ghidra.program.model.address.Address;
 import ghidra.program.model.listing.*;
 import ghidra.program.model.symbol.*;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.*;
 
 public class TaintAnalysis extends GhidraScript {
 
     private static final int MAX_PATHS = 50;
 
+    private String[] resolveScriptArgs() throws Exception {
+        String argsFile = System.getenv("FIRMWAREGUARD_SCRIPT_ARGS_FILE");
+        if (argsFile != null && !argsFile.isEmpty()) {
+            Path p = Paths.get(argsFile);
+            if (Files.isRegularFile(p)) {
+                List<String> lines = Files.readAllLines(p, StandardCharsets.UTF_8);
+                List<String> decoded = new ArrayList<>();
+                for (String line : lines) {
+                    String trimmed = line.trim();
+                    if (!trimmed.isEmpty()) {
+                        decoded.add(new String(
+                            Base64.getDecoder().decode(trimmed),
+                            StandardCharsets.UTF_8
+                        ));
+                    }
+                }
+                return decoded.toArray(new String[0]);
+            }
+        }
+        return getScriptArgs();
+    }
+
+    private Set<String> parseCsvNames(String csv) {
+        Set<String> names = new HashSet<>();
+        if (csv == null) return names;
+        for (String part : csv.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                names.add(trimmed);
+            }
+        }
+        return names;
+    }
+
+    /**
+     * Resolve the callee function name for a reference, handling PLT thunks,
+     * EXTERNAL references, and MIPS PIC/GOT pointer references (PTR_<sym>_<addr>).
+     */
+    private String resolveCalleeName(Reference ref, FunctionManager funcManager, SymbolTable symTable) {
+        Address targetAddr = ref.getToAddress();
+        if (targetAddr == null) return null;
+
+        Function targetFunc = funcManager.getFunctionAt(targetAddr);
+        if (targetFunc != null) {
+            if (targetFunc.isThunk()) {
+                Function thunked = targetFunc.getThunkedFunction(true);
+                if (thunked != null) {
+                    return thunked.getName();
+                }
+            }
+            return targetFunc.getName();
+        }
+
+        // Handle MIPS PIC/GOT loads (e.g., lw $t9, -0x7fb0($gp) referencing PTR_system_... or external symbol)
+        Symbol sym = symTable.getPrimarySymbol(targetAddr);
+        if (sym != null) {
+            String sname = sym.getName();
+            if (sname.startsWith("PTR_")) {
+                // Ghidra names GOT pointer entries PTR_<symbol>_<addr>
+                String rest = sname.substring(4);
+                int lastUnderscore = rest.lastIndexOf('_');
+                if (lastUnderscore > 0) {
+                    return rest.substring(0, lastUnderscore);
+                }
+                return rest;
+            }
+            // Follow pointer data reference to an external/real function if defined
+            Data data = currentProgram.getListing().getDefinedDataAt(targetAddr);
+            if (data != null && data.isPointer()) {
+                Reference[] ptrRefs = data.getReferencesFrom();
+                for (Reference pr : ptrRefs) {
+                    Function pointed = funcManager.getFunctionAt(pr.getToAddress());
+                    if (pointed != null) {
+                        return pointed.isThunk() && pointed.getThunkedFunction(true) != null
+                            ? pointed.getThunkedFunction(true).getName()
+                            : pointed.getName();
+                    }
+                    Symbol pointedSym = symTable.getPrimarySymbol(pr.getToAddress());
+                    if (pointedSym != null && pointedSym.isExternal()) {
+                        return pointedSym.getName();
+                    }
+                }
+            }
+            if (sym.isExternal() || sym.getSymbolType() == SymbolType.FUNCTION) {
+                return sname;
+            }
+        }
+        return null;
+    }
+
     @Override
     public void run() throws Exception {
-        String[] args = getScriptArgs();
+        String[] args = resolveScriptArgs();
         if (args.length < 2) {
             println("ERROR: Two arguments required: <sources_csv> <sinks_csv>");
             println("Usage: -postScript TaintAnalysis.java getenv,recv system,popen");
             return;
         }
 
-        Set<String> sourceNames = new HashSet<>(Arrays.asList(args[0].split(",")));
-        Set<String> sinkNames = new HashSet<>(Arrays.asList(args[1].split(",")));
+        Set<String> sourceNames = parseCsvNames(args[0]);
+        Set<String> sinkNames = parseCsvNames(args[1]);
 
         FunctionManager funcManager = currentProgram.getFunctionManager();
         Listing listing = currentProgram.getListing();
-        ReferenceManager refManager = currentProgram.getReferenceManager();
+        SymbolTable symTable = currentProgram.getSymbolTable();
 
-        // Step 1: Build maps of which functions contain source/sink calls
-        // For each function: list of (call_address, callee_name) for sources and sinks
         Map<Function, List<CallInfo>> funcSources = new LinkedHashMap<>();
         Map<Function, List<CallInfo>> funcSinks = new LinkedHashMap<>();
-        // Track all functions called by each function (for interprocedural)
         Map<Function, Set<Function>> funcCallees = new LinkedHashMap<>();
 
         FunctionIterator funcIter = funcManager.getFunctions(true);
         while (funcIter.hasNext()) {
             if (monitor.isCancelled()) break;
             Function func = funcIter.next();
+            if (func.isThunk()) continue;
 
-            // Iterate instructions in this function to find CALL references
             InstructionIterator insnIter = listing.getInstructions(func.getBody(), true);
             while (insnIter.hasNext()) {
                 Instruction insn = insnIter.next();
-                // Check outgoing references for calls
                 Reference[] refs = insn.getReferencesFrom();
                 for (Reference ref : refs) {
-                    if (ref.getReferenceType().isCall()) {
-                        Address targetAddr = ref.getToAddress();
-                        Function targetFunc = funcManager.getFunctionAt(targetAddr);
-                        if (targetFunc == null) continue;
+                    RefType rtype = ref.getReferenceType();
+                    boolean isDirectCall = rtype.isCall();
+                    boolean isDataOrRead = rtype.isRead() || rtype.isData();
+                    if (!isDirectCall && !isDataOrRead) continue;
 
-                        String calleeName = targetFunc.getName();
-                        Address callSite = insn.getAddress();
-
-                        // Track all callees for interprocedural
+                    Address targetAddr = ref.getToAddress();
+                    Function targetFunc = funcManager.getFunctionAt(targetAddr);
+                    if (isDirectCall && targetFunc != null) {
                         funcCallees.computeIfAbsent(func, k -> new LinkedHashSet<>()).add(targetFunc);
+                    }
 
-                        if (sourceNames.contains(calleeName)) {
-                            funcSources.computeIfAbsent(func, k -> new ArrayList<>())
-                                .add(new CallInfo(callSite, calleeName, targetFunc));
-                        }
-                        if (sinkNames.contains(calleeName)) {
-                            funcSinks.computeIfAbsent(func, k -> new ArrayList<>())
-                                .add(new CallInfo(callSite, calleeName, targetFunc));
-                        }
+                    String calleeName = resolveCalleeName(ref, funcManager, symTable);
+                    if (calleeName == null) continue;
+
+                    Address callSite = insn.getAddress();
+                    if (sourceNames.contains(calleeName)) {
+                        funcSources.computeIfAbsent(func, k -> new ArrayList<>())
+                            .add(new CallInfo(callSite, calleeName, targetFunc));
+                    }
+                    if (sinkNames.contains(calleeName)) {
+                        funcSinks.computeIfAbsent(func, k -> new ArrayList<>())
+                            .add(new CallInfo(callSite, calleeName, targetFunc));
                     }
                 }
             }
         }
 
         List<Map<String, Object>> paths = new ArrayList<>();
+        Set<String> seenIntra = new HashSet<>();
 
-        // Step 2: Intraprocedural — functions with both source and sink calls
+        // Step 2: Intraprocedural — functions containing both source and sink references
         for (Map.Entry<Function, List<CallInfo>> entry : funcSources.entrySet()) {
             if (paths.size() >= MAX_PATHS) break;
 
@@ -106,24 +189,26 @@ public class TaintAnalysis extends GhidraScript {
             for (CallInfo src : sources) {
                 for (CallInfo sink : sinks) {
                     if (paths.size() >= MAX_PATHS) break;
-                    // Source must come before sink (by address)
-                    if (src.callSite.compareTo(sink.callSite) < 0) {
-                        Map<String, Object> path = new LinkedHashMap<>();
-                        path.put("function", func.getName());
-                        path.put("function_address", func.getEntryPoint().toString());
-                        path.put("source_func", src.calleeName);
-                        path.put("source_call_site", src.callSite.toString());
-                        path.put("sink_func", sink.calleeName);
-                        path.put("sink_call_site", sink.callSite.toString());
-                        path.put("interprocedural", false);
-                        path.put("confidence", "high");
-                        paths.add(path);
-                    }
+                    boolean forward = src.callSite.compareTo(sink.callSite) < 0;
+                    String dedupKey = func.getEntryPoint() + "|" + src.calleeName + "|" + sink.calleeName + "|" + forward;
+                    if (!seenIntra.add(dedupKey)) continue;
+
+                    Map<String, Object> path = new LinkedHashMap<>();
+                    path.put("function", func.getName());
+                    path.put("function_address", func.getEntryPoint().toString());
+                    path.put("source_func", src.calleeName);
+                    path.put("source_call_site", src.callSite.toString());
+                    path.put("sink_func", sink.calleeName);
+                    path.put("sink_call_site", sink.callSite.toString());
+                    path.put("interprocedural", false);
+                    path.put("confidence", forward ? "high" : "medium");
+                    paths.add(path);
                 }
             }
         }
 
-        // Step 3: Interprocedural heuristic — function A calls source, also calls B which has a sink
+        // Step 3: Interprocedural — function A calls source and calls B which calls a sink
+        Set<String> seenInter = new HashSet<>();
         for (Map.Entry<Function, List<CallInfo>> entry : funcSources.entrySet()) {
             if (paths.size() >= MAX_PATHS) break;
 
@@ -133,15 +218,18 @@ public class TaintAnalysis extends GhidraScript {
 
             for (Function callee : callees) {
                 if (paths.size() >= MAX_PATHS) break;
+                if (callee.equals(callerFunc)) continue;
 
                 List<CallInfo> calleeSinks = funcSinks.get(callee);
                 if (calleeSinks == null) continue;
-                // Skip if callerFunc already has direct sinks (already reported above)
-                if (funcSinks.containsKey(callerFunc)) continue;
 
                 for (CallInfo src : sources) {
                     for (CallInfo sink : calleeSinks) {
                         if (paths.size() >= MAX_PATHS) break;
+                        String dedupKey = callerFunc.getEntryPoint() + "|" + callee.getEntryPoint()
+                            + "|" + src.calleeName + "|" + sink.calleeName;
+                        if (!seenInter.add(dedupKey)) continue;
+
                         Map<String, Object> path = new LinkedHashMap<>();
                         path.put("function", callerFunc.getName());
                         path.put("function_address", callerFunc.getEntryPoint().toString());
@@ -153,14 +241,13 @@ public class TaintAnalysis extends GhidraScript {
                         path.put("interprocedural", true);
                         path.put("confidence", "medium");
                         paths.add(path);
-                        break; // one path per callee is enough
+                        break;
                     }
                     if (paths.size() >= MAX_PATHS) break;
                 }
             }
         }
 
-        // Output JSON
         println("===TAINT_START===");
         println(toJson(paths));
         println("===TAINT_END===");
@@ -178,7 +265,6 @@ public class TaintAnalysis extends GhidraScript {
         }
     }
 
-    // Simple JSON serializer
     private String toJson(List<Map<String, Object>> paths) {
         StringBuilder sb = new StringBuilder();
         sb.append("[");
@@ -208,13 +294,16 @@ public class TaintAnalysis extends GhidraScript {
     private String jsonString(String s) {
         if (s == null) return "null";
         StringBuilder sb = new StringBuilder("\"");
-        for (char c : s.toCharArray()) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
             switch (c) {
-                case '"': sb.append("\\\""); break;
+                case '"':  sb.append("\\\""); break;
                 case '\\': sb.append("\\\\"); break;
                 case '\n': sb.append("\\n"); break;
                 case '\r': sb.append("\\r"); break;
                 case '\t': sb.append("\\t"); break;
+                case '\b': sb.append("\\b"); break;
+                case '\f': sb.append("\\f"); break;
                 default:
                     if (c < 0x20) {
                         sb.append(String.format("\\u%04x", (int) c));

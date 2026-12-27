@@ -37,6 +37,8 @@ git clone https://github.com/desPWN/firmwareguard.git
 cd firmwareguard
 cp .env.example .env
 docker compose up -d --build
+# Build QEMU emulation & AFL++ fuzzing images (launched on demand by the backend):
+docker compose --profile images build
 ```
 
 Once the containers come up:
@@ -90,7 +92,7 @@ Once the containers come up:
   └─────────────┘     └─────────────┘     └───────────────────────────┘
 ```
 
-All internal services (PostgreSQL, Redis, and the FastAPI port) bind strictly to `127.0.0.1`. Nginx on port `3000` is the single exposed gateway.
+All internal services (PostgreSQL, Redis, and the FastAPI port) bind strictly to `127.0.0.1`. Nginx on port `3000` is the single exposed gateway (set `FRONTEND_BIND=127.0.0.1` in `.env` for strictly local-only access, or keep `0.0.0.0` with `AUTH_PASSWORD` set for LAN / Tailscale access).
 
 ## Security & Remote Access
 
@@ -196,13 +198,18 @@ Settings live in `.env` (copied from [`.env.example`](.env.example)):
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `AUTH_PASSWORD` | *(empty)* | Enables login gate for UI, REST API, and WebSockets when set. |
+| `FRONTEND_BIND` | `0.0.0.0` | Host bind IP for Nginx port `3000` (`127.0.0.1` for strictly local use; set `AUTH_PASSWORD` for LAN/Tailscale). |
+| `DOCKER_GID` | `0` | Host `/var/run/docker.sock` GID (`0` on Windows Docker Desktop WSL2; `stat -c '%g' /var/run/docker.sock` on Linux). |
 | `ENABLE_HOST_TERMINAL` | `false` | Allows `/bin/bash` inside the backend container (leave `false` when shared). |
 | `MAX_UPLOAD_SIZE_MB` | `500` | Enforced streaming cap for firmware uploads and project archive imports. |
 | `NVD_API_KEY` | *(empty)* | Optional NIST NVD API key to raise CVE lookup rate limits. |
 | `GHIDRA_TIMEOUT` | `300` | Per-function headless Ghidra decompilation timeout in seconds. |
 | `FUZZING_TIMEOUT_MINUTES` | `120` | Automatic expiration cutoff for AFL++ fuzzing campaigns. |
+| `FLASH_BRIDGE_TOKEN` | *(empty)* | Shared secret (`X-Bridge-Token`) auto-loaded by `scripts/firmwareguard-flash-bridge.py` from `.env`. |
+| `FLASH_BRIDGE_ALLOWED_HOSTS` | *(empty)* | Comma-separated remote bridge hosts/CIDRs trusted to receive `X-Bridge-Token` (e.g. `100.64.0.0/10`). |
 | `UART_BRIDGE_HOST` | `host.docker.internal` | Host running `scripts/firmwareguard-uart-bridge.py`. |
 | `UART_BRIDGE_PORT` | `9999` | TCP port for the host-side UART bridge. |
+| `UART_BRIDGE_TOKEN` | *(empty)* | Shared secret token auto-loaded by `scripts/firmwareguard-uart-bridge.py` from `.env`. |
 
 ## Tech Stack
 
@@ -210,8 +217,8 @@ Settings live in `.env` (copied from [`.env.example`](.env.example)):
 | :--- | :--- |
 | **Frontend** | React 19, TypeScript, Vite (route code-splitting), Tailwind CSS, shadcn/ui, Monaco Editor, ReactFlow + Dagre, xterm.js, Zustand |
 | **Backend** | Python 3.12, FastAPI, SQLAlchemy 2.0 (async), Alembic, PostgreSQL 16, Redis 7, WeasyPrint |
-| **Analysis & Dynamic** | binwalk, sasquatch, jefferson, ubi_reader, radare2, pyelftools, Ghidra 11.3.1, QEMU (user + system), AFL++ (QEMU mode), CycloneDX |
-| **AI & Hardware** | Model Context Protocol (`mcp`), `pyserial` UART bridge |
+| **Analysis & Dynamic** | binwalk, sasquatch, jefferson, ubi_reader, pyelftools, Ghidra 11.3.1, QEMU (user + system), AFL++ (QEMU mode), CycloneDX |
+| **AI & Hardware** | Model Context Protocol (`mcp`), `pyserial` UART bridge, `flashrom` / `minipro` / CH341 native Flash Bridge |
 
 ## Project Structure
 
@@ -232,7 +239,7 @@ firmwareguard/
 
 - **Encrypted firmware images:** Known vendor wrappers (D-Link `SHRS`, Hikvision `digicap.dav`, Netgear `.chk`) decrypt automatically during unpack. For images encrypted with unknown device-specific keys, FirmwareGuard flags the uniform high Shannon entropy and provides a **Decrypt** workflow where you can enter a key/IV recovered via UART, SPI dump, or an older firmware version.
 - **Slow CVE scans:** Without an `NVD_API_KEY`, NIST throttles public API requests heavily. Grabbing a free key from NVD speeds up SBOM vulnerability scans dramatically.
-- **UART bridge on Linux:** Allow Docker containers to reach TCP `9999` (`sudo iptables -I INPUT -p tcp --dport 9999 -j ACCEPT`) and keep `UART_BRIDGE_HOST=host.docker.internal`.
+- **UART bridge on Linux:** Set `UART_BRIDGE_TOKEN` in `.env`, allow only the Docker bridge interface to reach TCP `9999` (`sudo iptables -I INPUT -i docker0 -p tcp --dport 9999 -j ACCEPT`), and keep `UART_BRIDGE_HOST=host.docker.internal`.
 - **Good practice targets:** [OpenWrt](https://downloads.openwrt.org/), [DD-WRT](https://dd-wrt.com/), and [DVRF (Damn Vulnerable Router Firmware)](https://github.com/praetorian-inc/DVRF).
 
 ## License

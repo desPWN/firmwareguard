@@ -99,11 +99,13 @@ def generate_markdown_report(
     # Binary Hardening Posture
     if hardening and isinstance(hardening.get("summary"), dict):
         hs = hardening["summary"]
+        avg_score = float(hs.get("average_score", 0.0))
+        score_scale = "5.0" if avg_score <= 5.0 else "100"
         sections.append("## Binary Hardening Posture\n")
         sections.append("| Metric | Value |")
         sections.append("|---|---|")
         sections.append(f"| Total ELF Binaries | {hs.get('total_binaries', 0)} ({hs.get('executable_count', 0)} executables, {hs.get('library_count', 0)} libraries) |")
-        sections.append(f"| Average Hardening Score | {float(hs.get('average_score', 0.0)):.1f} / 100 |")
+        sections.append(f"| Average Hardening Score | {avg_score:.1f} / {score_scale} |")
         sections.append(f"| NX (Non-Executable Stack) | {hs.get('nx_count', 0)} ({float(hs.get('nx_percentage', 0.0)):.1f}%) |")
         sections.append(f"| Stack Canary | {hs.get('canary_count', 0)} ({float(hs.get('canary_percentage', 0.0)):.1f}%) |")
         sections.append(f"| PIE / ASLR | {hs.get('pie_count', 0)} ({float(hs.get('pie_percentage', 0.0)):.1f}%) |")
@@ -117,7 +119,7 @@ def generate_markdown_report(
             sections.append("|---|---|---|---|---|---|")
             for b in weakest:
                 sections.append(
-                    f"| `{b.get('path', '')}` | {float(b.get('score', 0.0)):.0f} "
+                    f"| `{b.get('path', '')}` | {float(b.get('score', 0.0)):.1f} "
                     f"| {'Yes' if b.get('nx') else 'No'} "
                     f"| {'Yes' if b.get('canary') else 'No'} "
                     f"| {b.get('pie_status', 'No PIE')} "
@@ -128,19 +130,26 @@ def generate_markdown_report(
     # Secrets & Credentials Summary
     if secrets and isinstance(secrets.get("summary"), dict):
         ss = secrets["summary"]
+        router_cred_count = ss.get("router_default_credentials", ss.get("total_router_credentials", 0))
+        generic_secret_count = ss.get("high_entropy_secrets", ss.get("total_generic_secrets", 0))
         sections.append("## Secrets & Credentials Audit\n")
         sections.append("| Category | Count |")
         sections.append("|---|---|")
         sections.append(f"| Private Keys | {ss.get('total_private_keys', 0)} ({ss.get('unencrypted_private_keys', 0)} unencrypted) |")
         sections.append(f"| X.509 Certificates | {ss.get('total_certificates', 0)} ({ss.get('expired_certificates', 0)} expired) |")
         sections.append(f"| System Accounts | {ss.get('total_accounts', 0)} ({ss.get('cracked_accounts', 0)} cracked, {ss.get('empty_password_accounts', 0)} empty password) |")
-        sections.append(f"| Router / Config Credentials | {ss.get('total_router_credentials', 0)} |")
-        sections.append(f"| Generic High-Entropy Secrets | {ss.get('total_generic_secrets', 0)} |")
+        sections.append(f"| Router / Config Credentials | {router_cred_count} |")
+        sections.append(f"| Generic High-Entropy Secrets | {generic_secret_count} |")
         sections.append("")
 
+        all_accounts = secrets.get("accounts") or secrets.get("shadow_accounts") or []
         risky_accounts = [
-            a for a in (secrets.get("shadow_accounts") or [])
-            if a.get("cracked_password") or a.get("status") == "empty_password"
+            a for a in all_accounts
+            if a.get("cracked_password")
+            or (
+                a.get("status") in ("empty", "empty_password")
+                and str(a.get("severity", "critical")).lower() in ("critical", "high")
+            )
         ][:10]
         if risky_accounts:
             sections.append("### Highlighted High-Risk Accounts\n")
@@ -282,12 +291,14 @@ def generate_html_report(
     hardening_html = ""
     if hardening and isinstance(hardening.get("summary"), dict):
         hs = hardening["summary"]
+        avg_score = float(hs.get("average_score", 0.0))
+        score_scale = "5.0" if avg_score <= 5.0 else "100"
         hardening_html += "<h2>Binary Hardening Posture</h2>"
         hardening_html += (
             "<table><tbody>"
             f"<tr><td>Total ELF Binaries</td><td>{int(hs.get('total_binaries', 0))} "
             f"({int(hs.get('executable_count', 0))} executables, {int(hs.get('library_count', 0))} libraries)</td></tr>"
-            f"<tr><td>Average Hardening Score</td><td><strong>{float(hs.get('average_score', 0.0)):.1f} / 100</strong></td></tr>"
+            f"<tr><td>Average Hardening Score</td><td><strong>{avg_score:.1f} / {score_scale}</strong></td></tr>"
             f"<tr><td>NX (Non-Executable Stack)</td><td>{int(hs.get('nx_count', 0))} ({float(hs.get('nx_percentage', 0.0)):.1f}%)</td></tr>"
             f"<tr><td>Stack Canary</td><td>{int(hs.get('canary_count', 0))} ({float(hs.get('canary_percentage', 0.0)):.1f}%)</td></tr>"
             f"<tr><td>PIE / ASLR</td><td>{int(hs.get('pie_count', 0))} ({float(hs.get('pie_percentage', 0.0)):.1f}%)</td></tr>"
@@ -298,7 +309,7 @@ def generate_html_report(
         if weakest:
             rows = "".join(
                 f"<tr><td><code>{e(str(b.get('path', '')))}</code></td>"
-                f"<td>{float(b.get('score', 0.0)):.0f}</td>"
+                f"<td>{float(b.get('score', 0.0)):.1f}</td>"
                 f"<td>{'Yes' if b.get('nx') else 'No'}</td>"
                 f"<td>{'Yes' if b.get('canary') else 'No'}</td>"
                 f"<td>{e(str(b.get('pie_status', 'No PIE')))}</td>"
@@ -315,19 +326,26 @@ def generate_html_report(
     secrets_html = ""
     if secrets and isinstance(secrets.get("summary"), dict):
         ss = secrets["summary"]
+        router_cred_count = int(ss.get("router_default_credentials", ss.get("total_router_credentials", 0)))
+        generic_secret_count = int(ss.get("high_entropy_secrets", ss.get("total_generic_secrets", 0)))
         secrets_html += "<h2>Secrets &amp; Credentials Audit</h2>"
         secrets_html += (
             "<table><tbody>"
             f"<tr><td>Private Keys</td><td>{int(ss.get('total_private_keys', 0))} ({int(ss.get('unencrypted_private_keys', 0))} unencrypted)</td></tr>"
             f"<tr><td>X.509 Certificates</td><td>{int(ss.get('total_certificates', 0))} ({int(ss.get('expired_certificates', 0))} expired)</td></tr>"
             f"<tr><td>System Accounts</td><td>{int(ss.get('total_accounts', 0))} ({int(ss.get('cracked_accounts', 0))} cracked, {int(ss.get('empty_password_accounts', 0))} empty password)</td></tr>"
-            f"<tr><td>Router / Config Credentials</td><td>{int(ss.get('total_router_credentials', 0))}</td></tr>"
-            f"<tr><td>Generic High-Entropy Secrets</td><td>{int(ss.get('total_generic_secrets', 0))}</td></tr>"
+            f"<tr><td>Router / Config Credentials</td><td>{router_cred_count}</td></tr>"
+            f"<tr><td>Generic High-Entropy Secrets</td><td>{generic_secret_count}</td></tr>"
             "</tbody></table>"
         )
+        all_accounts = secrets.get("accounts") or secrets.get("shadow_accounts") or []
         risky_accounts = [
-            a for a in (secrets.get("shadow_accounts") or [])
-            if a.get("cracked_password") or a.get("status") == "empty_password"
+            a for a in all_accounts
+            if a.get("cracked_password")
+            or (
+                a.get("status") in ("empty", "empty_password")
+                and str(a.get("severity", "critical")).lower() in ("critical", "high")
+            )
         ][:10]
         if risky_accounts:
             rows = "".join(

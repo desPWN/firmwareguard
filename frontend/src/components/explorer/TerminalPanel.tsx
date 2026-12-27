@@ -12,15 +12,20 @@ interface TerminalPanelProps {
 }
 
 export default function TerminalPanel({ projectId, isOpen, onClose }: TerminalPanelProps) {
-  const containerRef = useRef<HTMLDivElement>(null)
+  const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null)
   const [terminal, setTerminal] = useState<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
+  const termRef = useRef<Terminal | null>(null)
 
   const { sendResize } = useTerminalWebSocket({ projectId, terminal, isOpen })
 
-  // Initialize xterm.js
+  const containerRefCallback = useCallback((el: HTMLDivElement | null) => {
+    setContainerEl(el)
+  }, [])
+
+  // Initialize xterm.js when panel opens and container mounts
   useEffect(() => {
-    if (!isOpen || !containerRef.current) return
+    if (!isOpen || !containerEl) return
 
     const term = new Terminal({
       cursorBlink: true,
@@ -55,45 +60,54 @@ export default function TerminalPanel({ projectId, isOpen, onClose }: TerminalPa
     const fitAddon = new FitAddon()
     term.loadAddon(fitAddon)
     fitAddonRef.current = fitAddon
+    termRef.current = term
 
-    term.open(containerRef.current)
+    term.open(containerEl)
 
-    // Fit after a small delay to ensure container has layout
-    requestAnimationFrame(() => {
-      fitAddon.fit()
+    let disposed = false
+    const rafId = requestAnimationFrame(() => {
+      if (disposed) return
+      try {
+        fitAddon.fit()
+      } catch {
+        // container may have zero dimensions
+      }
+      setTerminal(term)
     })
 
-    setTerminal(term)
-
     return () => {
-      setTerminal(null)
+      disposed = true
+      cancelAnimationFrame(rafId)
       fitAddonRef.current = null
+      termRef.current = null
+      setTerminal(null)
       term.dispose()
     }
-  }, [isOpen])
+  }, [isOpen, containerEl])
 
   // Resize observer to keep terminal fitted
   const handleResize = useCallback(() => {
     const fitAddon = fitAddonRef.current
-    if (!fitAddon || !terminal) return
+    const term = termRef.current
+    if (!fitAddon || !term) return
     try {
       fitAddon.fit()
-      sendResize(terminal.cols, terminal.rows)
+      sendResize(term.cols, term.rows)
     } catch {
       // fit() can throw if container has zero dimensions
     }
-  }, [terminal, sendResize])
+  }, [sendResize])
 
   useEffect(() => {
-    if (!containerRef.current || !isOpen) return
+    if (!containerEl || !isOpen) return
 
     const observer = new ResizeObserver(() => {
       handleResize()
     })
-    observer.observe(containerRef.current)
+    observer.observe(containerEl)
 
     return () => observer.disconnect()
-  }, [isOpen, handleResize])
+  }, [containerEl, isOpen, handleResize])
 
   if (!isOpen) return null
 
@@ -104,16 +118,18 @@ export default function TerminalPanel({ projectId, isOpen, onClose }: TerminalPa
         <TerminalSquare className="h-3.5 w-3.5 text-muted-foreground" />
         <span className="text-xs font-medium text-muted-foreground">Terminal</span>
         <button
+          type="button"
           onClick={onClose}
-          className="ml-auto rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground"
+          className="ml-auto rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-accent-foreground cursor-pointer"
           title="Close terminal"
+          aria-label="Close terminal"
         >
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
 
       {/* Terminal container */}
-      <div ref={containerRef} className="flex-1 px-1 py-1" />
+      <div ref={containerRefCallback} className="flex-1 px-1 py-1" />
     </div>
   )
 }

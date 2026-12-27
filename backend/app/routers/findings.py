@@ -1,3 +1,5 @@
+import asyncio
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -101,16 +103,29 @@ async def delete_finding(
     await svc.delete(finding_id)
 
 
+def _safe_download_stem(name: str, fallback: str = "project") -> str:
+    """Restrict Content-Disposition filename stem to safe ASCII characters."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")[:100]
+    return cleaned or fallback
+
+
 @router.post("/export")
 async def export_findings(
     project_id: uuid.UUID,
     format: str = Query("markdown", pattern="^(markdown|pdf)$"),
+    firmware_id: uuid.UUID | None = Query(None, description="Optional specific firmware ID"),
     db: AsyncSession = Depends(get_db),
 ):
     project = await _get_project_or_404(project_id, db)
 
-    # Resolve latest unpacked firmware consistently
-    firmware = await FirmwareService(db).get_by_project(project_id)
+    # Resolve requested or latest unpacked firmware consistently
+    fw_svc = FirmwareService(db)
+    if firmware_id:
+        firmware = await fw_svc.get_by_id(firmware_id)
+        if not firmware or firmware.project_id != project_id:
+            raise HTTPException(404, "Firmware not found")
+    else:
+        firmware = await fw_svc.get_by_project(project_id)
 
     # Load findings
     svc = FindingService(db)
@@ -174,10 +189,11 @@ async def export_findings(
                 "top_vulnerabilities": vuln_rows[:15],
             }
 
-    safe_name = project.name.replace(" ", "_")
+    safe_name = _safe_download_stem(project.name)
 
     if format == "pdf":
-        pdf_bytes = generate_pdf_report(
+        pdf_bytes = await asyncio.to_thread(
+            generate_pdf_report,
             project,
             firmware,
             findings,

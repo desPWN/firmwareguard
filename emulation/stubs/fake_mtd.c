@@ -346,6 +346,7 @@ static int _raw_close(int fd)
 /* Helper: compare string prefix */
 static int _str_starts_with(const char *s, const char *prefix)
 {
+    if (!s || !prefix) return 0;
     while (*prefix) {
         if (*s != *prefix) return 0;
         s++; prefix++;
@@ -357,6 +358,7 @@ static int _str_starts_with(const char *s, const char *prefix)
 static int _str_len(const char *s)
 {
     int n = 0;
+    if (!s) return 0;
     while (s[n]) n++;
     return n;
 }
@@ -365,15 +367,18 @@ static int _str_len(const char *s)
 int open(const char *pathname, int flags, ...)
 {
     int mode = 0;
-    __builtin_va_list ap;
-    __builtin_va_start(ap, flags);
-    mode = __builtin_va_arg(ap, int);
-    __builtin_va_end(ap);
+    if (flags & _O_CREAT) {
+        __builtin_va_list ap;
+        __builtin_va_start(ap, flags);
+        mode = __builtin_va_arg(ap, int);
+        __builtin_va_end(ap);
+    }
 
     int fd = _raw_open(pathname, flags, mode);
+    int saved_errno = *__errno_location();
 
-    /* Log any /proc access to /tmp/open_trace.log */
-    if (_str_starts_with(pathname, "/proc/")) {
+    /* Log any /proc access to /tmp/open_trace.log without clobbering errno */
+    if (pathname && _str_starts_with(pathname, "/proc/")) {
         int log_fd = _raw_open("/tmp/open_trace.log",
                                _O_WRONLY | _O_CREAT | _O_APPEND, 0644);
         if (log_fd >= 0) {
@@ -383,6 +388,7 @@ int open(const char *pathname, int flags, ...)
         }
     }
 
+    *__errno_location() = saved_errno;
     return fd;
 }
 
@@ -401,8 +407,8 @@ int ioctl(int fd, unsigned long request, ...)
     arg = __builtin_va_arg(ap, void *);
     __builtin_va_end(ap);
 
-    /* Wireless extension ioctls: 0x8B00 - 0x8BFF */
-    if ((request & 0xFF00) == 0x8B00)
+    /* Wireless extension ioctls: exact range 0x8B00 - 0x8BFF */
+    if (request >= 0x8B00UL && request <= 0x8BFFUL)
         return 0;
 
     /* All other ioctls: pass through to kernel */
@@ -448,13 +454,22 @@ static void _build_backing_path(const char *name, char *path)
     const char *suffix = ".bin";
     char *p = path;
 
+    if (!name || !name[0])
+        name = "default";
+
     _str_copy(p, prefix);
     p += _str_len(prefix);
 
-    /* Copy partition name (bounded) */
+    /* Copy partition name (bounded and sanitized against '/' or '..') */
     int i = 0;
     while (name[i] && i < 64) {
-        *p++ = name[i++];
+        char c = name[i++];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            *p++ = c;
+        } else {
+            *p++ = '_';
+        }
     }
     *p = '\0';
 
@@ -610,6 +625,7 @@ int flash_write(const char *name, const void *data, int offset_hi,
 {
     char path[256];
     int fd;
+    ssize_t written;
 
     (void)offset_hi;
 
@@ -617,26 +633,39 @@ int flash_write(const char *name, const void *data, int offset_hi,
         return 0;
 
     _build_backing_path(name, path);
-    fd = open(path, _O_WRONLY | _O_CREAT | _O_TRUNC, 0644);
+    /* Open WITHOUT _O_TRUNC so multi-offset writes preserve earlier data */
+    fd = open(path, _O_RDWR | _O_CREAT, 0644);
     if (fd < 0)
         return -1;
 
-    if (offset_lo > 0)
-        lseek(fd, (off_t)offset_lo, _SEEK_SET);
+    if (offset_lo > 0) {
+        if (lseek(fd, (off_t)offset_lo, _SEEK_SET) < 0) {
+            close(fd);
+            return -1;
+        }
+    }
 
-    write(fd, data, (unsigned long)len);
+    written = write(fd, data, (unsigned long)len);
     close(fd);
-    return 0;
+    return (written < 0) ? -1 : 0;
 }
 
 /*
  * erase_mtd(const char *name) → int
  * Original calls mtd_open(name, O_RDWR) then loops ioctl(MEMERASE).
+ * Truncates the backing file so subsequent flash_read returns 0xFF (erased).
  * Returns 1 for success, 0 for failure (note: NOT 0/-1).
  */
 int erase_mtd(const char *name)
 {
-    (void)name;
+    char path[256];
+    int fd;
+
+    _build_backing_path(name, path);
+    fd = open(path, _O_WRONLY | _O_CREAT | _O_TRUNC, 0644);
+    if (fd < 0)
+        return 0;
+    close(fd);
     return 1;  /* success */
 }
 

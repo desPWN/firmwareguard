@@ -1,12 +1,17 @@
 """Project export and import endpoints."""
 
+import os
+import re
+import tempfile
 import uuid
 
+import aiofiles
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from starlette.background import BackgroundTask
 
 from app.config import get_settings
 from app.database import get_db
@@ -19,6 +24,18 @@ router = APIRouter(
     prefix="/api/v1/projects",
     tags=["export-import"],
 )
+
+
+def _safe_download_stem(name: str, fallback: str = "project") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (name or "").strip()).strip("._")[:100]
+    return cleaned or fallback
+
+
+def _cleanup_file(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 async def _get_project_or_404(project_id: uuid.UUID, db: AsyncSession) -> Project:
@@ -34,24 +51,26 @@ async def export_project(
     project_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ):
-    """Export a project as a .firmwareguard archive."""
+    """Export a project as a .firmwareguard archive streamed from a temp file."""
     project = await _get_project_or_404(project_id, db)
     svc = ExportService(db)
 
     try:
-        buf = await svc.export_project(project_id)
+        tmp_path = await svc.export_project_to_file(project_id)
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    safe_name = project.name.replace(" ", "_").replace("/", "_")
+    safe_name = _safe_download_stem(project.name)
     filename = f"{safe_name}.firmwareguard"
 
-    return StreamingResponse(
-        buf,
+    return FileResponse(
+        path=tmp_path,
         media_type="application/zip",
+        filename=filename,
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
         },
+        background=BackgroundTask(_cleanup_file, tmp_path),
     )
 
 
@@ -60,7 +79,7 @@ async def import_project(
     file: UploadFile,
     db: AsyncSession = Depends(get_db),
 ):
-    """Import a .firmwareguard archive as a new project."""
+    """Import a .firmwareguard archive as a new project (disk-spooled to avoid RAM OOM)."""
     if not file.filename or not (
         file.filename.endswith(".firmwareguard")
         or file.filename.endswith(".zip")
@@ -72,32 +91,36 @@ async def import_project(
 
     settings = get_settings()
     max_bytes = settings.max_upload_size_mb * 1024 * 1024
-    chunks: list[bytes] = []
-    total_bytes = 0
-    while chunk := await file.read(65536):
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
-            raise HTTPException(
-                413,
-                f"Archive exceeds maximum upload size of {settings.max_upload_size_mb} MB",
-            )
-        chunks.append(chunk)
+    fd, tmp_path = tempfile.mkstemp(prefix="fg_import_", suffix=".firmwareguard")
+    os.close(fd)
 
-    contents = b"".join(chunks)
-    if not contents:
-        raise HTTPException(400, "Empty file")
-
-    svc = ImportService(db)
     try:
-        project = await svc.import_project(contents)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+        total_bytes = 0
+        async with aiofiles.open(tmp_path, "wb") as out_file:
+            while chunk := await file.read(65536):
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise HTTPException(
+                        413,
+                        f"Archive exceeds maximum upload size of {settings.max_upload_size_mb} MB",
+                    )
+                await out_file.write(chunk)
 
-    # Flush to ensure all records are written, then reload with firmware relationship
-    await db.flush()
-    result = await db.execute(
-        select(Project)
-        .where(Project.id == project.id)
-        .options(selectinload(Project.firmware))
-    )
-    return result.scalar_one()
+        if total_bytes == 0:
+            raise HTTPException(400, "Empty file")
+
+        svc = ImportService(db)
+        try:
+            project = await svc.import_project(tmp_path)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+        await db.flush()
+        result = await db.execute(
+            select(Project)
+            .where(Project.id == project.id)
+            .options(selectinload(Project.firmware))
+        )
+        return result.scalar_one()
+    finally:
+        _cleanup_file(tmp_path)

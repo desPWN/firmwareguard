@@ -2,6 +2,7 @@ import asyncio
 import fcntl
 import logging
 import os
+import pty
 import signal
 import struct
 import termios
@@ -24,12 +25,22 @@ router = APIRouter(
 )
 
 
+def _clamp_terminal_dim(value: object, default: int, min_val: int = 1, max_val: int = 500) -> int:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(min_val, min(max_val, parsed))
+
+
 @router.websocket("/ws")
 async def websocket_terminal(
     websocket: WebSocket,
     project_id: uuid.UUID,
 ):
-    if not is_authenticated(websocket.cookies, websocket.headers, websocket.query_params):
+    if not is_authenticated(
+        websocket.cookies, websocket.headers, websocket.query_params, allow_query_token=True
+    ):
         await websocket.close(code=4401)
         return
 
@@ -75,60 +86,92 @@ async def websocket_terminal(
         await websocket.close(code=4004)
         return
 
-    # Spawn PTY
-    master_fd, slave_fd = os.openpty()
-    child_pid = os.fork()
+    real_root = os.path.realpath(extracted_path)
+    env = {
+        "TERM": "xterm-256color",
+        "HOME": real_root,
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PS1": r"firmwareguard:\w\$ ",
+        "LANG": "C.UTF-8",
+    }
 
-    if child_pid == 0:
-        # Child process
+    # Spawn bash attached to a dedicated PTY without calling raw os.fork() in a multithreaded process
+    master_fd, slave_fd = pty.openpty()
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/bash",
+            "--norc",
+            "--noprofile",
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            cwd=real_root,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception as exc:
+        os.close(slave_fd)
         os.close(master_fd)
-        os.setsid()
-        fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-        os.dup2(slave_fd, 0)
-        os.dup2(slave_fd, 1)
-        os.dup2(slave_fd, 2)
-        if slave_fd > 2:
-            os.close(slave_fd)
+        logger.exception("Failed to spawn host terminal for project %s", project_id)
+        await websocket.send_json({"type": "error", "data": f"Failed to start terminal: {exc}"})
+        await websocket.close(code=4500)
+        return
+    finally:
+        if proc is not None:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
 
-        real_root = os.path.realpath(extracted_path)
+    # Configure master PTY as non-blocking and drive reads via the event loop (no threadpool FD race)
+    os.set_blocking(master_fd, False)
+    loop = asyncio.get_running_loop()
+    output_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=256)
+    reader_registered = False
 
-        env = {
-            "TERM": "xterm-256color",
-            "HOME": real_root,
-            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "PS1": r"firmwareguard:\w\$ ",
-            "LANG": "C.UTF-8",
-        }
+    def _on_pty_readable() -> None:
+        try:
+            data = os.read(master_fd, 4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            data = b""
 
-        os.chdir(real_root)
-        os.execve("/bin/bash", ["/bin/bash", "--norc", "--noprofile"], env)
-        # execve doesn't return
+        if not data:
+            if reader_registered:
+                try:
+                    loop.remove_reader(master_fd)
+                except Exception:
+                    pass
+            try:
+                output_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
+            return
 
-    # Parent process
-    os.close(slave_fd)
+        try:
+            output_queue.put_nowait(data)
+        except asyncio.QueueFull:
+            pass
 
-    loop = asyncio.get_event_loop()
+    loop.add_reader(master_fd, _on_pty_readable)
+    reader_registered = True
 
-    # Send welcome banner
     banner = f"\r\n  Firmware root: {extracted_path}\r\n\r\n"
     await websocket.send_json({"type": "output", "data": banner})
 
-    reader_task = None
-    writer_task = None
-
     async def read_pty():
-        """Read from PTY master and send to WebSocket."""
+        """Forward queued PTY output chunks to WebSocket."""
         try:
             while True:
-                data = await loop.run_in_executor(None, os.read, master_fd, 4096)
-                if not data:
+                data = await output_queue.get()
+                if data is None:
                     break
                 await websocket.send_json(
                     {"type": "output", "data": data.decode("utf-8", errors="replace")}
                 )
-        except OSError:
-            # PTY closed
-            pass
         except Exception:
             logger.debug("PTY reader stopped")
 
@@ -137,16 +180,25 @@ async def websocket_terminal(
         try:
             while True:
                 msg = await websocket.receive_json()
+                if not isinstance(msg, dict):
+                    continue
                 msg_type = msg.get("type")
 
                 if msg_type == "input":
                     input_data = msg.get("data", "")
-                    if input_data:
-                        os.write(master_fd, input_data.encode("utf-8"))
+                    if isinstance(input_data, str) and input_data:
+                        payload = input_data.encode("utf-8")
+                        view = memoryview(payload)
+                        while view:
+                            try:
+                                written = os.write(master_fd, view)
+                                view = view[written:]
+                            except BlockingIOError:
+                                await asyncio.sleep(0.01)
 
                 elif msg_type == "resize":
-                    cols = msg.get("cols", 80)
-                    rows = msg.get("rows", 24)
+                    cols = _clamp_terminal_dim(msg.get("cols"), 80)
+                    rows = _clamp_terminal_dim(msg.get("rows"), 24)
                     winsize = struct.pack("HHHH", rows, cols, 0, 0)
                     fcntl.ioctl(master_fd, termios.TIOCSWINSZ, winsize)
         except WebSocketDisconnect:
@@ -157,38 +209,51 @@ async def websocket_terminal(
     try:
         reader_task = asyncio.create_task(read_pty())
         writer_task = asyncio.create_task(write_pty())
-        # Wait for either task to finish (usually writer finishes on disconnect)
-        done, pending = await asyncio.wait(
+        _done, pending = await asyncio.wait(
             [reader_task, writer_task], return_when=asyncio.FIRST_COMPLETED
         )
         for task in pending:
             task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
     finally:
-        # Cleanup: kill child process and close FDs
-        try:
-            os.kill(child_pid, signal.SIGTERM)
-        except OSError:
-            pass
+        if reader_registered:
+            try:
+                loop.remove_reader(master_fd)
+            except Exception:
+                pass
+
+        # Terminate entire session process group and reap cleanly to avoid zombies/orphans
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
 
         try:
             os.close(master_fd)
         except OSError:
-            pass
-
-        # Reap child
-        try:
-            os.waitpid(child_pid, os.WNOHANG)
-        except ChildProcessError:
-            pass
-
-        # Ensure kill if still running
-        try:
-            os.kill(child_pid, signal.SIGKILL)
-        except OSError:
-            pass
-        try:
-            os.waitpid(child_pid, os.WNOHANG)
-        except ChildProcessError:
             pass
 
         logger.info("Terminal session ended: project=%s", project_id)

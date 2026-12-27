@@ -179,6 +179,8 @@ interface ContextMenuState {
   kind: 'node' | 'edge'
   nodeId?: string
   nodeLabel?: string
+  isCluster?: boolean
+  clusterDir?: string
   edgeId?: string
   edgeSource?: string
   edgeTarget?: string
@@ -349,16 +351,22 @@ function ComponentMapInner({ graph }: ComponentMapInnerProps) {
     (event: React.MouseEvent, node: Node) => {
       event.preventDefault()
       const data = node.data as unknown as ComponentNodeData
+      const isCluster = Boolean(data.metadata?.isCluster)
+      const clusterInfo = isCluster ? clusters.get(node.id) : undefined
+      const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 220))
+      const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 100))
       setContextMenu({
-        x: event.clientX,
-        y: event.clientY,
+        x,
+        y,
         kind: 'node',
         nodeId: node.id,
         nodeLabel: data.label,
+        isCluster,
+        clusterDir: clusterInfo?.dir,
       })
       setSelectedEdge(null)
     },
-    [],
+    [clusters],
   )
 
   // Right-click context menu on edges
@@ -367,9 +375,11 @@ function ComponentMapInner({ graph }: ComponentMapInnerProps) {
       event.preventDefault()
       const info = edgeDetailsMap.get(edge.id)
       if (info) {
+        const x = Math.min(event.clientX, Math.max(8, window.innerWidth - 260))
+        const y = Math.min(event.clientY, Math.max(8, window.innerHeight - 60))
         setContextMenu({
-          x: event.clientX,
-          y: event.clientY,
+          x,
+          y,
           kind: 'edge',
           edgeId: edge.id,
           edgeSource: info.source,
@@ -384,10 +394,22 @@ function ComponentMapInner({ graph }: ComponentMapInnerProps) {
 
   // Context menu actions
   const handleOpenInExplorer = useCallback(() => {
-    if (!contextMenu || contextMenu.kind !== 'node' || !contextMenu.nodeId || !projectId) return
+    if (!contextMenu || contextMenu.kind !== 'node' || !contextMenu.nodeId || contextMenu.isCluster || !projectId) return
     navigate(`/projects/${projectId}/explore?path=${encodeURIComponent(contextMenu.nodeId)}`)
     setContextMenu(null)
   }, [contextMenu, projectId, navigate])
+
+  const handleToggleClusterFromMenu = useCallback(() => {
+    if (!contextMenu?.clusterDir) return
+    const dir = contextMenu.clusterDir
+    setExpandedClusters((prev) => {
+      const next = new Set(prev)
+      if (next.has(dir)) next.delete(dir)
+      else next.add(dir)
+      return next
+    })
+    setContextMenu(null)
+  }, [contextMenu])
 
   const handleToggleType = useCallback((type: ComponentNodeType) => {
     setVisibleTypes((prev) => {
@@ -491,16 +513,27 @@ function ComponentMapInner({ graph }: ComponentMapInnerProps) {
           {contextMenu.kind === 'node' && (
             <>
               <div className="truncate px-3 py-1 text-xs text-muted-foreground">
-                {contextMenu.nodeId}
+                {contextMenu.isCluster ? contextMenu.clusterDir : contextMenu.nodeId}
               </div>
               <div className="mx-1 my-0.5 border-t border-border" />
-              <button
-                onClick={handleOpenInExplorer}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-accent hover:text-accent-foreground"
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-                Open in File Explorer
-              </button>
+              {contextMenu.isCluster ? (
+                <button
+                  type="button"
+                  onClick={handleToggleClusterFromMenu}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                >
+                  Expand cluster
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleOpenInExplorer}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-accent hover:text-accent-foreground cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open in File Explorer
+                </button>
+              )}
             </>
           )}
           {contextMenu.kind === 'edge' && (

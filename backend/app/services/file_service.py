@@ -1,15 +1,19 @@
 import base64
 import fnmatch
 import hashlib
+import mimetypes
 import os
 import re
 import stat
 from dataclasses import dataclass
 
-import magic
+try:
+    import magic
+except ImportError:
+    magic = None  # type: ignore[assignment]
 from elftools.elf.elffile import ELFFile
 
-from app.utils.sandbox import safe_walk, validate_path
+from app.utils.sandbox import is_within_root, safe_walk, validate_path
 
 MAX_ENTRIES = 200
 MAX_READ_SIZE = 50 * 1024  # 50KB
@@ -343,6 +347,7 @@ class FileService:
         items = sorted(os.listdir(full_path))
         truncated = len(items) > MAX_ENTRIES
 
+        sandbox_root = self.extraction_dir or self.extracted_root
         for name in items[:MAX_ENTRIES]:
             entry_path = os.path.join(full_path, name)
             try:
@@ -356,8 +361,8 @@ class FileService:
                         symlink_target = os.readlink(entry_path)
                     except OSError:
                         pass
-                    # Broken symlink: target does not exist
-                    if not os.path.exists(entry_path):
+                    # Only check existence if symlink target stays inside firmware sandbox
+                    if not is_within_root(sandbox_root, entry_path) or not os.path.exists(entry_path):
                         is_broken = True
                 entries.append(
                     FileEntry(
@@ -386,6 +391,11 @@ class FileService:
         format: "auto" (default) — hex dump for binary, utf-8 for text
                 "base64" — raw bytes as base64 string
         """
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        if length is not None and length < 1:
+            raise ValueError("length must be >= 1")
+
         full_path = self._validate(path)
 
         if not os.path.isfile(full_path):
@@ -396,7 +406,7 @@ class FileService:
         except PermissionError:
             raise PermissionError(f"Permission denied: {path}")
 
-        read_length = min(length or MAX_READ_SIZE, MAX_READ_SIZE)
+        read_length = MAX_READ_SIZE if length is None else min(length, MAX_READ_SIZE)
 
         try:
             with open(full_path, "rb") as f:
@@ -445,11 +455,14 @@ class FileService:
 
         # MIME type detection
         try:
-            mime_type = magic.from_file(full_path, mime=True)
+            if magic is not None:
+                mime_type = magic.from_file(full_path, mime=True)
+            else:
+                mime_type = mimetypes.guess_type(full_path)[0] or "application/octet-stream"
         except PermissionError:
             raise PermissionError(f"Permission denied: {path}")
         except Exception:
-            mime_type = "application/octet-stream"
+            mime_type = mimetypes.guess_type(full_path)[0] or "application/octet-stream"
 
         # SHA256 for regular files
         sha256 = None
@@ -493,34 +506,55 @@ class FileService:
 
     def search_files(self, pattern: str, path: str = "/") -> tuple[list[str], bool]:
         """Search for files matching a glob pattern. Returns (matches, truncated)."""
-        full_path = self._resolve(path)
-
-        # Determine the prefix to use for relative paths
+        # Build list of (walk_dir, base_real_root, virtual_prefix) tuples so virtual
+        # top-level searches never emit broken '/rootfs/../...' relative paths.
+        search_targets: list[tuple[str, str, str]] = []
         if self.extraction_dir:
             clean = path.strip("/")
-            if clean == "" or clean == self.ROOTFS_VNAME or clean.startswith(self.ROOTFS_VNAME + "/"):
-                real_root = os.path.realpath(self.extracted_root)
-                prefix = f"/{self.ROOTFS_VNAME}"
+            if clean == "":
+                search_targets.append(
+                    (self.extracted_root, os.path.realpath(self.extracted_root), f"/{self.ROOTFS_VNAME}")
+                )
+                for vname, vpath in sorted(self._build_virtual_map().items()):
+                    search_targets.append((vpath, os.path.realpath(vpath), f"/{vname}"))
+            elif clean == self.ROOTFS_VNAME or clean.startswith(self.ROOTFS_VNAME + "/"):
+                full_path = self._resolve(path)
+                search_targets.append(
+                    (full_path, os.path.realpath(self.extracted_root), f"/{self.ROOTFS_VNAME}")
+                )
             else:
-                real_root = os.path.realpath(self.extraction_dir)
-                prefix = ""
+                full_path = self._resolve(path)
+                top_name = clean.split("/", 1)[0]
+                vmap = self._build_virtual_map()
+                if top_name in vmap:
+                    search_targets.append((full_path, os.path.realpath(vmap[top_name]), f"/{top_name}"))
+                else:
+                    search_targets.append((full_path, os.path.realpath(self.extraction_dir), ""))
         else:
-            real_root = os.path.realpath(self.extracted_root)
-            prefix = ""
+            full_path = self._resolve(path)
+            search_targets.append((full_path, os.path.realpath(self.extracted_root), ""))
 
-        matches = []
+        matches: list[str] = []
+        seen: set[str] = set()
         truncated = False
 
-        for root, dirs, files in safe_walk(full_path):
-            for name in files + dirs:
-                if fnmatch.fnmatch(name, pattern):
-                    abs_path = os.path.join(root, name)
-                    # Return path relative to the appropriate root
-                    rel_path = prefix + "/" + os.path.relpath(abs_path, real_root)
-                    matches.append(rel_path)
-                    if len(matches) >= MAX_SEARCH_RESULTS:
-                        truncated = True
-                        break
+        for walk_root, real_root, prefix in search_targets:
+            for root, dirs, files in safe_walk(walk_root):
+                for name in files + dirs:
+                    if fnmatch.fnmatch(name, pattern):
+                        abs_path = os.path.join(root, name)
+                        rel = os.path.relpath(abs_path, real_root).replace("\\", "/")
+                        if rel.startswith(".."):
+                            continue
+                        rel_path = f"{prefix}/{rel}" if prefix else f"/{rel}"
+                        if rel_path not in seen:
+                            seen.add(rel_path)
+                            matches.append(rel_path)
+                        if len(matches) >= MAX_SEARCH_RESULTS:
+                            truncated = True
+                            break
+                if truncated:
+                    break
             if truncated:
                 break
 

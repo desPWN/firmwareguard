@@ -25,6 +25,25 @@ CANARY_SYMBOLS = {
     "__intel_security_cookie",
 }
 
+FORTIFY_SYMBOL_BYTES = (
+    b"__sprintf_chk\x00",
+    b"__snprintf_chk\x00",
+    b"__vsprintf_chk\x00",
+    b"__vsnprintf_chk\x00",
+    b"__printf_chk\x00",
+    b"__fprintf_chk\x00",
+    b"__memcpy_chk\x00",
+    b"__memmove_chk\x00",
+    b"__memset_chk\x00",
+    b"__strcpy_chk\x00",
+    b"__strncpy_chk\x00",
+    b"__strcat_chk\x00",
+    b"__strncat_chk\x00",
+    b"__read_chk\x00",
+    b"__fgets_chk\x00",
+    b"__gets_chk\x00",
+)
+
 ARCH_MAP: dict[str | int, str] = {
     "EM_X86_64": "x86_64",
     "EM_386": "i386",
@@ -212,13 +231,8 @@ def _pure_python_checksec(file_path: str, data: bytes) -> dict[str, Any]:
 
     canary = len(found_symbols.intersection(CANARY_SYMBOLS)) > 0
 
-    # Fortify check
-    fortify = (
-        b"_chk\x00" in data
-        or b"__sprintf_chk" in data
-        or b"__snprintf_chk" in data
-        or b"__memcpy_chk" in data
-    )
+    # Fortify check (exact GNU *_chk symbol names to avoid false positives on unrelated *_chk strings)
+    fortify = any(sym in data for sym in FORTIFY_SYMBOL_BYTES)
 
     # Stripped check: presence of SHT_SYMTAB (type 2)
     stripped = True
@@ -411,13 +425,7 @@ def check_binary_protections(binary_path: str) -> dict[str, Any]:
                         canary = True
                         break
             if not fortify:
-                if (
-                    b"_chk\x00" in data
-                    or b"__sprintf_chk" in data
-                    or b"__snprintf_chk" in data
-                    or b"__memcpy_chk" in data
-                ):
-                    fortify = True
+                fortify = any(sym in data for sym in FORTIFY_SYMBOL_BYTES)
 
             # 5. Stripped
             try:

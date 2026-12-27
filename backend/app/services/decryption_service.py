@@ -5,11 +5,14 @@ from __future__ import annotations
 import math
 import os
 import struct
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 
 from cryptography.hazmat.primitives import padding as sym_padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+_STREAM_CHUNK_SIZE = 1024 * 1024  # 1 MiB (multiple of 16 bytes for AES blocks)
 
 # Publicly documented vendor static keys / masks
 _DLINK_SHRS_KEY = bytes.fromhex("c05fbf1936c99429ce2a0781f08d6ad8")
@@ -229,47 +232,85 @@ def analyze_encryption(file_path: str, max_blocks: int = 64) -> EncryptionAnalys
     )
 
 
-def _xor_bytes(data: bytes, key: bytes) -> bytes:
+def _xor_bytes(data: bytes, key: bytes, offset: int = 0) -> bytes:
+    """Fast chunk-safe XOR using big-integer XOR rather than a Python per-byte generator."""
+    if not data:
+        return b""
     key_len = len(key)
-    return bytes(b ^ key[i % key_len] for i, b in enumerate(data))
+    start = offset % key_len
+    rotated = key[start:] + key[:start]
+    reps = (len(data) // key_len) + 1
+    mask = (rotated * reps)[: len(data)]
+    return (
+        int.from_bytes(data, "little") ^ int.from_bytes(mask, "little")
+    ).to_bytes(len(data), "little")
 
 
-def _decrypt_dlink_shrs(raw: bytes) -> bytes:
-    if len(raw) <= _DLINK_SHRS_HEADER_SIZE or raw[:4] != b"SHRS":
-        raise ValueError("Invalid D-Link SHRS header")
-    payload_len = struct.unpack(">I", raw[8:12])[0]
-    iv = raw[12:28]
-    ciphertext = raw[_DLINK_SHRS_HEADER_SIZE:]
-    if payload_len and payload_len <= len(ciphertext):
-        ciphertext = ciphertext[:payload_len]
-    # AES-CBC requires 16-byte multiple; trim trailing checksum bytes if present
-    rem = len(ciphertext) % 16
-    if rem:
-        ciphertext = ciphertext[:-rem]
-    if not ciphertext:
-        raise ValueError("D-Link SHRS payload is empty")
-    decryptor = Cipher(algorithms.AES(_DLINK_SHRS_KEY), modes.CBC(iv)).decryptor()
-    plaintext = decryptor.update(ciphertext) + decryptor.finalize()
-    return plaintext
+def _stream_aes_decrypt(
+    src_file,
+    dst_file,
+    *,
+    key_bytes: bytes,
+    mode,
+    total_bytes: int,
+    block_aligned: bool,
+    unpad: bool = False,
+) -> int:
+    """Stream AES decryption in bounded 1 MiB chunks without loading entire image in RAM."""
+    if block_aligned:
+        total_bytes -= total_bytes % 16
+        if total_bytes <= 0:
+            raise ValueError("Payload after offset is shorter than one 16-byte AES block")
 
+    decryptor = Cipher(algorithms.AES(key_bytes), mode).decryptor()
+    written = 0
+    remaining = total_bytes
+    trailing_buf = b""
 
-def _decrypt_hikvision_dav(raw: bytes) -> bytes:
-    if len(raw) < 4 or raw[:4] != b"SWKH":
-        raise ValueError("Invalid Hikvision digicap.dav header")
-    return _xor_bytes(raw, _HIKVISION_DAV_XOR_KEY)
+    while remaining > 0:
+        to_read = min(_STREAM_CHUNK_SIZE, remaining)
+        chunk = src_file.read(to_read)
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        plain = decryptor.update(chunk)
+        if unpad and block_aligned:
+            # Hold back the last 16 bytes so PKCS#7 unpadding can run cleanly on the final block
+            combined = trailing_buf + plain
+            if len(combined) > 16:
+                out_part = combined[:-16]
+                trailing_buf = combined[-16:]
+                dst_file.write(out_part)
+                written += len(out_part)
+            else:
+                trailing_buf = combined
+        else:
+            if plain:
+                dst_file.write(plain)
+                written += len(plain)
 
+    tail = decryptor.finalize()
+    if unpad and block_aligned:
+        final_block = trailing_buf + tail
+        if final_block:
+            try:
+                unpadder = sym_padding.PKCS7(128).unpadder()
+                unpadded = unpadder.update(final_block) + unpadder.finalize()
+                dst_file.write(unpadded)
+                written += len(unpadded)
+            except ValueError:
+                # Firmware payloads often omit PKCS#7 padding; keep raw plaintext if invalid
+                dst_file.write(final_block)
+                written += len(final_block)
+    elif tail:
+        dst_file.write(tail)
+        written += len(tail)
 
-def _unwrap_netgear_chk(raw: bytes) -> bytes:
-    if len(raw) < 8 or raw[:4] != b"*#$^":
-        raise ValueError("Invalid Netgear CHK header")
-    hdr_len = struct.unpack(">I", raw[4:8])[0]
-    if hdr_len < 32 or hdr_len >= len(raw):
-        raise ValueError(f"Invalid Netgear CHK header length: {hdr_len}")
-    return raw[hdr_len:]
+    return written
 
 
 def auto_decrypt_if_known(input_path: str, output_dir: str) -> DecryptResult | None:
-    """Detect and decrypt known vendor firmware formats automatically.
+    """Detect and decrypt known vendor firmware formats automatically using streaming I/O.
 
     Returns DecryptResult if a known format was detected and decrypted, or None otherwise.
     """
@@ -281,22 +322,57 @@ def auto_decrypt_if_known(input_path: str, output_dir: str) -> DecryptResult | N
     if fmt not in AUTO_DECRYPTABLE_FORMATS:
         return None
 
-    with open(input_path, "rb") as f:
-        raw = f.read()
-
-    if fmt == "dlink_shrs":
-        decrypted = _decrypt_dlink_shrs(raw)
-    elif fmt == "hikvision_dav":
-        decrypted = _decrypt_hikvision_dav(raw)
-    elif fmt == "netgear_chk":
-        decrypted = _unwrap_netgear_chk(raw)
-    else:
-        return None
-
     os.makedirs(output_dir, exist_ok=True)
-    out_path = os.path.join(output_dir, "decrypted_auto.bin")
-    with open(out_path, "wb") as f:
-        f.write(decrypted)
+    out_path = os.path.join(output_dir, f"decrypted_auto_{uuid.uuid4().hex[:8]}.bin")
+    output_size = 0
+
+    try:
+        with open(input_path, "rb") as src, open(out_path, "wb") as dst:
+            if fmt == "dlink_shrs":
+                if file_size <= _DLINK_SHRS_HEADER_SIZE or header[:4] != b"SHRS":
+                    raise ValueError("Invalid D-Link SHRS header")
+                payload_len = struct.unpack(">I", header[8:12])[0]
+                iv = header[12:28]
+                avail = file_size - _DLINK_SHRS_HEADER_SIZE
+                cipher_len = payload_len if (payload_len and payload_len <= avail) else avail
+                src.seek(_DLINK_SHRS_HEADER_SIZE)
+                output_size = _stream_aes_decrypt(
+                    src,
+                    dst,
+                    key_bytes=_DLINK_SHRS_KEY,
+                    mode=modes.CBC(iv),
+                    total_bytes=cipher_len,
+                    block_aligned=True,
+                    unpad=False,
+                )
+            elif fmt == "hikvision_dav":
+                if file_size < 4 or header[:4] != b"SWKH":
+                    raise ValueError("Invalid Hikvision digicap.dav header")
+                pos = 0
+                while chunk := src.read(_STREAM_CHUNK_SIZE):
+                    plain = _xor_bytes(chunk, _HIKVISION_DAV_XOR_KEY, offset=pos)
+                    dst.write(plain)
+                    pos += len(chunk)
+                    output_size += len(plain)
+            elif fmt == "netgear_chk":
+                if file_size < 8 or header[:4] != b"*#$^":
+                    raise ValueError("Invalid Netgear CHK header")
+                hdr_len = struct.unpack(">I", header[4:8])[0]
+                if hdr_len < 32 or hdr_len >= file_size:
+                    raise ValueError(f"Invalid Netgear CHK header length: {hdr_len}")
+                src.seek(hdr_len)
+                while chunk := src.read(_STREAM_CHUNK_SIZE):
+                    dst.write(chunk)
+                    output_size += len(chunk)
+            else:
+                return None
+    except Exception:
+        if os.path.exists(out_path):
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+        raise
 
     post_analysis = analyze_encryption(out_path)
     label = _VENDOR_FORMAT_LABELS.get(fmt, fmt)
@@ -304,10 +380,10 @@ def auto_decrypt_if_known(input_path: str, output_dir: str) -> DecryptResult | N
         success=True,
         method=fmt,
         output_path=out_path,
-        output_size=len(decrypted),
+        output_size=output_size,
         post_entropy=post_analysis.overall_entropy,
         known_signatures=post_analysis.known_signatures,
-        message=f"Auto-decrypted {label} ({len(decrypted):,} bytes).",
+        message=f"Auto-decrypted {label} ({output_size:,} bytes).",
     )
 
 
@@ -343,7 +419,7 @@ def decrypt_custom(
     offset: int = 0,
     unpad: bool = False,
 ) -> DecryptResult:
-    """Decrypt or unwrap a firmware image with analyst-supplied cipher parameters."""
+    """Decrypt or unwrap a firmware image with analyst-supplied cipher parameters via streaming I/O."""
     if not os.path.isfile(input_path):
         raise FileNotFoundError(f"Firmware file not found: {input_path}")
 
@@ -351,19 +427,19 @@ def decrypt_custom(
     if offset < 0 or offset >= file_size:
         raise ValueError(f"Header offset {offset} is out of range for file of size {file_size} bytes")
 
-    with open(input_path, "rb") as f:
-        f.seek(offset)
-        payload = f.read()
-
+    payload_size = file_size - offset
     alg = algorithm.lower().strip()
 
+    key_bytes = b""
+    mode = None
+    block_aligned = False
+
     if alg == "strip-header":
-        decrypted = payload
+        pass
     elif alg == "xor":
         key_bytes = _parse_key_bytes(key, key_format)
         if not key_bytes:
             raise ValueError("XOR key cannot be empty")
-        decrypted = _xor_bytes(payload, key_bytes)
     elif alg in ("aes-128-cbc", "aes-256-cbc", "aes-128-ctr", "aes-256-ctr", "aes-128-ecb", "aes-256-ecb"):
         expected_key_len = 16 if "128" in alg else 32
         key_bytes = _parse_key_bytes(key, key_format)
@@ -375,51 +451,68 @@ def decrypt_custom(
         if alg.endswith("-cbc") or alg.endswith("-ctr"):
             iv_bytes = _parse_hex_bytes(iv, "IV/nonce")
             if len(iv_bytes) != 16:
-                raise ValueError(f"{alg.upper()} requires a 16-byte (32 hex chars) IV/nonce (got {len(iv_bytes)} bytes)")
+                raise ValueError(
+                    f"{alg.upper()} requires a 16-byte (32 hex chars) IV/nonce (got {len(iv_bytes)} bytes)"
+                )
             mode = modes.CBC(iv_bytes) if alg.endswith("-cbc") else modes.CTR(iv_bytes)
         else:
             mode = modes.ECB()
 
-        if alg.endswith("-cbc") or alg.endswith("-ecb"):
-            rem = len(payload) % 16
-            if rem:
-                payload = payload[:-rem]
-            if not payload:
-                raise ValueError("Payload after offset is shorter than one 16-byte AES block")
-
-        decryptor = Cipher(algorithms.AES(key_bytes), mode).decryptor()
-        decrypted = decryptor.update(payload) + decryptor.finalize()
-
-        if unpad and (alg.endswith("-cbc") or alg.endswith("-ecb")):
-            try:
-                unpadder = sym_padding.PKCS7(128).unpadder()
-                decrypted = unpadder.update(decrypted) + unpadder.finalize()
-            except ValueError:
-                # Firmware payloads often omit PKCS#7 padding; keep raw plaintext if invalid
-                pass
+        block_aligned = alg.endswith("-cbc") or alg.endswith("-ecb")
     else:
         raise ValueError(f"Unsupported algorithm: {algorithm}")
 
     os.makedirs(output_dir, exist_ok=True)
-    out_path = os.path.join(output_dir, "decrypted_custom.bin")
-    with open(out_path, "wb") as f:
-        f.write(decrypted)
+    out_path = os.path.join(output_dir, f"decrypted_custom_{uuid.uuid4().hex[:8]}.bin")
+    output_size = 0
+
+    try:
+        with open(input_path, "rb") as src, open(out_path, "wb") as dst:
+            src.seek(offset)
+            if alg == "strip-header":
+                while chunk := src.read(_STREAM_CHUNK_SIZE):
+                    dst.write(chunk)
+                    output_size += len(chunk)
+            elif alg == "xor":
+                pos = 0
+                while chunk := src.read(_STREAM_CHUNK_SIZE):
+                    plain = _xor_bytes(chunk, key_bytes, offset=pos)
+                    dst.write(plain)
+                    pos += len(chunk)
+                    output_size += len(plain)
+            else:
+                output_size = _stream_aes_decrypt(
+                    src,
+                    dst,
+                    key_bytes=key_bytes,
+                    mode=mode,
+                    total_bytes=payload_size,
+                    block_aligned=block_aligned,
+                    unpad=unpad,
+                )
+    except Exception:
+        if os.path.exists(out_path):
+            try:
+                os.unlink(out_path)
+            except OSError:
+                pass
+        raise
 
     post_analysis = analyze_encryption(out_path)
     if post_analysis.known_signatures:
         msg = (
-            f"Decrypted with {alg.upper()} ({len(decrypted):,} bytes). "
+            f"Decrypted with {alg.upper()} ({output_size:,} bytes). "
             f"Detected signatures: {', '.join(post_analysis.known_signatures[:4])}."
         )
     elif post_analysis.overall_entropy >= 7.85:
         msg = (
-            f"Decrypted {len(decrypted):,} bytes with {alg.upper()}, but entropy remains very high "
+            f"Decrypted {output_size:,} bytes with {alg.upper()}, but entropy remains very high "
             f"({post_analysis.overall_entropy:.2f} bits/byte) with no filesystem magic — "
             "double-check key, IV, cipher mode, or header offset."
         )
     else:
         msg = (
-            f"Decrypted {len(decrypted):,} bytes with {alg.upper()} "
+            f"Decrypted {output_size:,} bytes with {alg.upper()} "
             f"(post-decryption entropy: {post_analysis.overall_entropy:.2f} bits/byte)."
         )
 
@@ -427,7 +520,7 @@ def decrypt_custom(
         success=True,
         method=alg,
         output_path=out_path,
-        output_size=len(decrypted),
+        output_size=output_size,
         post_entropy=post_analysis.overall_entropy,
         known_signatures=post_analysis.known_signatures,
         message=msg,

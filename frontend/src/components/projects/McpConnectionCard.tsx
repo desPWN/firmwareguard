@@ -1,6 +1,7 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Copy, Check, Terminal, ChevronRight } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { copyToClipboard } from '@/utils/clipboard'
 
 interface McpConnectionCardProps {
   projectId: string
@@ -27,10 +28,21 @@ export default function McpConnectionCard({ projectId }: McpConnectionCardProps)
     2,
   )
 
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
   const handleCopy = async (text: string, key: string) => {
-    await navigator.clipboard.writeText(text)
-    setCopied(key)
-    setTimeout(() => setCopied(null), 1800)
+    const ok = await copyToClipboard(text)
+    if (ok) {
+      setCopied(key)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopied(null), 1800)
+    }
   }
 
   return (

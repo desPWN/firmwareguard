@@ -26,51 +26,56 @@ On the host machine (not inside Docker):
 pip install pyserial
 ```
 
-### 2. Start the Bridge
+### 2. Configure Shared Token Authentication (Recommended)
+
+Before exposing the UART bridge beyond `127.0.0.1`, set a shared secret in `.env`:
+
+```env
+UART_BRIDGE_HOST=host.docker.internal
+UART_BRIDGE_PORT=9999
+UART_BRIDGE_TOKEN=choose-a-strong-random-token
+```
+
+Both the backend container and `scripts/firmwareguard-uart-bridge.py` automatically load `UART_BRIDGE_TOKEN` from `.env` (or `--token <secret>` on the CLI).
+
+### 3. Start the Bridge
 
 ```bash
+# Bind to Docker bridge IP (Linux) or 0.0.0.0 with UART_BRIDGE_TOKEN set:
 python3 scripts/firmwareguard-uart-bridge.py --bind 0.0.0.0 --port 9999
 ```
 
-The bridge is a TCP server — it does **not** take a serial device path or baud rate on the command line. Those are specified when the AI calls `uart_connect`.
+The bridge is a TCP server — it does **not** take a serial device path or baud rate on the command line. Those are specified when connecting via the web UI or `uart_connect`.
 
-The bridge must bind to `0.0.0.0` so the Docker container can reach it.
+### 4. Allow Docker Traffic (Linux)
 
-### 3. Allow Docker Traffic
-
-On Linux, you need to allow Docker bridge traffic to reach the bridge:
+On Linux, restrict firewall access strictly to the Docker bridge interface (`docker0` or your Compose bridge interface) rather than exposing TCP `9999` to your LAN:
 
 ```bash
-sudo iptables -I INPUT -p tcp --dport 9999 -j ACCEPT
+sudo iptables -I INPUT -i docker0 -p tcp --dport 9999 -j ACCEPT
 ```
 
-> **Note:** This rule is not persisted across reboots. Re-run it after restarting.
+> **Note:** This rule is not persisted across reboots. Re-run it after restarting (or persist with `iptables-persistent` / `ufw`).
 
-### 4. Verify `.env` Configuration
-
-Ensure your `.env` file has:
-
-```
-UART_BRIDGE_HOST=host.docker.internal
-UART_BRIDGE_PORT=9999
-```
+### 5. Restart Backend After Changing `.env`
 
 `UART_BRIDGE_HOST` must be `host.docker.internal`, **not** `localhost` — inside the Docker container, `localhost` refers to the container itself.
 
-If you change `.env`, restart the backend:
+After updating `.env`, recreate/restart the backend so it picks up the new environment:
 
 ```bash
-docker compose restart backend
+docker compose up -d backend
 ```
 
 ### Reference
 
-Common serial devices:
+Supported serial device paths:
 
 | OS | Device Path |
 |----|-------------|
-| Linux | `/dev/ttyUSB0`, `/dev/ttyACM0` |
-| macOS | `/dev/tty.usbserial-*` |
+| Linux | `/dev/ttyUSB0`, `/dev/ttyACM0`, `/dev/ttyS0`, `/dev/ttyAMA0`, `/dev/serial/by-id/...`, `/dev/pts/N` |
+| macOS | `/dev/tty.usbserial-*`, `/dev/cu.usbserial-*` |
+| Windows | `COM3`, `\\.\COM10` (for COM ports >= 10) |
 
 Common baud rates: 115200 (most common), 9600, 57600, 38400.
 

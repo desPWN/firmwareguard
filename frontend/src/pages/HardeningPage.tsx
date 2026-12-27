@@ -39,10 +39,14 @@ function scoreDot(score: number): string {
 
 export default function HardeningPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <HardeningPageContent key={projectId} projectId={projectId} />
+}
 
+function HardeningPageContent({ projectId }: { projectId: string | undefined }) {
   const [data, setData] = useState<FirmwareHardeningResponse | null>(null)
   const [firmwareList, setFirmwareList] = useState<FirmwareDetail[]>([])
   const [selectedFirmwareId, setSelectedFirmwareId] = useState<string | undefined>()
+  const [firmwareResolved, setFirmwareResolved] = useState(false)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -55,28 +59,37 @@ export default function HardeningPage() {
 
   useEffect(() => {
     if (!projectId) return
+    let cancelled = false
     listFirmware(projectId)
       .then((fws) => {
+        if (cancelled) return
         const unpacked = fws.filter((fw) => fw.extracted_path)
         setFirmwareList(unpacked)
-        if (unpacked.length > 0 && !selectedFirmwareId) {
-          setSelectedFirmwareId(unpacked[0].id)
-        }
+        setSelectedFirmwareId(unpacked[0]?.id)
       })
       .catch(() => {})
-  }, [projectId, selectedFirmwareId])
+      .finally(() => {
+        if (!cancelled) setFirmwareResolved(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [projectId])
 
   const fetchData = useCallback(
-    async (bypassCache = false) => {
+    async (bypassCache = false, signal?: AbortSignal) => {
       if (!projectId) return
       if (bypassCache) setRefreshing(true)
       else setLoading(true)
       setError(null)
 
       try {
-        const res = await getBinaryHardening(projectId, selectedFirmwareId, bypassCache)
-        setData(res)
+        const res = await getBinaryHardening(projectId, selectedFirmwareId, bypassCache, signal)
+        if (!signal?.aborted) {
+          setData(res)
+        }
       } catch (err: unknown) {
+        if (signal?.aborted) return
         const msg =
           (err as { response?: { data?: { detail?: string } }; message?: string })?.response?.data
             ?.detail ||
@@ -84,16 +97,21 @@ export default function HardeningPage() {
           'Failed to load binary hardening matrix'
         setError(msg)
       } finally {
-        setLoading(false)
-        setRefreshing(false)
+        if (!signal?.aborted) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     },
     [projectId, selectedFirmwareId],
   )
 
   useEffect(() => {
-    fetchData(false)
-  }, [fetchData])
+    if (!firmwareResolved) return
+    const controller = new AbortController()
+    void fetchData(false, controller.signal)
+    return () => controller.abort()
+  }, [firmwareResolved, fetchData])
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {

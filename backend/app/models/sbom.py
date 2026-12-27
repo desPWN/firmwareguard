@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import ForeignKey, Index, Numeric, String, Text, func, text
+from sqlalchemy import DateTime, ForeignKey, Index, Numeric, String, Text, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -19,7 +19,6 @@ class SbomComponent(Base):
     firmware_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("firmware.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     version: Mapped[str | None] = mapped_column(String(100))
@@ -33,10 +32,16 @@ class SbomComponent(Base):
     metadata_: Mapped[dict] = mapped_column(
         "metadata", JSONB, server_default=text("'{}'")
     )
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
     vulnerabilities: Mapped[list["SbomVulnerability"]] = relationship(
         back_populates="component", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("idx_sbom_firmware", "firmware_id"),
     )
 
 
@@ -61,12 +66,14 @@ class SbomVulnerability(Base):
     cvss_vector: Mapped[str | None] = mapped_column(String(255))
     severity: Mapped[str] = mapped_column(String(20), nullable=False)
     description: Mapped[str | None] = mapped_column(Text)
-    published_date: Mapped[datetime | None] = mapped_column()
+    published_date: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finding_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("findings.id", ondelete="SET NULL"),
         nullable=True,
     )
-    created_at: Mapped[datetime] = mapped_column(server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
     # Resolution
     resolution_status: Mapped[str] = mapped_column(
@@ -74,7 +81,7 @@ class SbomVulnerability(Base):
     )
     resolution_justification: Mapped[str | None] = mapped_column(Text)
     resolved_by: Mapped[str | None] = mapped_column(String(50))  # "user" | "ai"
-    resolved_at: Mapped[datetime | None] = mapped_column()
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # AI-adjusted severity (NVD originals stay as cvss_score / severity)
     adjusted_cvss_score: Mapped[float | None] = mapped_column(Numeric(3, 1))
@@ -88,4 +95,5 @@ class SbomVulnerability(Base):
         Index("idx_sbom_vulns_firmware", "firmware_id"),
         Index("idx_sbom_vulns_cve", "cve_id"),
         Index("idx_sbom_vulns_resolution", "resolution_status"),
+        Index("uq_sbom_vulns_component_cve", "component_id", "cve_id", unique=True),
     )

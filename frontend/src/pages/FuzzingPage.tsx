@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams } from 'react-router-dom'
 import {
   Bug,
@@ -34,6 +34,7 @@ import {
   listCrashes,
   triageCrash,
   getCrashDetail,
+  linkCrashFinding,
 } from '@/api/fuzzing'
 import { getBinaryHardening } from '@/api/analysis'
 import { createFinding } from '@/api/findings'
@@ -62,9 +63,20 @@ const EXPLOIT_META: Record<CrashExploitability, { label: string; dot: string; te
   unknown: { label: 'Unknown', dot: 'bg-[#52565e]', text: 'text-muted-foreground' },
 }
 
+function extractFuzzError(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object' && 'response' in err) {
+    const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail
+    if (detail) return detail
+  }
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
 export default function FuzzingPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <FuzzingPageContent key={projectId} projectId={projectId} />
+}
 
+function FuzzingPageContent({ projectId }: { projectId: string | undefined }) {
   const [campaigns, setCampaigns] = useState<FuzzingCampaign[]>([])
   const [loading, setLoading] = useState(true)
   const [creating, setCreating] = useState(false)
@@ -105,49 +117,62 @@ export default function FuzzingPage() {
         const running = data.find((c) => c.status === 'running')
         return running?.id ?? data[0]?.id ?? null
       })
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractFuzzError(err, 'Failed to load fuzzing campaigns'))
     } finally {
       setLoading(false)
     }
   }, [projectId])
 
   useEffect(() => {
-    loadCampaigns()
+    void loadCampaigns()
   }, [loadCampaigns])
 
+  const hasRunningCampaign = campaigns.some((c) => c.status === 'running')
+  const selectedIsRunningRef = useRef(false)
   useEffect(() => {
-    if (!projectId) return
-    const hasRunning = campaigns.some((c) => c.status === 'running')
-    if (!hasRunning) return
+    selectedIsRunningRef.current = Boolean(
+      selectedCampaign && selectedCampaign.status === 'running',
+    )
+  }, [selectedCampaign])
+
+  useEffect(() => {
+    if (!projectId || !hasRunningCampaign) return
 
     const interval = setInterval(async () => {
       await loadCampaigns()
-      if (selectedId) {
-        const running = campaigns.find((c) => c.id === selectedId && c.status === 'running')
-        if (running) {
-          try {
-            const crashData = await listCrashes(projectId, selectedId)
-            setCrashes(crashData)
-          } catch {
-            // ignore
-          }
+      if (selectedId && selectedIsRunningRef.current) {
+        try {
+          const crashData = await listCrashes(projectId, selectedId)
+          setCrashes(crashData)
+        } catch {
+          // transient poll failure
         }
       }
     }, 5000)
     return () => clearInterval(interval)
-  }, [projectId, campaigns, selectedId, loadCampaigns])
+  }, [projectId, hasRunningCampaign, selectedId, loadCampaigns])
 
   useEffect(() => {
     if (!projectId || !selectedId) {
       setCrashes([])
       return
     }
+    let cancelled = false
     setCrashesLoading(true)
     listCrashes(projectId, selectedId)
-      .then(setCrashes)
-      .catch(() => setCrashes([]))
-      .finally(() => setCrashesLoading(false))
+      .then((data) => {
+        if (!cancelled) setCrashes(data)
+      })
+      .catch(() => {
+        if (!cancelled) setCrashes([])
+      })
+      .finally(() => {
+        if (!cancelled) setCrashesLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
   }, [projectId, selectedId])
 
   const handleAnalyze = async (pathOverride?: string) => {
@@ -257,22 +282,24 @@ export default function FuzzingPage() {
 
   const handleStop = async (campaignId: string) => {
     if (!projectId) return
+    setError(null)
     try {
       await stopCampaign(projectId, campaignId)
       await loadCampaigns()
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractFuzzError(err, 'Failed to stop campaign'))
     }
   }
 
   const handleTriage = async (crashId: string) => {
     if (!projectId || !selectedId) return
     setTriagingId(crashId)
+    setError(null)
     try {
       const result = await triageCrash(projectId, selectedId, crashId)
       setCrashes((prev) => prev.map((c) => (c.id === result.id ? result : c)))
-    } catch {
-      // ignore
+    } catch (err) {
+      setError(extractFuzzError(err, 'Failed to triage crash'))
     } finally {
       setTriagingId(null)
     }
@@ -615,6 +642,7 @@ export default function FuzzingPage() {
         <div className="space-y-5 lg:col-span-8 min-w-0">
           {selectedCampaign ? (
             <CampaignDetail
+              key={selectedCampaign.id}
               projectId={projectId!}
               campaign={selectedCampaign}
               crashes={crashes}
@@ -758,14 +786,10 @@ function CampaignDetail({
   const [hexDumps, setHexDumps] = useState<Record<string, string | null>>({})
   const [hexLoading, setHexLoading] = useState<Record<string, boolean>>({})
   const [findingCreating, setFindingCreating] = useState<Record<string, boolean>>({})
+  const [detailError, setDetailError] = useState<string | null>(null)
   const [showLogs, setShowLogs] = useState(false)
   const [logs, setLogs] = useState<string | null>(null)
   const [logsLoading, setLogsLoading] = useState(false)
-
-  useEffect(() => {
-    setShowLogs(false)
-    setLogs(null)
-  }, [campaign.id])
 
   const handleToggleLogs = async () => {
     if (showLogs) {
@@ -799,6 +823,7 @@ function CampaignDetail({
 
   const handleCreateFinding = async (crash: FuzzingCrash) => {
     setFindingCreating((prev) => ({ ...prev, [crash.id]: true }))
+    setDetailError(null)
     try {
       const finding = await createFinding(projectId, {
         title: `Fuzzing crash: ${crash.signal || 'unknown signal'} in ${campaign.binary_path}`,
@@ -817,9 +842,10 @@ function CampaignDetail({
         file_path: campaign.binary_path,
         source: 'fuzzing',
       })
-      onCrashUpdate({ ...crash, finding_id: finding.id })
-    } catch {
-      // ignore
+      const linked = await linkCrashFinding(projectId, campaign.id, crash.id, finding.id)
+      onCrashUpdate(linked)
+    } catch (err) {
+      setDetailError(extractFuzzError(err, 'Failed to create or link finding for crash'))
     } finally {
       setFindingCreating((prev) => ({ ...prev, [crash.id]: false }))
     }
@@ -931,6 +957,8 @@ function CampaignDetail({
                   setLogsLoading(true)
                   try {
                     setLogs(await getCampaignLogs(projectId, campaign.id))
+                  } catch {
+                    setLogs('Failed to fetch AFL++ logs.')
                   } finally {
                     setLogsLoading(false)
                   }
@@ -991,6 +1019,15 @@ function CampaignDetail({
           </span>
         </div>
 
+        {detailError && (
+          <div
+            role="alert"
+            className="mx-5 mt-3 rounded-lg border border-destructive/35 bg-destructive/10 px-3 py-2 text-xs text-rose-300"
+          >
+            {detailError}
+          </div>
+        )}
+
         {crashesLoading ? (
           <div className="px-5 py-6">
             <PixelLoader size="xs" label="Loading crashes." className="text-xs text-muted-foreground" />
@@ -1011,16 +1048,17 @@ function CampaignDetail({
 
               return (
                 <div key={crash.id}>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = isExpanded ? null : crash.id
-                      setExpandedCrash(next)
-                      if (next) void loadHexDump(crash.id)
-                    }}
-                    className="flex w-full items-center justify-between gap-3 px-5 py-3 text-left transition-colors duration-100 hover:bg-[var(--cui-tint)]/55 cursor-pointer"
-                  >
-                    <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs">
+                  <div className="flex w-full items-center justify-between gap-3 px-5 py-3 transition-colors duration-100 hover:bg-[var(--cui-tint)]/55">
+                    <button
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() => {
+                        const next = isExpanded ? null : crash.id
+                        setExpandedCrash(next)
+                        if (next) void loadHexDump(crash.id)
+                      }}
+                      className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1 text-left text-xs cursor-pointer"
+                    >
                       <span className="truncate font-mono font-medium text-foreground">
                         {crash.crash_filename}
                       </span>
@@ -1038,7 +1076,7 @@ function CampaignDetail({
                           {crash.crash_size} bytes
                         </span>
                       )}
-                    </div>
+                    </button>
 
                     <div className="flex items-center gap-2 shrink-0">
                       {!crash.triage_output && (
@@ -1047,21 +1085,30 @@ function CampaignDetail({
                           variant="outline"
                           size="xs"
                           disabled={triagingId === crash.id}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            onTriage(crash.id)
-                          }}
+                          onClick={() => onTriage(crash.id)}
                         >
                           {triagingId === crash.id ? 'Triaging...' : 'Triage'}
                         </Button>
                       )}
-                      {isExpanded ? (
-                        <ChevronUp className="h-3.5 w-3.5 text-muted-foreground" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
-                      )}
+                      <button
+                        type="button"
+                        aria-label={isExpanded ? 'Collapse crash details' : 'Expand crash details'}
+                        aria-expanded={isExpanded}
+                        onClick={() => {
+                          const next = isExpanded ? null : crash.id
+                          setExpandedCrash(next)
+                          if (next) void loadHexDump(crash.id)
+                        }}
+                        className="rounded p-1 text-muted-foreground hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
+                      >
+                        {isExpanded ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                      </button>
                     </div>
-                  </button>
+                  </div>
 
                   {isExpanded && (
                     <div className="space-y-4 border-t border-border/60 bg-[var(--cui-base-0)]/70 px-5 py-4">

@@ -22,8 +22,9 @@ import {
 } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { getFirmwareSecrets, exportSecretsToFindings } from '@/api/analysis'
+import { getSecretsHarvest, exportSecretsToFindings } from '@/api/secrets'
 import { listFirmware } from '@/api/firmware'
+import { copyToClipboard as copyTextToClipboard } from '@/utils/clipboard'
 import type {
   CertificateFinding,
   FirmwareDetail,
@@ -127,10 +128,14 @@ function SeverityIndicator({ severity }: { severity: SecretSeverity }) {
 
 export default function SecretsPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <SecretsPageContent key={projectId} projectId={projectId} />
+}
 
+function SecretsPageContent({ projectId }: { projectId: string | undefined }) {
   const [data, setData] = useState<SecretsHarvestResponse | null>(null)
   const [firmwareList, setFirmwareList] = useState<FirmwareDetail[]>([])
   const [selectedFirmwareId, setSelectedFirmwareId] = useState<string | undefined>()
+  const [firmwareResolved, setFirmwareResolved] = useState(false)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -144,47 +149,74 @@ export default function SecretsPage() {
   const [showSensitive, setShowSensitive] = useState(false)
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({})
   const [copiedId, setCopiedId] = useState<string | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current)
+    }
+  }, [])
 
   useEffect(() => {
     if (!projectId) return
+    let cancelled = false
     listFirmware(projectId)
       .then((fws) => {
+        if (cancelled) return
         const unpacked = fws.filter((fw) => fw.extracted_path)
         setFirmwareList(unpacked)
-        if (unpacked.length > 0 && !selectedFirmwareId) {
-          setSelectedFirmwareId(unpacked[0].id)
-        }
+        setSelectedFirmwareId(unpacked[0]?.id)
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : 'Failed to list firmware')
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to list firmware')
+        }
       })
-  }, [projectId, selectedFirmwareId])
+      .finally(() => {
+        if (!cancelled) setFirmwareResolved(true)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [projectId])
 
   const fetchData = useCallback(
-    async (refresh = false) => {
+    async (refresh = false, isCancelled?: () => boolean) => {
       if (!projectId) return
       try {
         if (refresh) setRefreshing(true)
         else setLoading(true)
         setError(null)
-        const res = await getFirmwareSecrets(projectId, selectedFirmwareId, refresh)
+        const res = await getSecretsHarvest(projectId, selectedFirmwareId, refresh)
+        if (isCancelled?.()) return
         setData(res)
         if (!userPickedTabRef.current) {
           setActiveTab(pickInitialTab(res))
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to load secrets findings')
+        if (isCancelled?.()) return
+        const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+        setError(detail || (err instanceof Error ? err.message : 'Failed to load secrets findings'))
       } finally {
-        setLoading(false)
-        setRefreshing(false)
+        if (!isCancelled?.()) {
+          setLoading(false)
+          setRefreshing(false)
+        }
       }
     },
     [projectId, selectedFirmwareId],
   )
 
   useEffect(() => {
-    fetchData(false)
-  }, [fetchData])
+    if (!firmwareResolved) return
+    let cancelled = false
+    void fetchData(false, () => cancelled)
+    return () => {
+      cancelled = true
+    }
+  }, [firmwareResolved, fetchData])
 
   const handleSelectTab = (tab: TabType) => {
     userPickedTabRef.current = true
@@ -225,18 +257,23 @@ export default function SecretsPage() {
           `Exported ${res.created_count} new findings (${res.skipped_count} duplicates skipped).`,
         )
       }
-      setTimeout(() => setExportMessage(null), 10000)
+      if (exportTimerRef.current) clearTimeout(exportTimerRef.current)
+      exportTimerRef.current = setTimeout(() => setExportMessage(null), 10000)
     } catch (err) {
-      setExportMessage(err instanceof Error ? err.message : 'Failed to export findings')
+      const detail = (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+      setExportMessage(detail || (err instanceof Error ? err.message : 'Failed to export findings'))
     } finally {
       setExporting(false)
     }
   }
 
-  const copyToClipboard = (text: string, id: string) => {
-    navigator.clipboard.writeText(text)
-    setCopiedId(id)
-    setTimeout(() => setCopiedId(null), 2000)
+  const copyToClipboard = async (text: string, id: string) => {
+    const ok = await copyTextToClipboard(text)
+    if (ok) {
+      setCopiedId(id)
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = setTimeout(() => setCopiedId(null), 2000)
+    }
   }
 
   const filteredKeys = useMemo(() => {

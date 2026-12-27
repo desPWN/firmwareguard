@@ -6,16 +6,21 @@
 # Connects to the QEMU serial console Unix socket, sends the command wrapped
 # in unique markers, captures output between markers, and prints the result.
 # Exit code reflects the guest command's exit code (or 124 for timeout).
-#
-# This solves the problem that `echo cmd | socat` closes immediately on EOF
-# before any output can be read. Instead we keep the connection open with a
-# background sleep, monitor for an end marker, then extract the output.
 
 set -u
+
+if [ $# -lt 1 ]; then
+    echo "Usage: serial-exec.sh <command> [timeout_seconds]" >&2
+    exit 1
+fi
 
 CMD="$1"
 TIMEOUT="${2:-30}"
 SOCK="/tmp/qemu-serial.sock"
+
+if ! [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || [ "$TIMEOUT" -lt 1 ]; then
+    TIMEOUT=30
+fi
 
 if [ ! -S "$SOCK" ]; then
     echo "Serial socket not found: $SOCK" >&2
@@ -28,8 +33,25 @@ START_MK="FIRMWAREGUARD_START_${MK}"
 END_MK="FIRMWAREGUARD_END_${MK}_"
 
 RAW="/tmp/_sout_$$"
-rm -f "$RAW"
-trap 'rm -f "$RAW"' EXIT
+FIFO="/tmp/_sfin_$$"
+SOCAT_PID=""
+FEED_PID=""
+
+cleanup() {
+    if [ -n "$FEED_PID" ]; then
+        kill "$FEED_PID" 2>/dev/null || true
+        wait "$FEED_PID" 2>/dev/null || true
+    fi
+    if [ -n "$SOCAT_PID" ]; then
+        kill "$SOCAT_PID" 2>/dev/null || true
+        wait "$SOCAT_PID" 2>/dev/null || true
+    fi
+    rm -f "$RAW" "$FIFO"
+}
+trap cleanup EXIT
+
+rm -f "$RAW" "$FIFO"
+mkfifo "$FIFO"
 
 # For very long commands (>512 chars), base64-encode to avoid serial line buffer
 # truncation. Most normal commands stay direct so minimal BusyBox guests without
@@ -43,26 +65,33 @@ fi
 
 # Split markers with empty quotes in the transmitted command so the serial TTY's
 # command-line echo (containing literal `""`) never matches the real output lines.
-# Avoid subshell parentheses `(...)` for compatibility with BusyBox msh; the
-# serial console already merges stdout and stderr onto the same stream.
+# Separate INNER_CMD from the end marker with a newline so a trailing `# comment`
+# in INNER_CMD can never swallow the end marker echo.
 START_SEND="FIRMWAREGUARD_START_\"\"${MK}"
 END_SEND="FIRMWAREGUARD_END_\"\"${MK}_"
-WRAPPED="echo ${START_SEND}; ${INNER_CMD}; echo ${END_SEND}\$?"
+WRAPPED=$(printf 'echo %s\n%s\necho %s$?' "$START_SEND" "$INNER_CMD" "$END_SEND")
 
-# Background: pipe the command into socat and capture all serial output.
-# The sleep keeps the connection alive so output can be received.
-# Send Ctrl-C first to interrupt any stuck foreground process, then a newline
-# to activate any pending console prompt before running the command.
-{
+# Launch socat reading from the FIFO with all inherited FDs redirected so no
+# orphaned subprocess can keep docker exec's stdout/stderr pipes open.
+timeout "$((TIMEOUT + 3))" socat -T"$((TIMEOUT + 2))" - "UNIX-CONNECT:$SOCK" < "$FIFO" > "$RAW" 2>/dev/null &
+SOCAT_PID=$!
+
+# Feed the command into the FIFO and keep the write end open until killed or timeout.
+# Track the child sleep PID so SIGTERM kills it immediately instead of leaking.
+(
+    SLEEP_PID=""
+    trap '[ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true; exit 0' TERM INT
     sleep 0.3          # wait for socat connection to establish
     printf '\x03'      # Ctrl-C to kill any stuck foreground process
     sleep 0.3
     printf '\n'        # get a fresh prompt
     sleep 0.3
     printf '%s\n' "$WRAPPED"
-    sleep "$TIMEOUT"   # keep connection alive until timeout
-} | timeout "$((TIMEOUT + 3))" socat -T"$((TIMEOUT + 2))" - "UNIX-CONNECT:$SOCK" > "$RAW" 2>/dev/null &
-SOCAT_PID=$!
+    sleep "$TIMEOUT" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID" 2>/dev/null || true
+) > "$FIFO" 2>/dev/null &
+FEED_PID=$!
 
 # Monitor for the real end marker + numeric exit code (never matches echoed command)
 DEADLINE=$((SECONDS + TIMEOUT + 1))
@@ -71,13 +100,17 @@ while [ $SECONDS -lt $DEADLINE ]; do
     if [ -f "$RAW" ] && grep -qE "${END_MK}[0-9]+" "$RAW" 2>/dev/null; then
         FOUND=1
         sleep 0.2  # let final bytes flush
-        kill $SOCAT_PID 2>/dev/null || true
         break
     fi
     sleep 0.2
 done
 
-wait $SOCAT_PID 2>/dev/null || true
+# Immediately terminate both feeder (and its child sleep) and socat
+kill "$FEED_PID" "$SOCAT_PID" 2>/dev/null || true
+wait "$FEED_PID" 2>/dev/null || true
+wait "$SOCAT_PID" 2>/dev/null || true
+FEED_PID=""
+SOCAT_PID=""
 
 if [ "$FOUND" -eq 0 ]; then
     # Timed out — print whatever we got and exit 124

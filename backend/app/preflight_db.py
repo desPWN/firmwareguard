@@ -7,7 +7,7 @@ the target role or database if missing on a freshly initialized cluster.
 import asyncio
 import logging
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import asyncpg
 
@@ -27,11 +27,11 @@ def _parse_db_url(raw_url: str) -> dict:
     cleaned = re.sub(r"^postgresql\+asyncpg://", "postgresql://", raw_url)
     parsed = urlparse(cleaned)
     return {
-        "user": parsed.username or "firmwareguard",
-        "password": parsed.password or "firmwareguard",
+        "user": unquote(parsed.username) if parsed.username else "firmwareguard",
+        "password": unquote(parsed.password) if parsed.password else "firmwareguard",
         "host": parsed.hostname or "localhost",
         "port": parsed.port or 5432,
-        "database": parsed.path.lstrip("/") or "firmwareguard",
+        "database": unquote(parsed.path.lstrip("/")) or "firmwareguard",
     }
 
 
@@ -114,7 +114,7 @@ async def run_preflight() -> None:
         if not role_exists:
             logger.info("Creating role '%s'...", target_user)
             await admin_conn.execute(
-                f"CREATE ROLE {target_user_ident} WITH LOGIN SUPERUSER PASSWORD '{target_password}'"
+                f"CREATE ROLE {target_user_ident} WITH LOGIN CREATEDB PASSWORD '{target_password}'"
             )
 
         target_db = params["database"]

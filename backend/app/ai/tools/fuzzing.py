@@ -4,15 +4,24 @@ Tools for analyzing fuzzing targets, managing AFL++ campaigns, generating
 dictionaries and seed corpora, and triaging crashes.
 """
 
+import asyncio
 import base64
+import os
+import re
+import shlex
+from uuid import UUID
 
+from elftools.elf.elffile import ELFFile
+from elftools.elf.sections import SymbolTableSection
 from sqlalchemy import select
 
 from app.ai.tool_registry import ToolContext, ToolRegistry
-from app.config import get_settings
 from app.models.firmware import Firmware
-from app.models.fuzzing import FuzzingCampaign, FuzzingCrash
 from app.services.fuzzing_service import FuzzingService
+
+_MAX_DICT_FILE_BYTES = 20 * 1024 * 1024
+_XML_IMPORT_SYMS = {"XML_Parse", "xmlParseFile", "xmlReadFile", "expat_parse", "mxmlLoadFile"}
+_JSON_IMPORT_SYMS = {"json_parse", "cJSON_Parse", "json_tokener_parse", "json_object_from_file"}
 
 
 def register_fuzzing_tools(registry: ToolRegistry) -> None:
@@ -66,16 +75,17 @@ def register_fuzzing_tools(registry: ToolRegistry) -> None:
         name="generate_seed_corpus",
         description=(
             "Generate minimal seed inputs for fuzzing based on the binary's "
-            "input type. For stdin-based programs, generates short test strings. "
-            "For file-based programs, generates minimal file headers. "
-            "Returns base64-encoded seeds ready for the fuzzing campaign."
+            "input type. When binary_path is provided, inspects the binary's "
+            "ELF imports and strings to tailor seeds (e.g., discovered HTTP "
+            "routes, XML/JSON templates). Returns base64-encoded seeds ready "
+            "for the fuzzing campaign."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "binary_path": {
                     "type": "string",
-                    "description": "Path to the binary within the firmware filesystem",
+                    "description": "Optional path to the binary within the firmware filesystem to tailor seeds",
                 },
                 "input_type": {
                     "type": "string",
@@ -83,7 +93,7 @@ def register_fuzzing_tools(registry: ToolRegistry) -> None:
                     "description": "Type of input the binary processes (from analyze_fuzzing_target)",
                 },
             },
-            "required": ["binary_path"],
+            "required": [],
         },
         handler=_handle_generate_seed_corpus,
     )
@@ -107,11 +117,17 @@ def register_fuzzing_tools(registry: ToolRegistry) -> None:
                 },
                 "timeout_per_exec": {
                     "type": "integer",
-                    "description": "Timeout per execution in milliseconds (default 1000, max 30000)",
+                    "minimum": 100,
+                    "maximum": 30000,
+                    "default": 1000,
+                    "description": "Timeout per execution in milliseconds (100-30000, default 1000)",
                 },
                 "memory_limit": {
                     "type": "integer",
-                    "description": "Memory limit per execution in MB (default 256, max 1024)",
+                    "minimum": 64,
+                    "maximum": 1024,
+                    "default": 256,
+                    "description": "Memory limit per execution in MB (64-1024, default 256)",
                 },
                 "dictionary": {
                     "type": "string",
@@ -290,6 +306,103 @@ def register_fuzzing_tools(registry: ToolRegistry) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _extract_elf_imports(full_path: str) -> set[str]:
+    """Read imported/referenced ELF symbol names directly via pyelftools."""
+    symbols: set[str] = set()
+    try:
+        with open(full_path, "rb") as f:
+            if f.read(4) != b"\x7fELF":
+                return symbols
+            f.seek(0)
+            elf = ELFFile(f)
+            for section_name in (".dynsym", ".symtab"):
+                sec = elf.get_section_by_name(section_name)
+                if sec and isinstance(sec, SymbolTableSection):
+                    for sym in sec.iter_symbols():
+                        if sym.name:
+                            symbols.add(sym.name)
+    except Exception:
+        pass
+    return symbols
+
+
+def _extract_ascii_strings_python(full_path: str, min_len: int = 4) -> list[str]:
+    """Pure-Python fallback for extracting ASCII strings when `strings` binary is absent."""
+    with open(full_path, "rb") as f:
+        data = f.read(_MAX_DICT_FILE_BYTES)
+    pat = re.compile(rb"[ -~]{" + str(min_len).encode() + rb",}")
+    results: list[str] = []
+    for m in pat.finditer(data):
+        results.append(m.group(0).decode("utf-8", errors="replace"))
+        if len(results) >= 50_000:
+            break
+    return results
+
+
+async def _extract_binary_strings(full_path: str, min_len: int = 4) -> list[str]:
+    """Extract strings asynchronously using `strings`, with pure-Python fallback."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "strings", "-n", str(min_len), full_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise TimeoutError("strings command timed out after 30s")
+        text = stdout[:4 * 1024 * 1024].decode("utf-8", errors="replace")
+        return text.splitlines()
+    except (FileNotFoundError, OSError):
+        return await asyncio.to_thread(_extract_ascii_strings_python, full_path, min_len)
+
+
+def _inspect_binary_for_seeds(full_path: str) -> dict:
+    """Inspect binary imports and strings to build target-specific seed inputs."""
+    imports = _extract_elf_imports(full_path)
+    routes: list[str] = []
+    has_xml = bool(imports & _XML_IMPORT_SYMS)
+    has_json = bool(imports & _JSON_IMPORT_SYMS)
+
+    try:
+        with open(full_path, "rb") as f:
+            data = f.read(2 * 1024 * 1024)
+        for m in re.finditer(rb"/(?:goform|cgi-bin|api)/[A-Za-z0-9_.-]{1,48}", data):
+            route = m.group(0).decode("ascii", errors="ignore")
+            if route not in routes:
+                routes.append(route)
+                if len(routes) >= 3:
+                    break
+        if not has_xml and b"<?xml" in data:
+            has_xml = True
+    except OSError:
+        pass
+
+    return {
+        "imports": imports,
+        "routes": routes,
+        "has_xml": has_xml,
+        "has_json": has_json,
+    }
+
+
+def _normalize_firmware_subpath(binary_path: str) -> str:
+    """Normalize binary_path into a rootfs-relative path (stripping /rootfs/ prefix)."""
+    cleaned = binary_path.strip()
+    if cleaned.startswith("/rootfs/"):
+        cleaned = cleaned[len("/rootfs"):]
+    elif cleaned.startswith("rootfs/"):
+        cleaned = "/" + cleaned[len("rootfs/"):]
+    return cleaned.lstrip("/")
+
+
+# ---------------------------------------------------------------------------
 # Tool handlers
 # ---------------------------------------------------------------------------
 
@@ -376,14 +489,11 @@ async def _handle_generate_dictionary(input: dict, context: ToolContext) -> str:
     except Exception as exc:
         return f"Error: {exc}"
 
-    # Extract strings and build dictionary entries
-    import subprocess
+    if not os.path.isfile(full_path):
+        return f"Error: '{binary_path}' is not a file."
+
     try:
-        proc = subprocess.run(
-            ["strings", "-n", "4", full_path],
-            capture_output=True, timeout=30, text=True,
-        )
-        all_strings = proc.stdout.strip().split("\n") if proc.stdout else []
+        all_strings = await _extract_binary_strings(full_path, min_len=4)
     except Exception as exc:
         return f"Error extracting strings: {exc}"
 
@@ -393,34 +503,26 @@ async def _handle_generate_dictionary(input: dict, context: ToolContext) -> str:
         s = s.strip()
         if not s or len(s) > 64:
             continue
-        # Format specifiers
         if "%" in s and any(c in s for c in "sdxXfn"):
             dict_entries.add(s)
-        # Protocol keywords
         elif s.upper() in ("GET", "POST", "PUT", "DELETE", "HTTP", "HEAD",
                            "OPTIONS", "CONTENT-LENGTH", "CONTENT-TYPE",
                            "HOST", "USER-AGENT", "COOKIE", "SET-COOKIE"):
             dict_entries.add(s)
-        # Delimiters and special chars
         elif s in ("=", "&", "?", ";", "|", "`", "$", "{", "}", "\\n", "\\r\\n",
                     "://", "/", "..", "../", "\\x00"):
             dict_entries.add(s)
-        # Short interesting tokens (likely parameter names or keywords)
         elif 3 <= len(s) <= 16 and s.isalnum():
-            # Keep if it looks like a keyword (not random hex)
             if s.isalpha() or (s[0].isalpha() and s.replace("_", "").isalnum()):
                 dict_entries.add(s)
 
-    # Limit to 200 entries
     entries = sorted(dict_entries)[:200]
 
     if not entries:
         return "No dictionary-worthy strings found in the binary."
 
-    # Format as AFL++ dictionary
     dict_content = []
     for i, entry in enumerate(entries):
-        # Escape for AFL++ dictionary format
         escaped = entry.replace("\\", "\\\\").replace('"', '\\"')
         dict_content.append(f'token_{i}="{escaped}"')
 
@@ -438,10 +540,30 @@ async def _handle_generate_dictionary(input: dict, context: ToolContext) -> str:
 
 
 async def _handle_generate_seed_corpus(input: dict, context: ToolContext) -> str:
-    """Generate minimal seed inputs for fuzzing."""
-    input_type = input.get("input_type", "stdin")
+    """Generate minimal seed inputs for fuzzing, tailored when binary_path is provided."""
+    binary_path = (input.get("binary_path") or "").strip()
+    input_type = input.get("input_type")
+    target_info: dict | None = None
 
-    # Generate seeds based on input type
+    if binary_path:
+        try:
+            full_path = context.resolve_path(binary_path)
+        except Exception as exc:
+            return f"Error: {exc}"
+        if not os.path.isfile(full_path):
+            return f"Error: '{binary_path}' is not a file."
+        target_info = await asyncio.to_thread(_inspect_binary_for_seeds, full_path)
+
+        if not input_type:
+            imports = target_info["imports"]
+            if imports & {"socket", "bind", "listen", "accept", "recv", "recvfrom"}:
+                input_type = "network"
+            elif imports & {"fopen", "open", "xmlParseFile", "xmlReadFile"}:
+                input_type = "file"
+            else:
+                input_type = "stdin"
+
+    input_type = input_type or "stdin"
     seeds: list[bytes] = []
 
     if input_type == "network":
@@ -449,8 +571,14 @@ async def _handle_generate_seed_corpus(input: dict, context: ToolContext) -> str
             b"GET / HTTP/1.0\r\n\r\n",
             b"POST /login HTTP/1.1\r\nContent-Length: 10\r\n\r\nuser=admin",
             b"GET /admin HTTP/1.1\r\nHost: 192.168.1.1\r\nCookie: session=AAAA\r\n\r\n",
-            b"\x00\x01\x00\x00\x00\x01\x00\x00",  # DNS-like
+            b"\x00\x01\x00\x00\x00\x01\x00\x00",
         ]
+        if target_info and target_info["routes"]:
+            for route in target_info["routes"]:
+                seeds.append(
+                    f"POST {route} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    f"Content-Length: 9\r\n\r\nkey=value".encode("ascii")
+                )
     elif input_type == "file":
         seeds = [
             b"test config\nkey=value\n",
@@ -467,10 +595,17 @@ async def _handle_generate_seed_corpus(input: dict, context: ToolContext) -> str
             b"A" * 256,
         ]
 
+    if target_info:
+        if target_info["has_xml"] and not any(b"<?xml" in s for s in seeds):
+            seeds.append(b'<?xml version="1.0"?><config><param>1</param></config>')
+        if target_info["has_json"] and not any(b'{"key"' in s for s in seeds):
+            seeds.append(b'{"action":"test","value":"AAAA"}')
+
     seed_b64 = [base64.b64encode(s).decode() for s in seeds]
 
+    target_note = f" for {binary_path}" if binary_path else ""
     lines = [
-        f"Generated {len(seeds)} seed inputs for {input_type}-based fuzzing.",
+        f"Generated {len(seeds)} seed inputs for {input_type}-based fuzzing{target_note}.",
         "",
         "Seeds (base64-encoded, pass to start_fuzzing_campaign as 'seed_corpus'):",
     ]
@@ -499,7 +634,6 @@ async def _handle_generate_harness(input: dict, context: ToolContext) -> str:
     if not firmware:
         return "Error: firmware not found."
 
-    # Run target analysis to determine strategy
     svc = FuzzingService(context.db)
     try:
         analysis = await svc.analyze_target(firmware, binary_path)
@@ -510,7 +644,6 @@ async def _handle_generate_harness(input: dict, context: ToolContext) -> str:
         return f"Error analyzing {binary_path}: {analysis['error']}"
 
     input_type = input.get("input_type") or analysis["recommended_strategy"]
-    imports = set(analysis.get("imports_of_interest", []))
     binary_basename = binary_path.rstrip("/").rsplit("/", 1)[-1]
 
     lines: list[str] = [
@@ -537,8 +670,12 @@ async def _handle_generate_harness(input: dict, context: ToolContext) -> str:
         }
 
     elif input_type == "file":
-        # Detect likely file extensions from strings
-        ext = _guess_file_extension(analysis)
+        full_path: str | None = None
+        try:
+            full_path = context.resolve_path(binary_path)
+        except Exception:
+            full_path = None
+        ext = await asyncio.to_thread(_guess_file_extension, analysis, full_path)
         arg_str = f"@@{ext}" if ext else "@@"
 
         lines.append("Strategy: FILE-based fuzzing")
@@ -560,7 +697,6 @@ async def _handle_generate_harness(input: dict, context: ToolContext) -> str:
         }
 
     elif input_type == "network":
-        # Determine if this is CGI-style or daemon-style
         is_cgi = _is_cgi_binary(analysis, binary_basename)
 
         if is_cgi:
@@ -568,8 +704,8 @@ async def _handle_generate_harness(input: dict, context: ToolContext) -> str:
             lines.append("")
             lines.append(
                 "This binary appears to be a CGI-style program that reads HTTP input "
-                "via environment variables and stdin. The harness script sets up the "
-                "CGI environment and pipes AFL++ fuzz input to the binary."
+                "via environment variables and stdin. The harness script buffers stdin "
+                "to compute CONTENT_LENGTH and feeds the full input to the binary."
             )
 
             harness = _generate_cgi_harness(binary_path)
@@ -628,17 +764,24 @@ async def _handle_generate_harness(input: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
-def _guess_file_extension(analysis: dict) -> str:
-    """Guess the file extension a binary expects from its imports/strings."""
-    # Common patterns based on imported functions
+def _guess_file_extension(
+    analysis: dict, full_binary_path: str | None = None
+) -> str:
+    """Guess the file extension a binary expects from its ELF imports."""
     imports = set(analysis.get("imports_of_interest", []))
+    if full_binary_path and os.path.isfile(full_binary_path):
+        imports |= _extract_elf_imports(full_binary_path)
 
-    # XML parsing
-    if imports & {"XML_Parse", "xmlParseFile", "xmlReadFile", "expat_parse"}:
+    if imports & _XML_IMPORT_SYMS:
         return ".xml"
-    # JSON parsing
-    if imports & {"json_parse", "cJSON_Parse", "json_tokener_parse"}:
+    if imports & _JSON_IMPORT_SYMS:
         return ".json"
+    if imports & {"sqlite3_open", "sqlite3_open_v2"}:
+        return ".db"
+    if imports & {"png_create_read_struct"}:
+        return ".png"
+    if imports & {"jpeg_create_decompress"}:
+        return ".jpg"
 
     return ""
 
@@ -648,11 +791,9 @@ def _is_cgi_binary(analysis: dict, basename: str) -> bool:
     imports = set(analysis.get("imports_of_interest", []))
     network_funcs = set(analysis.get("network_functions", []))
 
-    # CGI indicators: uses getenv but not socket/bind/listen
     has_getenv = "getenv" in imports
     has_server_socket = bool(network_funcs & {"bind", "listen", "accept"})
 
-    # Common CGI binary names
     cgi_names = {"cgi", "cgi-bin", "goform", "goahead", "webs", "mini_httpd"}
     name_lower = basename.lower()
     name_suggests_cgi = any(n in name_lower for n in cgi_names)
@@ -667,18 +808,24 @@ def _is_cgi_binary(analysis: dict, basename: str) -> bool:
 
 def _generate_cgi_harness(binary_path: str) -> str:
     """Generate a shell harness script for CGI-style binary fuzzing."""
-    binary_in_firmware = binary_path.lstrip("/")
+    binary_in_firmware = _normalize_firmware_subpath(binary_path)
+    script_name_quoted = shlex.quote(f"/{binary_in_firmware}")
+    target_bin_quoted = shlex.quote(f"/firmware/{binary_in_firmware}")
     return f"""#!/bin/sh
-# CGI fuzzing harness for {binary_path}
+# CGI fuzzing harness for /{binary_in_firmware}
 # AFL++ pipes fuzz input to this script's stdin.
-# The script sets up CGI environment variables and forwards stdin to the binary.
+# Buffer stdin to a temp file so CONTENT_LENGTH is accurate and stdin stays intact.
 
-INPUT_SIZE=$(wc -c < /dev/stdin | tr -d ' ')
+TMP=$(mktemp)
+cat > "$TMP"
+INPUT_SIZE=$(wc -c < "$TMP" | tr -d ' ')
+exec 3< "$TMP"
+rm -f "$TMP"
 
 export REQUEST_METHOD=POST
 export CONTENT_TYPE="application/x-www-form-urlencoded"
 export CONTENT_LENGTH="$INPUT_SIZE"
-export SCRIPT_NAME="/{binary_in_firmware}"
+export SCRIPT_NAME={script_name_quoted}
 export QUERY_STRING=""
 export SERVER_NAME="127.0.0.1"
 export SERVER_PORT="80"
@@ -687,7 +834,7 @@ export HTTP_HOST="127.0.0.1"
 export GATEWAY_INTERFACE="CGI/1.1"
 export SERVER_PROTOCOL="HTTP/1.1"
 
-exec /firmware/{binary_in_firmware}
+exec {target_bin_quoted} <&3
 """
 
 
@@ -706,9 +853,9 @@ async def _handle_start_campaign(input: dict, context: ToolContext) -> str:
 
     config = {}
     if "timeout_per_exec" in input:
-        config["timeout_per_exec"] = min(input["timeout_per_exec"], 30000)
+        config["timeout_per_exec"] = max(100, min(int(input["timeout_per_exec"]), 30000))
     if "memory_limit" in input:
-        config["memory_limit"] = min(input["memory_limit"], 1024)
+        config["memory_limit"] = max(64, min(int(input["memory_limit"]), 1024))
     if "dictionary" in input:
         config["dictionary"] = input["dictionary"]
     if "seed_corpus" in input:
@@ -733,7 +880,7 @@ async def _handle_start_campaign(input: dict, context: ToolContext) -> str:
         return f"Error starting campaign: {exc}"
 
     lines = [
-        f"Fuzzing campaign started successfully.",
+        "Fuzzing campaign started successfully.",
         f"  Campaign ID: {campaign.id}",
         f"  Binary: {campaign.binary_path}",
         f"  Status: {campaign.status}",
@@ -761,7 +908,6 @@ async def _handle_check_status(input: dict, context: ToolContext) -> str:
     svc = FuzzingService(context.db)
 
     if campaign_id:
-        from uuid import UUID
         try:
             campaign = await svc.get_campaign_status(UUID(campaign_id), context.project_id)
         except ValueError as exc:
@@ -796,7 +942,6 @@ async def _handle_check_status(input: dict, context: ToolContext) -> str:
 
         return "\n".join(lines)
 
-    # List all campaigns
     campaigns = await svc.list_campaigns(context.project_id)
     if not campaigns:
         return "No fuzzing campaigns found for this project."
@@ -825,7 +970,6 @@ async def _handle_stop_campaign(input: dict, context: ToolContext) -> str:
 
     svc = FuzzingService(context.db)
     try:
-        from uuid import UUID
         campaign = await svc.stop_campaign(UUID(campaign_id), context.project_id)
         await context.db.commit()
     except ValueError as exc:
@@ -849,7 +993,6 @@ async def _handle_triage_crash(input: dict, context: ToolContext) -> str:
 
     svc = FuzzingService(context.db)
     try:
-        from uuid import UUID
         crash = await svc.triage_crash(UUID(campaign_id), UUID(crash_id), context.project_id)
         await context.db.commit()
     except ValueError as exc:
@@ -874,15 +1017,43 @@ async def _handle_triage_crash(input: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _inspect_fuzzing_container(container_id: str) -> dict:
+    """Blocking Docker inspection helper run in a worker thread."""
+    import docker
+    import docker.errors
+
+    client = docker.from_env()
+    try:
+        container = client.containers.get(container_id)
+        afl_log = ""
+        log_result = container.exec_run(["tail", "-100", "/opt/fuzzing/afl.log"])
+        if log_result.exit_code == 0 and log_result.output:
+            afl_log = log_result.output.decode("utf-8", errors="replace")
+
+        afl_running = FuzzingService._is_afl_running(container)
+        qemu_result = container.exec_run(["sh", "-c", "pgrep -f afl-qemu-trace"])
+        qemu_running = qemu_result.exit_code == 0
+
+        return {
+            "found": True,
+            "afl_log": afl_log,
+            "afl_running": afl_running,
+            "qemu_running": qemu_running,
+        }
+    except docker.errors.NotFound:
+        return {"found": False}
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+
 async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
     """Diagnose a fuzzing campaign for performance issues."""
     campaign_id = input.get("campaign_id")
     if not campaign_id:
         return "Error: campaign_id is required."
-
-    from uuid import UUID
-    import docker
-    import docker.errors
 
     svc = FuzzingService(context.db)
     try:
@@ -903,7 +1074,6 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
     issues: list[str] = []
     recommendations: list[str] = []
 
-    # --- Check 1: Campaign status ---
     if campaign.status == "error":
         lines.append(f"  ERROR: {campaign.error_message or 'unknown error'}")
         issues.append("Campaign is in error state")
@@ -916,53 +1086,37 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
         lines.append("  Campaign is not running.")
         issues.append("Campaign is stopped — no live data available")
 
-    # --- Check 2: AFL++ log from container ---
     afl_log = ""
-    afl_process_running = False
     if campaign.container_id and campaign.status == "running":
         try:
-            client = docker.from_env()
-            container = client.containers.get(campaign.container_id)
-
-            # Read AFL++ log
-            log_result = container.exec_run(
-                ["tail", "-100", "/opt/fuzzing/afl.log"]
+            diag = await asyncio.to_thread(
+                _inspect_fuzzing_container, campaign.container_id
             )
-            if log_result.exit_code == 0:
-                afl_log = log_result.output.decode("utf-8", errors="replace")
+            if not diag.get("found"):
+                lines.append("  Container: NOT FOUND (may have been removed)")
+                issues.append("Container no longer exists")
+            else:
+                afl_log = diag.get("afl_log", "")
+                afl_process_running = bool(diag.get("afl_running"))
+                qemu_running = bool(diag.get("qemu_running"))
 
-            # Check if AFL++ process is running
-            ps_result = container.exec_run(["sh", "-c", "pgrep -f afl-fuzz"])
-            afl_process_running = ps_result.exit_code == 0
-
-            # Check if QEMU trace process is running
-            qemu_result = container.exec_run(
-                ["sh", "-c", "pgrep -f afl-qemu-trace"]
-            )
-            qemu_running = qemu_result.exit_code == 0
-
-            lines.append("  Container: running")
-            lines.append(
-                f"  AFL++ process: {'running' if afl_process_running else 'NOT running'}"
-            )
-            lines.append(
-                f"  QEMU trace: {'running' if qemu_running else 'NOT running'}"
-            )
-
-            if not afl_process_running:
-                issues.append("AFL++ process is not running in the container")
-                recommendations.append(
-                    "AFL++ crashed or failed to start. Check the log output below "
-                    "for details. You may need to stop and restart with different settings."
+                lines.append("  Container: running")
+                lines.append(
+                    f"  AFL++ process: {'running' if afl_process_running else 'NOT running'}"
+                )
+                lines.append(
+                    f"  QEMU trace: {'running' if qemu_running else 'NOT running'}"
                 )
 
-        except docker.errors.NotFound:
-            lines.append("  Container: NOT FOUND (may have been removed)")
-            issues.append("Container no longer exists")
+                if not afl_process_running:
+                    issues.append("AFL++ process is not running in the container")
+                    recommendations.append(
+                        "AFL++ crashed or failed to start. Check the log output below "
+                        "for details. You may need to stop and restart with different settings."
+                    )
         except Exception as exc:
             lines.append(f"  Container check failed: {exc}")
 
-    # --- Check 3: Coverage analysis ---
     total_execs = stats.get("total_execs", 0)
     execs_per_sec = stats.get("execs_per_sec", 0)
     bitmap_cvg = stats.get("bitmap_cvg", "N/A")
@@ -980,7 +1134,6 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
         lines.append(f"    Crashes: {saved_crashes}")
         lines.append(f"    Hangs: {saved_hangs}")
 
-    # Zero executions
     if campaign.status == "running" and total_execs == 0:
         issues.append("Zero executions — AFL++ may have failed to start")
         recommendations.append(
@@ -989,7 +1142,6 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
             "QEMU_LD_PREFIX), or architecture mismatch."
         )
 
-    # Flat coverage detection (100 execs is enough to detect a problem)
     if total_execs > 100:
         cvg_str = str(bitmap_cvg).replace("%", "").strip()
         try:
@@ -999,7 +1151,6 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
                     f"Very low coverage ({bitmap_cvg}) after {total_execs} executions"
                 )
                 if not config.get("desock"):
-                    # Check if this might be a network binary
                     fw_result = await context.db.execute(
                         select(Firmware).where(Firmware.id == campaign.firmware_id)
                     )
@@ -1032,7 +1183,6 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
         except (ValueError, TypeError):
             pass
 
-    # High hang count
     if saved_hangs > 10 and saved_hangs > saved_crashes:
         issues.append(f"High hang count ({saved_hangs}) — binary may be timing out")
         recommendations.append(
@@ -1041,9 +1191,7 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
             "Try increasing timeout_per_exec (e.g., 5000 or 10000)."
         )
 
-    # --- Check 4: AFL++ log output ---
     if afl_log:
-        # Look for known error patterns
         if "PROGRAM ABORT" in afl_log:
             issues.append("AFL++ aborted — see log for details")
         if "No instrumentation detected" in afl_log:
@@ -1064,7 +1212,6 @@ async def _handle_diagnose_campaign(input: dict, context: ToolContext) -> str:
         for log_line in afl_log.strip().split("\n")[-30:]:
             lines.append(f"    {log_line}")
 
-    # --- Summary ---
     lines.append("")
     if issues:
         lines.append("ISSUES FOUND:")

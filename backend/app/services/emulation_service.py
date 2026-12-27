@@ -9,6 +9,7 @@ import io
 import logging
 import os
 import platform
+import posixpath
 import re
 import shlex
 import tarfile
@@ -118,6 +119,11 @@ _MARKER_RE = re.compile(r"FIRMWAREGUARD_(?:START|END)_FGE\w+")
 # Regex to strip serial timeout markers with optional newline
 _TIMEOUT_RE = re.compile(r"FIRMWAREGUARD_SERIAL_TIMEOUT\r?\n?")
 
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INIT_PATH_RE = re.compile(r"^/[a-zA-Z0-9._/-]+$")
+_EMULATION_PIDS_LIMIT = 256
+_STARTING_STALE_SECONDS = 600
+
 
 def _validate_kernel_file(path: str) -> tuple[bool, str]:
     """Check whether a file looks like a valid kernel image by inspecting magic bytes.
@@ -220,12 +226,12 @@ class EmulationService:
         for rel in candidates:
             if not rel:
                 continue
-            # Lexical traversal check (never follow firmware-internal absolute symlinks)
-            norm_rel = os.path.normpath("/" + rel).lstrip("/")
+            # Lexical traversal check using POSIX semantics (never follow firmware-internal absolute symlinks)
+            norm_rel = posixpath.normpath("/" + rel).lstrip("/")
             if norm_rel in ("", ".") or norm_rel.startswith(".."):
                 raise ValueError(f"Path traversal detected in binary_path: {binary_path}")
 
-            full_path = os.path.normpath(os.path.join(root, norm_rel))
+            full_path = os.path.normpath(os.path.join(root, *norm_rel.split("/")))
             if not (full_path == root or full_path.startswith(root + os.sep)):
                 raise ValueError(f"Path traversal detected in binary_path: {binary_path}")
 
@@ -275,10 +281,17 @@ class EmulationService:
 
         binfmt_name, registration = entry
 
-        # Check local flag file — avoids running a privileged container on
-        # every emulation start.  The flag persists within this backend
-        # container's lifetime (cleared on container restart).
+        # Skip privileged spawn if already registered in kernel or cached locally
         flag_file = f"/tmp/.binfmt_registered_{binfmt_name}"
+        if os.path.exists(f"/proc/sys/fs/binfmt_misc/{binfmt_name}"):
+            try:
+                with open(flag_file, "w") as f:
+                    f.write("1")
+            except OSError:
+                pass
+            logger.debug("binfmt_misc already registered in kernel: %s", binfmt_name)
+            return
+
         if os.path.exists(flag_file):
             logger.debug("binfmt_misc already registered (cached): %s", binfmt_name)
             return
@@ -290,14 +303,6 @@ class EmulationService:
 
         client = self._get_docker_client()
         try:
-            # Run a short-lived privileged container that:
-            # 1. Mounts binfmt_misc (Docker containers don't see the host's mount)
-            # 2. Checks if the entry already exists (idempotent)
-            # 3. Registers if needed
-            # Must be privileged because Docker's default seccomp profile blocks
-            # writes to /proc/sys even with the SYS_ADMIN capability.
-            # The F flag causes the kernel to open /usr/bin/qemu-{arch}-static
-            # from within this container's filesystem and cache the fd.
             result = client.containers.run(
                 image=self._settings.emulation_image,
                 command=[
@@ -310,6 +315,7 @@ class EmulationService:
                     "&& echo REGISTERED || echo FAILED; "
                     "fi",
                 ],
+                user="0:0",
                 remove=True,
                 privileged=True,
             )
@@ -317,12 +323,11 @@ class EmulationService:
             output = result.decode("utf-8", errors="replace").strip()
 
             if "REGISTERED" in output or "ALREADY_REGISTERED" in output:
-                # Create flag file so subsequent calls skip the privileged container
                 try:
                     with open(flag_file, "w") as f:
                         f.write("1")
                 except OSError:
-                    pass  # Non-critical — just means we'll check again next time
+                    pass
                 logger.info("binfmt_misc for %s: %s", binfmt_name, output)
             else:
                 logger.warning(
@@ -338,6 +343,11 @@ class EmulationService:
                 binfmt_name,
                 exc,
             )
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     async def _count_active_sessions(self, project_id: UUID) -> int:
         result = await self.db.scalar(
@@ -382,6 +392,21 @@ class EmulationService:
         if mode == "user" and not binary_path:
             raise ValueError("binary_path is required for user-mode emulation")
 
+        if init_path and not _INIT_PATH_RE.match(init_path):
+            raise ValueError(
+                f"Invalid init_path '{init_path}': must be an absolute path without spaces or shell metacharacters"
+            )
+
+        validated_pfs: list[dict] = []
+        for pf in port_forwards or []:
+            host_p = int(pf.get("host", 0))
+            guest_p = int(pf.get("guest", 0))
+            if not (1 <= host_p <= 65535) or not (1 <= guest_p <= 65535):
+                raise ValueError(
+                    f"Invalid port forward {host_p}:{guest_p} — ports must be in 1..65535"
+                )
+            validated_pfs.append({"host": host_p, "guest": guest_p})
+
         # Validate and normalize binary_path against extracted root
         if binary_path:
             binary_path = self._normalize_binary_path(firmware.extracted_path, binary_path)
@@ -410,7 +435,7 @@ class EmulationService:
             binary_path=binary_path,
             arguments=arguments,
             architecture=arch,
-            port_forwards=port_forwards or [],
+            port_forwards=validated_pfs,
         )
         self.db.add(session)
         await self.db.flush()
@@ -458,6 +483,7 @@ class EmulationService:
         # Find our own container by hostname (Docker sets HOSTNAME to container ID)
         hostname = os.environ.get("HOSTNAME", "")
         if not hostname:
+            client.close()
             return real_path
 
         try:
@@ -485,6 +511,11 @@ class EmulationService:
                 "Could not inspect own container for path translation: %s",
                 real_path,
             )
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
         # Path is not on any Docker mount — baked into the container image
         return None
@@ -940,6 +971,8 @@ done
         BusyBox v1.01 `msh` as well as modern `ash`/`dash`/`bash`.
         """
         if original_init:
+            if not _INIT_PATH_RE.match(original_init):
+                raise ValueError(f"Invalid init_path: {original_init}")
             exec_line = f"exec {original_init}"
         else:
             exec_line = (
@@ -1076,23 +1109,33 @@ done
         # into an ephemeral /firmware directory inside the container so emulation
         # NEVER mutates the original extracted firmware filesystem on disk.
         real_path = os.path.realpath(extracted_path)
-        host_path = self._resolve_host_path(real_path)
+        host_path = await asyncio.to_thread(self._resolve_host_path, real_path)
         use_docker_cp = host_path is None
 
         volumes = {}
         if not use_docker_cp:
             volumes[host_path] = {"bind": "/firmware_src", "mode": "ro"}
 
-        # Build port bindings for system mode
-        port_bindings = {}
+        # Build loopback-only port bindings for system mode.
+        # Map privileged host ports (<1024) to unprivileged container listener ports
+        # (>=20000) so non-root `emulator` can bind socat without CAP_NET_BIND_SERVICE.
+        port_bindings: dict[str, list[dict[str, str]]] = {}
+        container_pf_pairs: list[str] = []
+        used_container_ports: set[int] = {1234}
         if session.port_forwards:
             for pf in session.port_forwards:
-                host_ = pf.get("host", 0)
-                if host_:
-                    # QEMU listens on the host port INSIDE the container
-                    # (hostfwd=tcp::HOST_PORT-:GUEST_PORT), so Docker must
-                    # map the same port on both sides: host:PORT → container:PORT
-                    port_bindings[f"{host_}/tcp"] = [{"HostPort": str(host_)}]
+                host_p = int(pf.get("host", 0))
+                guest_p = int(pf.get("guest", 0))
+                if not (1 <= host_p <= 65535) or not (1 <= guest_p <= 65535):
+                    continue
+                c_port = host_p if host_p >= 1024 else 20000 + host_p
+                while c_port in used_container_ports and c_port < 65535:
+                    c_port += 1
+                used_container_ports.add(c_port)
+                port_bindings[f"{c_port}/tcp"] = [
+                    {"HostIp": "127.0.0.1", "HostPort": str(host_p)}
+                ]
+                container_pf_pairs.append(f"{c_port}:{guest_p}")
 
         # Resolve kernel path for system mode (backend-side path)
         kernel_backend_path = None
@@ -1104,20 +1147,17 @@ done
                 kernel_name=kernel_name,
                 firmware_kernel_path=firmware_kernel_path,
             )
-            # Look for companion initrd
             initrd_backend_path = self._find_initrd(
                 kernel_backend_path, kernel_name
             )
             if initrd_backend_path:
                 logger.info("Found initrd: %s", initrd_backend_path)
-            # Look for companion dtb
             dtb_backend_path = self._find_dtb(
                 kernel_backend_path, kernel_name
             )
             if dtb_backend_path:
                 logger.info("Found dtb: %s", dtb_backend_path)
 
-        # Container-internal path where the kernel will be placed
         CONTAINER_KERNEL_PATH = "/tmp/kernel"
 
         common_labels = {
@@ -1126,22 +1166,37 @@ done
             "firmwareguard.mode": session.mode,
         }
 
-        container = await asyncio.to_thread(
-            client.containers.run,
-            image=settings.emulation_image,
-            command=["sleep", "infinity"],
-            detach=True,
-            volumes=volumes or None,
-            ports=port_bindings or None,
-            mem_limit=f"{settings.emulation_memory_limit_mb}m",
-            nano_cpus=int(settings.emulation_cpu_limit * 1e9),
-            privileged=False,
-            cap_add=["SYS_ADMIN"],
-            network_mode="bridge",
-            labels=common_labels,
-        )
+        # Hardened container options:
+        # - NEVER grant CAP_SYS_ADMIN (prevents container escape).
+        # - Attach to configured isolated emulation network (not hardcoded "bridge").
+        # - Drop ALL caps, set no-new-privileges and pids_limit.
+        # - System-mode runs completely unprivileged as non-root `emulator`.
+        # - User-mode keeps only minimal chroot caps (no SYS_ADMIN) so chroot works.
+        run_kwargs: dict = {
+            "image": settings.emulation_image,
+            "command": ["sleep", "infinity"],
+            "detach": True,
+            "volumes": volumes or None,
+            "ports": port_bindings or None,
+            "mem_limit": f"{settings.emulation_memory_limit_mb}m",
+            "nano_cpus": int(settings.emulation_cpu_limit * 1e9),
+            "pids_limit": _EMULATION_PIDS_LIMIT,
+            "privileged": False,
+            "cap_drop": ["ALL"],
+            "security_opt": ["no-new-privileges:true"],
+            "network": settings.emulation_network,
+            "labels": common_labels,
+        }
+        if session.mode == "user":
+            run_kwargs["user"] = "0:0"
+            run_kwargs["cap_add"] = ["SYS_CHROOT", "DAC_OVERRIDE", "FOWNER", "CHOWN"]
+        else:
+            run_kwargs["user"] = "emulator"
 
+        container = None
         try:
+            container = await asyncio.to_thread(client.containers.run, **run_kwargs)
+
             if use_docker_cp:
                 await asyncio.to_thread(container.exec_run, ["mkdir", "-p", "/firmware"])
                 logger.info("Copying firmware to emulation container via tar stream: %s", real_path)
@@ -1149,7 +1204,11 @@ done
             else:
                 copy_res = await asyncio.to_thread(
                     container.exec_run,
-                    ["sh", "-c", "mkdir -p /firmware && cp -a /firmware_src/. /firmware/"],
+                    [
+                        "sh", "-c",
+                        "mkdir -p /firmware && "
+                        "(cp -rP /firmware_src/. /firmware/ 2>/dev/null || cp -a /firmware_src/. /firmware/)",
+                    ],
                 )
                 if copy_res.exit_code != 0:
                     err_out = copy_res.output.decode("utf-8", errors="replace").strip()
@@ -1163,8 +1222,8 @@ done
                 self._inject_stub_libraries, container, session.architecture, stub_profile
             )
 
-            # For user mode, register binfmt_misc, prepare chroot, and execute the
-            # requested binary_path + arguments with output captured to /tmp/qemu-user.log.
+            # For user mode, register binfmt_misc, prepare chroot (without SYS_ADMIN mounts),
+            # and execute the requested binary_path + arguments with output captured to /tmp/qemu-user.log.
             if session.mode == "user":
                 await asyncio.to_thread(self._ensure_binfmt_misc, session.architecture or "arm")
                 arch = session.architecture or "arm"
@@ -1173,17 +1232,15 @@ done
                     container.exec_run,
                     [
                         "sh", "-c",
-                        f"cp $(which {qemu_bin}) /firmware/{qemu_bin} && "
-                        f"chmod +x /firmware/{qemu_bin}",
+                        f"cp $(command -v {shlex.quote(qemu_bin)}) /firmware/{shlex.quote(qemu_bin)} && "
+                        f"chmod +x /firmware/{shlex.quote(qemu_bin)}",
                     ],
                 )
                 await asyncio.to_thread(
                     container.exec_run,
                     [
                         "sh", "-c",
-                        "mkdir -p /firmware/proc /firmware/dev /firmware/tmp /firmware/sys && "
-                        "mount -t proc proc /firmware/proc 2>/dev/null || true && "
-                        "mount --bind /dev /firmware/dev 2>/dev/null || true",
+                        "mkdir -p /firmware/proc /firmware/dev /firmware/tmp /firmware/sys",
                     ],
                 )
                 if session.binary_path:
@@ -1259,11 +1316,7 @@ done
                     stub_paths,
                 )
 
-                pf_str = ""
-                if session.port_forwards:
-                    pf_str = ",".join(
-                        f"{pf['host']}:{pf['guest']}" for pf in session.port_forwards
-                    )
+                pf_str = ",".join(container_pf_pairs)
                 cmd = [
                     "/opt/scripts/start-system-mode.sh",
                     session.architecture or "arm",
@@ -1281,11 +1334,17 @@ done
 
             return container.id
         except Exception:
-            try:
-                await asyncio.to_thread(container.remove, force=True)
-            except Exception:
-                logger.debug("Failed to clean up container after startup error", exc_info=True)
+            if container is not None:
+                try:
+                    await asyncio.to_thread(container.remove, force=True)
+                except Exception:
+                    logger.debug("Failed to clean up container after startup error", exc_info=True)
             raise
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
     @staticmethod
     def _launch_user_binary(
@@ -1348,9 +1407,11 @@ done
 
             # Check if the container itself is still running
             try:
-                container.reload()
+                await asyncio.to_thread(container.reload)
                 if container.status not in ("running", "created"):
-                    log = self._read_container_qemu_log(container, quiet=True)
+                    log = await asyncio.to_thread(
+                        self._read_container_qemu_log, container, 8000, True
+                    )
                     raise RuntimeError(
                         f"Emulation container exited during startup.\n\n"
                         f"--- QEMU log ---\n{log}"
@@ -1359,10 +1420,9 @@ done
                 raise RuntimeError("Emulation container disappeared during startup")
 
             # Check if either the startup script or QEMU process is alive.
-            # During ext4 creation, only the script runs. After exec, only
-            # QEMU runs. If neither is found, something failed.
             try:
-                result = container.exec_run(
+                result = await asyncio.to_thread(
+                    container.exec_run,
                     ["sh", "-c",
                      "pgrep -f 'qemu-system' >/dev/null 2>&1 && echo qemu || "
                      "(pgrep -f 'start-system-mode' >/dev/null 2>&1 && echo script || echo none)"],
@@ -1373,26 +1433,29 @@ done
                     qemu_was_seen = True
                 elif output == "none":
                     if qemu_was_seen:
-                        # QEMU was running but now it's gone — it crashed
-                        log = self._read_container_qemu_log(container)
+                        log = await asyncio.to_thread(
+                            self._read_container_qemu_log, container
+                        )
                         raise RuntimeError(
                             f"QEMU process exited during startup.\n\n"
                             f"--- QEMU log ---\n{log}"
                         )
                     elif i > 15:
-                        # Neither script nor QEMU found after 15s — something is wrong
-                        log = self._read_container_qemu_log(container)
+                        log = await asyncio.to_thread(
+                            self._read_container_qemu_log, container
+                        )
                         raise RuntimeError(
                             f"Neither startup script nor QEMU found after {i}s.\n\n"
                             f"--- QEMU log ---\n{log}"
                         )
-                    # else: still early, script may not have started yet
             except docker.errors.APIError:
                 pass  # Container may be in a transient state
 
             # Check if the serial socket appeared (means QEMU is up and listening)
             try:
-                result = container.exec_run(["test", "-S", "/tmp/qemu-serial.sock"])
+                result = await asyncio.to_thread(
+                    container.exec_run, ["test", "-S", "/tmp/qemu-serial.sock"]
+                )
                 if result.exit_code == 0:
                     logger.info("QEMU serial socket ready after %ds", i + 1)
                     return  # QEMU is healthy
@@ -1523,35 +1586,59 @@ done
             ]
         return ["chroot", "/firmware", f"/{qemu_bin}", "/bin/sh"]
 
-    async def stop_session(self, session_id: UUID) -> EmulationSession:
-        """Stop an emulation session and remove its container."""
-        result = await self.db.execute(
-            select(EmulationSession).where(EmulationSession.id == session_id)
-        )
+    async def _get_session(
+        self, session_id: UUID, project_id: UUID | None = None
+    ) -> EmulationSession:
+        query = select(EmulationSession).where(EmulationSession.id == session_id)
+        if project_id is not None:
+            query = query.where(EmulationSession.project_id == project_id)
+        result = await self.db.execute(query)
         session = result.scalar_one_or_none()
         if not session:
             raise ValueError("Session not found")
+        return session
 
-        if session.status == "stopped":
+    async def stop_session(
+        self, session_id: UUID, project_id: UUID | None = None
+    ) -> EmulationSession:
+        """Stop an emulation session and remove its container."""
+        session = await self._get_session(session_id, project_id=project_id)
+
+        if session.status == "stopped" and not session.container_id:
             return session
 
-        # Stop and remove the Docker container (even for errored sessions if still present)
+        removed = True
         if session.container_id:
             def _stop_and_remove(cid: str) -> None:
                 client = self._get_docker_client()
-                container = client.containers.get(cid)
-                container.stop(timeout=5)
-                container.remove(force=True)
+                try:
+                    container = client.containers.get(cid)
+                    container.stop(timeout=5)
+                    container.remove(force=True)
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
 
             try:
                 await asyncio.to_thread(_stop_and_remove, session.container_id)
             except docker.errors.NotFound:
                 logger.info("Container already removed: %s", session.container_id)
             except Exception:
+                removed = False
                 logger.exception("Error stopping container: %s", session.container_id)
 
-        if session.status != "error":
-            session.status = "stopped"
+        if removed:
+            if session.status != "error":
+                session.status = "stopped"
+            session.container_id = None
+        else:
+            # Preserve container_id so cleanup_orphaned_containers() retries removal
+            session.status = "error"
+            session.error_message = (
+                "Failed to stop/remove emulation container; scheduled for orphan cleanup"
+            )
         session.stopped_at = datetime.now(timezone.utc)
         await self.db.flush()
         return session
@@ -1562,14 +1649,10 @@ done
         command: str,
         timeout: int = 30,
         environment: dict[str, str] | None = None,
+        project_id: UUID | None = None,
     ) -> dict:
         """Execute a command inside a running emulation session."""
-        result = await self.db.execute(
-            select(EmulationSession).where(EmulationSession.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        if not session:
-            raise ValueError("Session not found")
+        session = await self._get_session(session_id, project_id=project_id)
 
         if session.status != "running":
             raise ValueError(f"Session is not running (status: {session.status})")
@@ -1579,104 +1662,92 @@ done
 
         client = self._get_docker_client()
         try:
-            container = client.containers.get(session.container_id)
-        except docker.errors.NotFound:
-            session.status = "error"
-            session.error_message = "Container not found"
-            await self.db.flush()
-            raise ValueError("Container not found — session may have been terminated")
+            try:
+                container = await asyncio.to_thread(
+                    client.containers.get, session.container_id
+                )
+            except docker.errors.NotFound:
+                session.status = "error"
+                session.error_message = "Container not found"
+                session.container_id = None
+                await self.db.flush()
+                raise ValueError("Container not found — session may have been terminated")
 
-        # Build exec command.
-        # User mode: chroot into /firmware so all firmware paths work naturally.
-        # The qemu-static binary was copied into /firmware/ during session start.
-        # System mode: send command through QEMU's serial console socket.
-        #
-        # Environment variables are prepended as shell exports so they're
-        # available to the command inside the chroot/emulated system.
-        env_prefix = ""
-        if environment:
-            exports = " ".join(
-                f"export {shlex.quote(k)}={shlex.quote(v)};"
-                for k, v in environment.items()
-            )
-            env_prefix = exports + " "
+            # Use Bourne/BusyBox msh-compatible `K=V; export K;` syntax (not `export K=V;`)
+            env_prefix = ""
+            if environment:
+                parts: list[str] = []
+                for k, v in environment.items():
+                    if not _ENV_NAME_RE.match(str(k)):
+                        raise ValueError(f"Invalid environment variable name: {k}")
+                    parts.append(f"{k}={shlex.quote(str(v))}; export {k};")
+                if parts:
+                    env_prefix = " ".join(parts) + " "
 
-        if session.mode == "user":
-            arch = session.architecture or "arm"
-            qemu_bin = QEMU_USER_BIN_MAP.get(arch, "qemu-arm-static")
-            exec_cmd = [
-                "timeout", str(timeout),
-                "chroot", "/firmware",
-                f"/{qemu_bin}", "/bin/sh", "-c", env_prefix + command,
-            ]
-        else:
-            # System mode: use serial-exec.sh to send commands through the
-            # QEMU serial console socket with proper output capture.
-            # The script wraps the command in unique markers, keeps the socat
-            # connection alive until output is captured, and extracts the
-            # guest command's stdout and exit code.
-            full_cmd = env_prefix + command if env_prefix else command
-            exec_cmd = [
-                "/opt/scripts/serial-exec.sh",
-                full_cmd,
-                str(timeout),
-            ]
+            if session.mode == "user":
+                arch = session.architecture or "arm"
+                qemu_bin = QEMU_USER_BIN_MAP.get(arch, "qemu-arm-static")
+                exec_cmd = [
+                    "timeout", str(timeout),
+                    "chroot", "/firmware",
+                    f"/{qemu_bin}", "/bin/sh", "-c", env_prefix + command,
+                ]
+            else:
+                full_cmd = env_prefix + command if env_prefix else command
+                exec_cmd = [
+                    "/opt/scripts/serial-exec.sh",
+                    full_cmd,
+                    str(timeout),
+                ]
 
-        try:
-            exec_result = await asyncio.to_thread(container.exec_run, exec_cmd, demux=True)
+            try:
+                exec_result = await asyncio.to_thread(
+                    container.exec_run, exec_cmd, demux=True
+                )
 
-            stdout_bytes = exec_result.output[0] if exec_result.output[0] else b""
-            stderr_bytes = exec_result.output[1] if exec_result.output[1] else b""
-            exit_code = exec_result.exit_code
+                stdout_bytes = exec_result.output[0] if exec_result.output[0] else b""
+                stderr_bytes = exec_result.output[1] if exec_result.output[1] else b""
+                exit_code = exec_result.exit_code
 
-            # `timeout` and serial-exec.sh return exit code 124 for timeouts
-            timed_out = exit_code == 124
+                timed_out = exit_code == 124
 
-            stdout_str = stdout_bytes.decode("utf-8", errors="replace")
-            stderr_str = stderr_bytes.decode("utf-8", errors="replace")
+                stdout_str = stdout_bytes.decode("utf-8", errors="replace")
+                stderr_str = stderr_bytes.decode("utf-8", errors="replace")
 
-            # Strip ANSI escape codes and residual markers (safety net for
-            # anything serial-exec.sh misses or user-mode terminal output)
-            if session.mode == "system":
-                stdout_str = _ANSI_RE.sub("", stdout_str)
-                stdout_str = _MARKER_RE.sub("", stdout_str)
-                stderr_str = _ANSI_RE.sub("", stderr_str)
+                if session.mode == "system":
+                    stdout_str = _ANSI_RE.sub("", stdout_str)
+                    stdout_str = _MARKER_RE.sub("", stdout_str)
+                    stderr_str = _ANSI_RE.sub("", stderr_str)
 
-            # For system mode, the serial-exec.sh script outputs a timeout
-            # marker if no response was received from the guest
-            if session.mode == "system" and "FIRMWAREGUARD_SERIAL_TIMEOUT" in stdout_str:
-                # Strip the marker and return whatever raw serial output was captured
-                stdout_str = _TIMEOUT_RE.sub("", stdout_str).strip()
-                if not stderr_str:
-                    stderr_str = (
-                        "No response from serial console within timeout. "
-                        "The guest OS may still be booting or no shell is available."
-                    )
-                timed_out = True
+                if session.mode == "system" and "FIRMWAREGUARD_SERIAL_TIMEOUT" in stdout_str:
+                    stdout_str = _TIMEOUT_RE.sub("", stdout_str).strip()
+                    if not stderr_str:
+                        stderr_str = (
+                            "No response from serial console within timeout. "
+                            "The guest OS may still be booting or no shell is available."
+                        )
+                    timed_out = True
 
-            return {
-                "stdout": stdout_str,
-                "stderr": stderr_str,
-                "exit_code": exit_code if not timed_out else -1,
-                "timed_out": timed_out,
-            }
+                return {
+                    "stdout": stdout_str,
+                    "stderr": stderr_str,
+                    "exit_code": exit_code if not timed_out else -1,
+                    "timed_out": timed_out,
+                }
 
-        except Exception as exc:
-            raise ValueError(f"Command execution failed: {exc}")
+            except Exception as exc:
+                raise ValueError(f"Command execution failed: {exc}")
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
-    async def send_ctrl_c(self, session_id: UUID) -> dict:
-        """Send Ctrl-C to a running system-mode emulation session.
-
-        This kills any stuck foreground process on the serial console,
-        allowing subsequent commands to execute. Only works for system-mode
-        sessions (user-mode sessions don't have a serial console).
-        """
-        result = await self.db.execute(
-            select(EmulationSession).where(EmulationSession.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        if not session:
-            raise ValueError("Session not found")
+    async def send_ctrl_c(
+        self, session_id: UUID, project_id: UUID | None = None
+    ) -> dict:
+        """Send Ctrl-C to a running system-mode emulation session."""
+        session = await self._get_session(session_id, project_id=project_id)
         if session.status != "running":
             raise ValueError(f"Session is not running (status: {session.status})")
         if session.mode != "system":
@@ -1686,54 +1757,70 @@ done
 
         client = self._get_docker_client()
         try:
-            container = client.containers.get(session.container_id)
-        except docker.errors.NotFound:
-            session.status = "error"
-            session.error_message = "Container not found"
-            await self.db.flush()
-            raise ValueError("Container not found — session may have been terminated")
-
-        # Send Ctrl-C (\x03) followed by a newline to the serial socket
-        ctrl_c_cmd = [
-            "sh", "-c",
-            "printf '\\x03\\n' | socat - UNIX-CONNECT:/tmp/qemu-serial.sock",
-        ]
-        try:
-            exec_result = container.exec_run(ctrl_c_cmd, demux=True)
-            stdout = (exec_result.output[0] or b"").decode("utf-8", errors="replace")
-            return {
-                "success": exec_result.exit_code == 0,
-                "message": "Ctrl-C sent to serial console" if exec_result.exit_code == 0 else f"Failed: {stdout}",
-            }
-        except Exception as exc:
-            raise ValueError(f"Failed to send Ctrl-C: {exc}")
-
-    async def get_status(self, session_id: UUID) -> EmulationSession:
-        """Get the status of an emulation session, updating from Docker if running."""
-        result = await self.db.execute(
-            select(EmulationSession).where(EmulationSession.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        if not session:
-            raise ValueError("Session not found")
-
-        # If session claims to be running, verify with Docker
-        if session.status == "running" and session.container_id:
             try:
-                client = self._get_docker_client()
-                container = client.containers.get(session.container_id)
+                container = await asyncio.to_thread(
+                    client.containers.get, session.container_id
+                )
+            except docker.errors.NotFound:
+                session.status = "error"
+                session.error_message = "Container not found"
+                session.container_id = None
+                await self.db.flush()
+                raise ValueError("Container not found — session may have been terminated")
+
+            ctrl_c_cmd = [
+                "sh", "-c",
+                "printf '\\x03\\n' | socat - UNIX-CONNECT:/tmp/qemu-serial.sock",
+            ]
+            try:
+                exec_result = await asyncio.to_thread(
+                    container.exec_run, ctrl_c_cmd, demux=True
+                )
+                stdout = (exec_result.output[0] or b"").decode("utf-8", errors="replace")
+                return {
+                    "success": exec_result.exit_code == 0,
+                    "message": "Ctrl-C sent to serial console" if exec_result.exit_code == 0 else f"Failed: {stdout}",
+                }
+            except Exception as exc:
+                raise ValueError(f"Failed to send Ctrl-C: {exc}")
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
+
+    async def get_status(
+        self, session_id: UUID, project_id: UUID | None = None
+    ) -> EmulationSession:
+        """Get the status of an emulation session, updating from Docker if running."""
+        session = await self._get_session(session_id, project_id=project_id)
+
+        if session.status == "running" and session.container_id:
+            client = self._get_docker_client()
+            try:
+                container = await asyncio.to_thread(
+                    client.containers.get, session.container_id
+                )
                 if container.status not in ("running", "created"):
-                    # Container died — try to read QEMU log for diagnostics
-                    log = self._read_container_qemu_log(container, quiet=True)
+                    log = await asyncio.to_thread(
+                        self._read_container_qemu_log, container, 8000, True
+                    )
                     session.status = "error"
                     session.error_message = (
                         f"Emulation container exited unexpectedly.\n\n"
                         f"--- QEMU log ---\n{log}"
                     )
                     session.stopped_at = datetime.now(timezone.utc)
+                    try:
+                        await asyncio.to_thread(container.remove, force=True)
+                        session.container_id = None
+                    except Exception:
+                        logger.warning(
+                            "Failed to remove exited emulation container %s",
+                            session.container_id,
+                        )
                     await self.db.flush()
                 elif session.mode == "system":
-                    # Container is running, but check if QEMU (or its startup script) is alive
                     try:
                         check = await asyncio.to_thread(
                             container.exec_run,
@@ -1754,16 +1841,31 @@ done
                                 f"--- QEMU log ---\n{log}"
                             )
                             session.stopped_at = datetime.now(timezone.utc)
+                            # Reap the idle sleep-infinity container instead of leaking it
+                            try:
+                                await asyncio.to_thread(container.remove, force=True)
+                                session.container_id = None
+                            except Exception:
+                                logger.warning(
+                                    "Failed to remove dead-QEMU emulation container %s",
+                                    session.container_id,
+                                )
                             await self.db.flush()
                     except docker.errors.APIError:
-                        pass  # transient Docker error, don't update status
+                        pass
             except docker.errors.NotFound:
                 session.status = "stopped"
                 session.error_message = "Container no longer exists"
+                session.container_id = None
                 session.stopped_at = datetime.now(timezone.utc)
                 await self.db.flush()
             except Exception:
                 logger.exception("Error checking container status")
+            finally:
+                try:
+                    await asyncio.to_thread(client.close)
+                except Exception:
+                    pass
 
         return session
 
@@ -1776,36 +1878,36 @@ done
         )
         return list(result.scalars().all())
 
-    async def get_session_logs(self, session_id: UUID) -> str:
-        """Read QEMU startup logs from a session's container.
-
-        Works for both running and recently-stopped containers.
-        Returns the log text or an explanatory message.
-        """
-        result = await self.db.execute(
-            select(EmulationSession).where(EmulationSession.id == session_id)
-        )
-        session = result.scalar_one_or_none()
-        if not session:
-            raise ValueError("Session not found")
+    async def get_session_logs(
+        self, session_id: UUID, project_id: UUID | None = None
+    ) -> str:
+        """Read QEMU startup logs from a session's container."""
+        session = await self._get_session(session_id, project_id=project_id)
 
         if not session.container_id:
-            # No container — return stored error_message if available
             if session.error_message:
                 return session.error_message
             return "No container associated with this session — no logs available."
 
+        client = self._get_docker_client()
         try:
-            client = self._get_docker_client()
-            container = client.containers.get(session.container_id)
-            return self._read_container_qemu_log(container, max_bytes=8000)
+            container = await asyncio.to_thread(
+                client.containers.get, session.container_id
+            )
+            return await asyncio.to_thread(
+                self._read_container_qemu_log, container, 8000
+            )
         except docker.errors.NotFound:
-            # Container removed — return stored error_message
             if session.error_message:
                 return session.error_message
             return "Container has been removed — no logs available."
         except Exception as exc:
             return f"Failed to read logs: {exc}"
+        finally:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
 
     async def cleanup_expired(self) -> int:
         """Stop sessions that have exceeded the timeout. Returns count stopped."""
@@ -1830,6 +1932,113 @@ done
                     logger.exception("Failed to stop expired session: %s", session.id)
 
         return count
+
+    async def cleanup_orphaned_containers(self) -> int:
+        """Reconcile Docker containers labeled for emulation against DB state and reap orphans."""
+        def _list_labeled() -> list[tuple[str, dict[str, str], str]]:
+            client = self._get_docker_client()
+            try:
+                containers = client.containers.list(
+                    all=True,
+                    filters={"label": "firmwareguard.session_id"},
+                )
+                return [
+                    (c.id, dict(c.labels or {}), c.status or "")
+                    for c in containers
+                ]
+            finally:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        try:
+            labeled = await asyncio.to_thread(_list_labeled)
+        except Exception:
+            logger.debug("Could not list Docker emulation containers for orphan cleanup", exc_info=True)
+            return 0
+
+        if not labeled:
+            return 0
+
+        session_ids: set[UUID] = set()
+        for _, labels, _ in labeled:
+            sid_str = labels.get("firmwareguard.session_id", "")
+            try:
+                session_ids.add(UUID(sid_str))
+            except ValueError:
+                pass
+
+        db_sessions: dict[UUID, EmulationSession] = {}
+        if session_ids:
+            res = await self.db.execute(
+                select(EmulationSession).where(EmulationSession.id.in_(session_ids))
+            )
+            for sess in res.scalars().all():
+                db_sessions[sess.id] = sess
+
+        now_ts = datetime.now(timezone.utc).timestamp()
+        to_remove: list[tuple[str, EmulationSession | None]] = []
+
+        for docker_id, labels, status in labeled:
+            sess_obj: EmulationSession | None = None
+            try:
+                sess_uuid = UUID(labels.get("firmwareguard.session_id", ""))
+                sess_obj = db_sessions.get(sess_uuid)
+            except ValueError:
+                sess_obj = None
+
+            if sess_obj is None:
+                to_remove.append((docker_id, None))
+            elif sess_obj.status in ("stopped", "error"):
+                to_remove.append((docker_id, sess_obj))
+            elif sess_obj.container_id and sess_obj.container_id != docker_id:
+                to_remove.append((docker_id, None))
+            elif status not in ("running", "created"):
+                to_remove.append((docker_id, sess_obj))
+            elif (
+                sess_obj.status == "starting"
+                and sess_obj.created_at
+                and (now_ts - sess_obj.created_at.timestamp()) > _STARTING_STALE_SECONDS
+            ):
+                to_remove.append((docker_id, sess_obj))
+
+        removed = 0
+        if to_remove:
+            def _remove_ids(ids: list[str]) -> set[str]:
+                client = self._get_docker_client()
+                gone: set[str] = set()
+                try:
+                    for cid in ids:
+                        try:
+                            c = client.containers.get(cid)
+                            c.remove(force=True)
+                            gone.add(cid)
+                        except docker.errors.NotFound:
+                            gone.add(cid)
+                        except Exception:
+                            logger.warning("Failed to reap orphaned emulation container %s", cid)
+                finally:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+                return gone
+
+            gone_ids = await asyncio.to_thread(_remove_ids, [cid for cid, _ in to_remove])
+            for docker_id, sess_obj in to_remove:
+                if docker_id in gone_ids:
+                    removed += 1
+                    if sess_obj is not None and sess_obj.container_id == docker_id:
+                        sess_obj.container_id = None
+                        if sess_obj.status in ("running", "starting"):
+                            sess_obj.status = "error"
+                            sess_obj.error_message = "Container reaped by orphan cleanup"
+                            sess_obj.stopped_at = datetime.now(timezone.utc)
+            if removed:
+                await self.db.flush()
+
+        return removed
 
     # ── Emulation Presets ──
 
@@ -1876,29 +2085,34 @@ done
         )
         return list(result.scalars().all())
 
-    async def get_preset(self, preset_id: UUID) -> EmulationPreset:
-        """Get a single emulation preset by ID."""
-        result = await self.db.execute(
-            select(EmulationPreset).where(EmulationPreset.id == preset_id)
-        )
+    async def get_preset(
+        self, preset_id: UUID, project_id: UUID | None = None
+    ) -> EmulationPreset:
+        """Get a single emulation preset by ID, optionally verifying project ownership."""
+        query = select(EmulationPreset).where(EmulationPreset.id == preset_id)
+        if project_id is not None:
+            query = query.where(EmulationPreset.project_id == project_id)
+        result = await self.db.execute(query)
         preset = result.scalar_one_or_none()
         if not preset:
             raise ValueError("Preset not found")
         return preset
 
     async def update_preset(
-        self, preset_id: UUID, updates: dict
+        self, preset_id: UUID, updates: dict, project_id: UUID | None = None
     ) -> EmulationPreset:
         """Update an existing emulation preset."""
-        preset = await self.get_preset(preset_id)
+        preset = await self.get_preset(preset_id, project_id=project_id)
         for key, value in updates.items():
             if value is not None and hasattr(preset, key):
                 setattr(preset, key, value)
         await self.db.flush()
         return preset
 
-    async def delete_preset(self, preset_id: UUID) -> None:
+    async def delete_preset(
+        self, preset_id: UUID, project_id: UUID | None = None
+    ) -> None:
         """Delete an emulation preset."""
-        preset = await self.get_preset(preset_id)
+        preset = await self.get_preset(preset_id, project_id=project_id)
         await self.db.delete(preset)
         await self.db.flush()

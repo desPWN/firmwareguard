@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 
 from elftools.elf.elffile import ELFFile
 
-from app.utils.sandbox import safe_walk, validate_path
+from app.utils.sandbox import PathTraversalError, is_within_root, safe_walk, validate_path
+
+_PRINTABLE_STRINGS_RE = re.compile(rb"[\x20-\x7e]{4,}")
 
 MAX_BINARIES_SCAN = 200
 MAX_BINARY_READ = 2 * 1024 * 1024  # 2MB for strings extraction across larger embedded daemons
@@ -309,8 +311,12 @@ class SbomService:
     def _validate(self, path: str) -> str:
         return validate_path(self.extracted_root, path)
 
-    def _abs_path(self, rel_path: str) -> str:
-        return os.path.join(self.extracted_root, rel_path.lstrip("/"))
+    def _abs_path(self, rel_path: str) -> str | None:
+        """Resolve *rel_path* inside extracted_root, returning None if it escapes the sandbox."""
+        try:
+            return self._validate(rel_path)
+        except PathTraversalError:
+            return None
 
     def generate_sbom(self) -> list[dict]:
         """Run all identification strategies and return component list.
@@ -397,15 +403,14 @@ class SbomService:
         opkg_paths = [
             "/usr/lib/opkg/status",
             "/var/lib/opkg/status",
-            "/usr/lib/opkg/info",
         ]
         for rel_path in opkg_paths:
             abs_path = self._abs_path(rel_path)
-            if os.path.isfile(abs_path):
+            if abs_path and os.path.isfile(abs_path):
                 self._parse_opkg_status(abs_path)
 
         dpkg_path = self._abs_path("/var/lib/dpkg/status")
-        if os.path.isfile(dpkg_path):
+        if dpkg_path and os.path.isfile(dpkg_path):
             self._parse_dpkg_status(dpkg_path)
 
     def _parse_opkg_status(self, abs_path: str) -> None:
@@ -523,11 +528,11 @@ class SbomService:
         """Detect Linux kernel version from modules directory and release files."""
         # Check /lib/modules/*/
         modules_dir = self._abs_path("/lib/modules")
-        if os.path.isdir(modules_dir):
+        if modules_dir and os.path.isdir(modules_dir):
             try:
                 for entry in os.listdir(modules_dir):
                     entry_path = os.path.join(modules_dir, entry)
-                    if os.path.isdir(entry_path) and re.match(r"\d+\.\d+", entry):
+                    if is_within_root(self.extracted_root, entry_path) and os.path.isdir(entry_path) and re.match(r"\d+\.\d+", entry):
                         # Extract base kernel version (strip local version suffix)
                         match = re.match(r"(\d+\.\d+\.\d+)", entry)
                         version = match.group(1) if match else entry
@@ -551,7 +556,7 @@ class SbomService:
         # Check /etc/os-release, /etc/openwrt_release for distro info
         for rel_file in ["/etc/os-release", "/etc/openwrt_release"]:
             abs_path = self._abs_path(rel_file)
-            if os.path.isfile(abs_path):
+            if abs_path and os.path.isfile(abs_path):
                 self._parse_os_release(abs_path, rel_file)
 
     def _parse_os_release(self, abs_path: str, rel_path: str) -> None:
@@ -597,7 +602,7 @@ class SbomService:
         for distro_id, marker_paths in FIRMWARE_MARKERS.items():
             for rel_path in marker_paths:
                 abs_path = self._abs_path(rel_path)
-                if not os.path.isfile(abs_path):
+                if not abs_path or not os.path.isfile(abs_path):
                     continue
                 try:
                     with open(abs_path, "r", errors="replace") as f:
@@ -652,16 +657,10 @@ class SbomService:
         checked_realpaths: set[str] = set()
 
         for candidate in candidates:
-            abs_path = self._abs_path(candidate)
-
-            # Resolve symlinks so we read the actual binary
-            try:
-                real_path = os.path.realpath(abs_path)
-            except OSError:
+            real_path = self._abs_path(candidate)
+            if not real_path:
                 continue
-
-            # Stay inside the extracted root
-            if not real_path.startswith(self.extracted_root):
+            if not is_within_root(self.extracted_root, real_path):
                 continue
             if not os.path.isfile(real_path):
                 continue
@@ -724,7 +723,7 @@ class SbomService:
 
         # Dynamic candidates from /lib directory listing
         lib_abs = self._abs_path("/lib")
-        if os.path.isdir(lib_abs):
+        if lib_abs and os.path.isdir(lib_abs):
             try:
                 for entry in os.listdir(lib_abs):
                     if entry.startswith(("ld-linux", "ld-musl-", "ld-uClibc")):
@@ -739,12 +738,10 @@ class SbomService:
         checked_realpaths: set[str] = set()
 
         for candidate in candidates:
-            abs_path = self._abs_path(candidate)
-            try:
-                real_path = os.path.realpath(abs_path)
-            except OSError:
+            real_path = self._abs_path(candidate)
+            if not real_path:
                 continue
-            if not real_path.startswith(self.extracted_root):
+            if not is_within_root(self.extracted_root, real_path):
                 continue
             if not os.path.isfile(real_path):
                 continue
@@ -885,12 +882,10 @@ class SbomService:
         checked_realpaths: set[str] = set()
 
         for probe in probe_paths:
-            abs_path = self._abs_path(probe)
-            try:
-                real_path = os.path.realpath(abs_path)
-            except OSError:
+            real_path = self._abs_path(probe)
+            if not real_path:
                 continue
-            if not real_path.startswith(self.extracted_root):
+            if not is_within_root(self.extracted_root, real_path):
                 continue
             if not os.path.isfile(real_path):
                 continue
@@ -954,18 +949,20 @@ class SbomService:
 
         for lib_dir in lib_dirs:
             abs_dir = self._abs_path(lib_dir)
-            if not os.path.isdir(abs_dir):
+            if not abs_dir or not os.path.isdir(abs_dir):
                 continue
 
             for dirpath, _dirs, files in safe_walk(abs_dir):
-                # Stay inside the extracted root
-                if not dirpath.startswith(self.extracted_root):
+                # Enforce realpath containment inside extracted_root
+                if not is_within_root(self.extracted_root, dirpath):
                     continue
 
                 for entry in files:
                     if ".so" not in entry:
                         continue
                     abs_path = os.path.join(dirpath, entry)
+                    if not is_within_root(self.extracted_root, abs_path):
+                        continue
                     if not os.path.isfile(abs_path):
                         continue
                     # Skip symlinks to avoid double-counting
@@ -1133,7 +1130,7 @@ class SbomService:
 
         for bin_dir in bin_dirs:
             abs_dir = self._abs_path(bin_dir)
-            if not os.path.isdir(abs_dir):
+            if not abs_dir or not os.path.isdir(abs_dir):
                 continue
             try:
                 entries = os.listdir(abs_dir)
@@ -1145,6 +1142,8 @@ class SbomService:
                     return
 
                 abs_path = os.path.join(abs_dir, entry)
+                if not is_within_root(self.extracted_root, abs_path):
+                    continue
                 if not os.path.isfile(abs_path):
                     continue
                 # Skip symlinks
@@ -1214,19 +1213,10 @@ class SbomService:
 
     @staticmethod
     def _extract_printable_strings(data: bytes, min_length: int = 4) -> list[bytes]:
-        """Extract printable ASCII strings from binary data."""
-        strings = []
-        current = bytearray()
-        for byte in data:
-            if 0x20 <= byte < 0x7F:
-                current.append(byte)
-            else:
-                if len(current) >= min_length:
-                    strings.append(bytes(current))
-                current = bytearray()
-        if len(current) >= min_length:
-            strings.append(bytes(current))
-        return strings
+        """Extract printable ASCII strings from binary data using C-backed regex."""
+        if min_length == 4:
+            return _PRINTABLE_STRINGS_RE.findall(data)
+        return re.findall(rb"[\x20-\x7e]{" + str(max(1, min_length)).encode("ascii") + rb",}", data)
 
     # ------------------------------------------------------------------
     # Post-processing: Annotate service risk levels
@@ -1243,7 +1233,7 @@ class SbomService:
 
         for daemon_dir in daemon_dirs:
             abs_dir = self._abs_path(daemon_dir)
-            if not os.path.isdir(abs_dir):
+            if not abs_dir or not os.path.isdir(abs_dir):
                 continue
             try:
                 entries = os.listdir(abs_dir)

@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback, useMemo } from 'react'
 import { useParams } from 'react-router-dom'
-import { Search, X, ArrowUp, ArrowDown } from 'lucide-react'
+import { Search, X, ArrowUp, ArrowDown, AlertCircle } from 'lucide-react'
 import { DotMatrixEmpty, PageLoadingSkeleton } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -23,9 +23,13 @@ type SortDir = 'asc' | 'desc'
 
 export default function FindingsPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <FindingsPageContent key={projectId} projectId={projectId} />
+}
 
+function FindingsPageContent({ projectId }: { projectId: string | undefined }) {
   const [findings, setFindings] = useState<Finding[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState('')
   const [severityFilter, setSeverityFilter] = useState<Severity | 'all'>('all')
@@ -34,20 +38,33 @@ export default function FindingsPage() {
   const [sortField, setSortField] = useState<SortField>('severity')
   const [sortDir, setSortDir] = useState<SortDir>('asc')
 
-  const fetchFindings = useCallback(async () => {
+  const fetchFindings = useCallback(async (isCancelled?: () => boolean) => {
     if (!projectId) return
+    setLoading(true)
+    setError(null)
     try {
       const data = await listFindings(projectId)
-      setFindings(data)
+      if (!isCancelled?.()) {
+        setFindings(data)
+      }
     } catch (err) {
-      console.error('Failed to load findings:', err)
+      if (!isCancelled?.()) {
+        const msg =
+          (err as { response?: { data?: { detail?: string } } })?.response?.data?.detail ||
+          (err instanceof Error ? err.message : 'Failed to load findings')
+        setError(msg)
+      }
     } finally {
-      setLoading(false)
+      if (!isCancelled?.()) setLoading(false)
     }
   }, [projectId])
 
   useEffect(() => {
-    fetchFindings()
+    let cancelled = false
+    void fetchFindings(() => cancelled)
+    return () => {
+      cancelled = true
+    }
   }, [fetchFindings])
 
   const filteredFindings = useMemo(() => {
@@ -80,15 +97,12 @@ export default function FindingsPage() {
       })
   }, [findings, searchQuery, severityFilter, statusFilter, sourceFilter, sortField, sortDir])
 
-  // Auto-select first visible finding so the detail pane is immediately useful
-  useEffect(() => {
-    if (filteredFindings.length === 0) {
-      if (selectedId !== null) setSelectedId(null)
-      return
+  const effectiveSelectedId = useMemo(() => {
+    if (filteredFindings.length === 0) return null
+    if (selectedId && filteredFindings.some((f) => f.id === selectedId)) {
+      return selectedId
     }
-    if (!selectedId || !filteredFindings.some((f) => f.id === selectedId)) {
-      setSelectedId(filteredFindings[0].id)
-    }
+    return filteredFindings[0].id
   }, [filteredFindings, selectedId])
 
   const handleSelect = useCallback((finding: Finding) => {
@@ -109,9 +123,9 @@ export default function FindingsPage() {
       if (!projectId) return
       await deleteFinding(projectId, findingId)
       setFindings((prev) => prev.filter((f) => f.id !== findingId))
-      if (selectedId === findingId) setSelectedId(null)
+      setSelectedId((prev) => (prev === findingId ? null : prev))
     },
-    [projectId, selectedId],
+    [projectId],
   )
 
   const toggleSort = (field: SortField) => {
@@ -136,10 +150,28 @@ export default function FindingsPage() {
     statusFilter !== 'all' ||
     sourceFilter !== 'all'
 
-  const selectedFinding = filteredFindings.find((f) => f.id === selectedId) ?? null
+  const selectedFinding = filteredFindings.find((f) => f.id === effectiveSelectedId) ?? null
 
   if (loading) {
     return <PageLoadingSkeleton label="Loading findings." />
+  }
+
+  if (error) {
+    return (
+      <div
+        role="alert"
+        className="rounded-xl border border-destructive/35 bg-destructive/10 p-5 space-y-3"
+      >
+        <div className="flex items-center gap-2 text-sm font-medium text-rose-300">
+          <AlertCircle className="h-4 w-4 shrink-0" />
+          <span>Failed to load security findings</span>
+        </div>
+        <p className="text-xs text-muted-foreground">{error}</p>
+        <Button type="button" variant="outline" size="sm" onClick={() => void fetchFindings()}>
+          Retry
+        </Button>
+      </div>
+    )
   }
 
   const critCount = findings.filter((f) => f.severity === 'critical').length
@@ -309,7 +341,7 @@ export default function FindingsPage() {
               <div className="flex-1 overflow-y-auto">
                 <FindingsList
                   findings={filteredFindings}
-                  selectedId={selectedId}
+                  selectedId={effectiveSelectedId}
                   onSelect={handleSelect}
                   hasFilters={hasFilters}
                   onClearFilters={clearFilters}

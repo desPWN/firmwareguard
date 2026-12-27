@@ -24,6 +24,19 @@ import {
 } from '@/components/ui/coderabbit-loader'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 import { formatDate } from '@/utils/format'
 import {
@@ -86,16 +99,29 @@ function SeverityLabel({ severity }: { severity: Severity }) {
   )
 }
 
+function extractSbomError(err: unknown, fallback: string): string {
+  if (err && typeof err === 'object' && 'response' in err) {
+    const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail
+    if (detail) return detail
+  }
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
 export default function SbomPage() {
   const { projectId } = useParams<{ projectId: string }>()
+  return <SbomPageContent key={projectId} projectId={projectId} />
+}
 
+function SbomPageContent({ projectId }: { projectId: string | undefined }) {
   const [tab, setTab] = useState<Tab>('components')
   const [components, setComponents] = useState<SbomComponent[]>([])
   const [vulnerabilities, setVulnerabilities] = useState<SbomVulnerability[]>([])
   const [summary, setSummary] = useState<SbomSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [vulnsLoading, setVulnsLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const loadedProjectRef = useRef<string | null>(null)
+  const loadSeqRef = useRef(0)
   const [generating, setGenerating] = useState(false)
   const [scanning, setScanning] = useState(false)
   const [scanResult, setScanResult] = useState<VulnerabilityScanResult | null>(null)
@@ -104,7 +130,6 @@ export default function SbomPage() {
   const [sevFilter, setSevFilter] = useState<string | null>(null)
   const [resolutionFilter, setResolutionFilter] = useState<ResolutionFilter>('open')
   const [expandedComp, setExpandedComp] = useState<string | null>(null)
-  const [actionMenuId, setActionMenuId] = useState<string | null>(null)
   const [justificationDialog, setJustificationDialog] = useState<{
     vulnId: string
     status: VulnerabilityResolutionStatus
@@ -113,15 +138,18 @@ export default function SbomPage() {
 
   const loadData = useCallback(async () => {
     if (!projectId) return
+    const seq = ++loadSeqRef.current
     const isInitial = loadedProjectRef.current !== projectId
     if (isInitial) setLoading(true)
     else setVulnsLoading(true)
+    setError(null)
     try {
       if (isInitial) {
         const [comps, sbomSummary] = await Promise.all([
-          getSbomComponents(projectId).catch(() => []),
+          getSbomComponents(projectId),
           getVulnerabilitySummary(projectId).catch(() => null),
         ])
+        if (seq !== loadSeqRef.current) return
         setComponents(comps)
         setSummary(sbomSummary)
 
@@ -130,7 +158,8 @@ export default function SbomPage() {
           if (resolutionFilter !== 'all') {
             filters.resolution_status = resolutionFilter
           }
-          const vulns = await getVulnerabilities(projectId, filters).catch(() => [])
+          const vulns = await getVulnerabilities(projectId, filters)
+          if (seq !== loadSeqRef.current) return
           setVulnerabilities(vulns)
         } else {
           setVulnerabilities([])
@@ -141,17 +170,23 @@ export default function SbomPage() {
         if (resolutionFilter !== 'all') {
           filters.resolution_status = resolutionFilter
         }
-        const vulns = await getVulnerabilities(projectId, filters).catch(() => [])
+        const vulns = await getVulnerabilities(projectId, filters)
+        if (seq !== loadSeqRef.current) return
         setVulnerabilities(vulns)
       }
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return
+      setError(extractSbomError(err, 'Failed to load SBOM data'))
     } finally {
-      setLoading(false)
-      setVulnsLoading(false)
+      if (seq === loadSeqRef.current) {
+        setLoading(false)
+        setVulnsLoading(false)
+      }
     }
   }, [projectId, resolutionFilter])
 
   useEffect(() => {
-    loadData()
+    void loadData()
   }, [loadData])
 
   const reloadVulns = useCallback(async () => {
@@ -160,15 +195,18 @@ export default function SbomPage() {
     if (resolutionFilter !== 'all') {
       filters.resolution_status = resolutionFilter
     }
-    const vulns = await getVulnerabilities(projectId, filters).catch(() => [])
+    const [vulns, s] = await Promise.all([
+      getVulnerabilities(projectId, filters),
+      getVulnerabilitySummary(projectId).catch(() => null),
+    ])
     setVulnerabilities(vulns)
-    const s = await getVulnerabilitySummary(projectId).catch(() => null)
     setSummary(s)
   }, [projectId, resolutionFilter])
 
   const handleResolve = useCallback(
     async (vulnId: string, status: VulnerabilityResolutionStatus, justification?: string) => {
       if (!projectId) return
+      setError(null)
       try {
         await updateVulnerability(projectId, vulnId, {
           resolution_status: status,
@@ -176,9 +214,8 @@ export default function SbomPage() {
         })
         await reloadVulns()
       } catch (err) {
-        console.error('Failed to update vulnerability:', err)
+        setError(extractSbomError(err, 'Failed to update vulnerability status'))
       }
-      setActionMenuId(null)
       setJustificationDialog(null)
       setJustificationText('')
     },
@@ -189,13 +226,15 @@ export default function SbomPage() {
     async (force = false) => {
       if (!projectId) return
       setGenerating(true)
+      setError(null)
       try {
         const result = await generateSbom(projectId, force)
         setComponents(result.components)
+        loadedProjectRef.current = projectId
         const s = await getVulnerabilitySummary(projectId).catch(() => null)
         setSummary(s)
       } catch (err) {
-        console.error('SBOM generation failed:', err)
+        setError(extractSbomError(err, 'SBOM generation failed'))
       } finally {
         setGenerating(false)
       }
@@ -208,11 +247,13 @@ export default function SbomPage() {
       if (!projectId) return
       setScanning(true)
       setScanResult(null)
+      setError(null)
       try {
         const result = await runVulnerabilityScan(projectId, force)
         setScanResult(result)
+        const filters = resolutionFilter !== 'all' ? { resolution_status: resolutionFilter } : undefined
         const [vulns, comps, s] = await Promise.all([
-          getVulnerabilities(projectId),
+          getVulnerabilities(projectId, filters),
           getSbomComponents(projectId),
           getVulnerabilitySummary(projectId),
         ])
@@ -220,16 +261,17 @@ export default function SbomPage() {
         setComponents(comps)
         setSummary(s)
       } catch (err) {
-        console.error('Vulnerability scan failed:', err)
+        setError(extractSbomError(err, 'Vulnerability scan failed'))
       } finally {
         setScanning(false)
       }
     },
-    [projectId],
+    [projectId, resolutionFilter],
   )
 
   const handleExport = useCallback(async () => {
     if (!projectId) return
+    setError(null)
     try {
       const blob = await exportSbom(projectId)
       const url = URL.createObjectURL(blob)
@@ -239,7 +281,7 @@ export default function SbomPage() {
       a.click()
       URL.revokeObjectURL(url)
     } catch (err) {
-      console.error('SBOM export failed:', err)
+      setError(extractSbomError(err, 'SBOM export failed'))
     }
   }, [projectId])
 
@@ -250,7 +292,8 @@ export default function SbomPage() {
   })
 
   const filteredVulns = vulnerabilities.filter((v) => {
-    if (sevFilter && v.severity !== sevFilter) return false
+    const effectiveSev = v.effective_severity ?? v.severity
+    if (sevFilter && effectiveSev !== sevFilter) return false
     return true
   })
 
@@ -323,6 +366,7 @@ export default function SbomPage() {
       : []
 
   return (
+    <TooltipProvider delayDuration={200}>
     <div className="w-full space-y-6">
       {/* Header */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -374,6 +418,23 @@ export default function SbomPage() {
           )}
         </div>
       </div>
+
+      {error && (
+        <div
+          role="alert"
+          className="flex items-center justify-between gap-2 rounded-xl border border-destructive/35 bg-destructive/10 px-4 py-2.5 text-xs text-rose-300"
+        >
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={() => setError(null)}
+            className="text-rose-300/80 hover:text-rose-200 cursor-pointer"
+            aria-label="Dismiss error"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Live Scan Status (only visible while scanning or right after scan completes) */}
       {scanning && (
@@ -497,8 +558,6 @@ export default function SbomPage() {
                     onSevFilter={setSevFilter}
                     resolutionFilter={resolutionFilter}
                     onResolutionFilter={setResolutionFilter}
-                    actionMenuId={actionMenuId}
-                    onActionMenu={setActionMenuId}
                     onResolve={handleResolve}
                     justificationDialog={justificationDialog}
                     onJustificationDialog={setJustificationDialog}
@@ -512,6 +571,7 @@ export default function SbomPage() {
         </>
       )}
     </div>
+    </TooltipProvider>
   )
 }
 
@@ -641,7 +701,8 @@ function ComponentsTab({
         <div className="overflow-hidden rounded-xl border border-border bg-card divide-y divide-border/70">
           {components.map((comp) => {
             const isExpanded = expandedComp === comp.id
-            const confDot = CONFIDENCE_DOT[comp.detection_confidence] ?? 'bg-[#52565e]'
+            const confidence = comp.detection_confidence ?? 'low'
+            const confDot = CONFIDENCE_DOT[confidence] ?? 'bg-[#52565e]'
             return (
               <div key={comp.id}>
                 <button
@@ -672,23 +733,21 @@ function ComponentsTab({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-5">
-                    <TooltipProvider>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span
-                            onClick={(e) => e.stopPropagation()}
-                            className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted-foreground cursor-help"
-                          >
-                            <span className={`h-1.5 w-1.5 rounded-full ${confDot}`} />
-                            {comp.detection_confidence}
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent side="top" className="max-w-64 text-xs">
-                          {CONFIDENCE_DESCRIPTION[comp.detection_confidence] ??
-                            'Detection confidence level'}
-                        </TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span
+                          onClick={(e) => e.stopPropagation()}
+                          className="hidden sm:inline-flex items-center gap-1.5 text-xs text-muted-foreground cursor-help"
+                        >
+                          <span className={`h-1.5 w-1.5 rounded-full ${confDot}`} />
+                          {comp.detection_confidence ?? 'unknown'}
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="top" className="max-w-64 text-xs">
+                        {CONFIDENCE_DESCRIPTION[confidence] ??
+                          'Detection confidence level'}
+                      </TooltipContent>
+                    </Tooltip>
 
                     <span
                       className={`min-w-[72px] text-right font-mono text-xs tabular-nums ${
@@ -761,6 +820,19 @@ function parseCveId(cveId: string): [number, number] {
   return m ? [parseInt(m[1]), parseInt(m[2])] : [9999, 9999]
 }
 
+function SortIcon({
+  column,
+  sortColumn,
+  sortDirection,
+}: {
+  column: SortColumn
+  sortColumn: SortColumn
+  sortDirection: SortDirection
+}) {
+  if (sortColumn !== column) return <ArrowUpDown className="h-3 w-3 opacity-35" />
+  return sortDirection === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />
+}
+
 // ── Vulnerabilities Tab ──
 
 function VulnerabilitiesTab({
@@ -769,8 +841,6 @@ function VulnerabilitiesTab({
   onSevFilter,
   resolutionFilter,
   onResolutionFilter,
-  actionMenuId,
-  onActionMenu,
   onResolve,
   justificationDialog,
   onJustificationDialog,
@@ -782,8 +852,6 @@ function VulnerabilitiesTab({
   onSevFilter: (s: string | null) => void
   resolutionFilter: ResolutionFilter
   onResolutionFilter: (f: ResolutionFilter) => void
-  actionMenuId: string | null
-  onActionMenu: (id: string | null) => void
   onResolve: (vulnId: string, status: VulnerabilityResolutionStatus, justification?: string) => void
   justificationDialog: { vulnId: string; status: VulnerabilityResolutionStatus } | null
   onJustificationDialog: (d: { vulnId: string; status: VulnerabilityResolutionStatus } | null) => void
@@ -855,11 +923,6 @@ function VulnerabilitiesTab({
     return arr
   }, [vulnerabilities, sortColumn, sortDirection, componentCveCounts])
 
-  const SortIcon = ({ column }: { column: SortColumn }) => {
-    if (sortColumn !== column) return <ArrowUpDown className="h-3 w-3 opacity-35" />
-    return sortDirection === 'asc' ? <ArrowUp className="h-3 w-3" /> : <ArrowDown className="h-3 w-3" />
-  }
-
   return (
     <div className="space-y-4">
       {/* Unified Filter Row */}
@@ -919,65 +982,63 @@ function VulnerabilitiesTab({
         </span>
       </div>
 
-      {/* Justification dialog */}
-      {justificationDialog && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="mx-4 w-full max-w-md rounded-xl border border-border bg-card p-5 shadow-lg">
-            <div className="mb-3 flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-foreground">
-                {justificationDialog.status === 'resolved'
-                  ? 'Resolve vulnerability'
-                  : justificationDialog.status === 'ignored'
-                    ? 'Ignore vulnerability'
-                    : 'Mark as false positive'}
-              </h3>
-              <button
-                type="button"
-                onClick={() => {
-                  onJustificationDialog(null)
-                  onJustificationText('')
-                }}
-                className="rounded p-1 text-muted-foreground hover:text-foreground cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <textarea
-              value={justificationText}
-              onChange={(e) => onJustificationText(e.target.value)}
-              placeholder="Justification (optional)..."
-              className="w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
-              rows={3}
-            />
-            <div className="mt-4 flex justify-end gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  onJustificationDialog(null)
-                  onJustificationText('')
-                }}
-              >
-                Cancel
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                onClick={() =>
-                  onResolve(
-                    justificationDialog.vulnId,
-                    justificationDialog.status,
-                    justificationText || undefined,
-                  )
-                }
-              >
-                Confirm
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
+      {/* Justification dialog (Radix Dialog for Escape, focus trap & ARIA) */}
+      <Dialog
+        open={Boolean(justificationDialog)}
+        onOpenChange={(open) => {
+          if (!open) {
+            onJustificationDialog(null)
+            onJustificationText('')
+          }
+        }}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="text-sm">
+              {justificationDialog?.status === 'resolved'
+                ? 'Resolve vulnerability'
+                : justificationDialog?.status === 'ignored'
+                  ? 'Ignore vulnerability'
+                  : 'Mark as false positive'}
+            </DialogTitle>
+          </DialogHeader>
+          <textarea
+            value={justificationText}
+            onChange={(e) => onJustificationText(e.target.value)}
+            placeholder="Justification (optional)..."
+            aria-label="Resolution justification"
+            className="w-full rounded-lg border border-border bg-[var(--cui-base-0)] px-3 py-2 text-xs text-foreground placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+            rows={3}
+          />
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                onJustificationDialog(null)
+                onJustificationText('')
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              onClick={() => {
+                if (!justificationDialog) return
+                onResolve(
+                  justificationDialog.vulnId,
+                  justificationDialog.status,
+                  justificationText || undefined,
+                )
+              }}
+            >
+              Confirm
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Calm Vulnerability Table */}
       {vulnerabilities.length === 0 ? (
@@ -1002,7 +1063,7 @@ function VulnerabilitiesTab({
                     onClick={() => handleSort('cve')}
                   >
                     <span className="inline-flex items-center gap-1">
-                      CVE <SortIcon column="cve" />
+                      CVE <SortIcon column="cve" sortColumn={sortColumn} sortDirection={sortDirection} />
                     </span>
                   </th>
                   <th
@@ -1010,7 +1071,7 @@ function VulnerabilitiesTab({
                     onClick={() => handleSort('component')}
                   >
                     <span className="inline-flex items-center gap-1">
-                      Component <SortIcon column="component" />
+                      Component <SortIcon column="component" sortColumn={sortColumn} sortDirection={sortDirection} />
                     </span>
                   </th>
                   <th
@@ -1018,7 +1079,7 @@ function VulnerabilitiesTab({
                     onClick={() => handleSort('cvss')}
                   >
                     <span className="inline-flex items-center gap-1">
-                      CVSS <SortIcon column="cvss" />
+                      CVSS <SortIcon column="cvss" sortColumn={sortColumn} sortDirection={sortDirection} />
                     </span>
                   </th>
                   <th
@@ -1026,7 +1087,7 @@ function VulnerabilitiesTab({
                     onClick={() => handleSort('severity')}
                   >
                     <span className="inline-flex items-center gap-1">
-                      Severity <SortIcon column="severity" />
+                      Severity <SortIcon column="severity" sortColumn={sortColumn} sortDirection={sortDirection} />
                     </span>
                   </th>
                   <th className="py-2.5 px-4 font-medium">Status</th>
@@ -1069,23 +1130,21 @@ function VulnerabilitiesTab({
                       </td>
                       <td className="py-2.5 px-4 font-mono tabular-nums text-foreground whitespace-nowrap">
                         {hasScoreAdjustment ? (
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span>
-                                  {v.effective_cvss_score != null
-                                    ? v.effective_cvss_score.toFixed(1)
-                                    : '—'}
-                                  <span className="ml-1 text-[10px] text-muted-foreground/60 line-through">
-                                    {v.cvss_score != null ? v.cvss_score.toFixed(1) : ''}
-                                  </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span>
+                                {v.effective_cvss_score != null
+                                  ? v.effective_cvss_score.toFixed(1)
+                                  : '—'}
+                                <span className="ml-1 text-[10px] text-muted-foreground/60 line-through">
+                                  {v.cvss_score != null ? v.cvss_score.toFixed(1) : ''}
                                 </span>
-                              </TooltipTrigger>
-                              <TooltipContent side="top" className="max-w-72 text-xs">
-                                {v.adjustment_rationale ?? 'AI-adjusted score'}
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="max-w-72 text-xs">
+                              {v.adjustment_rationale ?? 'AI-adjusted score'}
+                            </TooltipContent>
+                          </Tooltip>
                         ) : v.cvss_score != null ? (
                           v.cvss_score.toFixed(1)
                         ) : (
@@ -1094,21 +1153,19 @@ function VulnerabilitiesTab({
                       </td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         {hasAdjustment ? (
-                          <TooltipProvider>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <span className="inline-flex items-center gap-1.5">
-                                  <SeverityLabel severity={effectiveSev} />
-                                  <span className="text-[10px] text-muted-foreground/60 line-through">
-                                    {v.severity}
-                                  </span>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <span className="inline-flex items-center gap-1.5">
+                                <SeverityLabel severity={effectiveSev} />
+                                <span className="text-[10px] text-muted-foreground/60 line-through">
+                                  {v.severity}
                                 </span>
-                              </TooltipTrigger>
-                              <TooltipContent side="top" className="max-w-72 text-xs">
-                                {v.adjustment_rationale ?? 'AI-adjusted severity'}
-                              </TooltipContent>
-                            </Tooltip>
-                          </TooltipProvider>
+                              </span>
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="max-w-72 text-xs">
+                              {v.adjustment_rationale ?? 'AI-adjusted severity'}
+                            </TooltipContent>
+                          </Tooltip>
                         ) : (
                           <SeverityLabel severity={effectiveSev} />
                         )}
@@ -1123,63 +1180,51 @@ function VulnerabilitiesTab({
                         {v.description ?? '—'}
                       </td>
                       <td
-                        className="relative py-2.5 pl-2 pr-5 text-right"
+                        className="py-2.5 pl-2 pr-5 text-right"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <button
-                          type="button"
-                          onClick={() => onActionMenu(actionMenuId === v.id ? null : v.id)}
-                          className="rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
-                          aria-label="Vulnerability actions"
-                        >
-                          <MoreHorizontal className="h-3.5 w-3.5" />
-                        </button>
-                        {actionMenuId === v.id && (
-                          <div className="absolute right-5 top-full z-10 mt-1 w-44 rounded-lg border border-border bg-popover p-1 shadow-md">
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <button
+                              type="button"
+                              className="rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
+                              aria-label="Vulnerability actions"
+                            >
+                              <MoreHorizontal className="h-3.5 w-3.5" />
+                            </button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-44">
                             {v.resolution_status === 'open' ? (
                               <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onActionMenu(null)
+                                <DropdownMenuItem
+                                  onClick={() =>
                                     onJustificationDialog({ vulnId: v.id, status: 'resolved' })
-                                  }}
-                                  className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
+                                  }
                                 >
                                   Mark as resolved
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onActionMenu(null)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() =>
                                     onJustificationDialog({ vulnId: v.id, status: 'ignored' })
-                                  }}
-                                  className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
+                                  }
                                 >
                                   Mark as ignored
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onActionMenu(null)
+                                </DropdownMenuItem>
+                                <DropdownMenuItem
+                                  onClick={() =>
                                     onJustificationDialog({ vulnId: v.id, status: 'false_positive' })
-                                  }}
-                                  className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
+                                  }
                                 >
                                   Mark as false positive
-                                </button>
+                                </DropdownMenuItem>
                               </>
                             ) : (
-                              <button
-                                type="button"
-                                onClick={() => onResolve(v.id, 'open')}
-                                className="w-full rounded-md px-2.5 py-1.5 text-left text-xs text-foreground hover:bg-[var(--cui-tint)] cursor-pointer"
-                              >
+                              <DropdownMenuItem onClick={() => onResolve(v.id, 'open')}>
                                 Reopen
-                              </button>
+                              </DropdownMenuItem>
                             )}
-                          </div>
-                        )}
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       </td>
                     </tr>
                   )
@@ -1243,17 +1288,11 @@ function VulnerabilityDetailModal({
   }
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
-      onClick={onClose}
-    >
-      <div
-        className="mx-4 max-h-[80vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-border bg-card shadow-lg"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
+      <DialogContent className="max-h-[82vh] max-w-2xl overflow-y-auto p-0 gap-0">
         {/* Header */}
-        <div className="sticky top-0 z-10 flex items-center justify-between border-b border-border bg-card px-5 py-3.5">
-          <div className="flex items-center gap-3">
+        <DialogHeader className="sticky top-0 z-10 flex flex-row items-center justify-between border-b border-border bg-card px-5 py-3.5 pr-12">
+          <DialogTitle className="flex items-center gap-3 text-sm">
             <a
               href={`https://nvd.nist.gov/vuln/detail/${v.cve_id}`}
               target="_blank"
@@ -1265,17 +1304,10 @@ function VulnerabilityDetailModal({
             </a>
             <SeverityLabel severity={effectiveSev} />
             {hasAdjustment && (
-              <span className="text-xs text-muted-foreground/60 line-through">{v.severity}</span>
+              <span className="text-xs font-normal text-muted-foreground/60 line-through">{v.severity}</span>
             )}
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded p-1 text-muted-foreground transition-colors hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
-          >
-            <X className="h-4 w-4" />
-          </button>
-        </div>
+          </DialogTitle>
+        </DialogHeader>
 
         <div className="space-y-5 px-5 py-4">
           {/* Summary row */}
@@ -1490,7 +1522,7 @@ function VulnerabilityDetailModal({
             )}
           </div>
         </div>
-      </div>
-    </div>
+      </DialogContent>
+    </Dialog>
   )
 }

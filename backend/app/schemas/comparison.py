@@ -42,13 +42,6 @@ class FunctionDiffEntryResponse(BaseModel):
     size_b: int | None = None
 
 
-class BinaryInfoResponse(BaseModel):
-    file_size: int = 0
-    arch: str | None = None
-    bits: int | None = None
-    endian: str | None = None
-
-
 class BinaryDiffResponse(BaseModel):
     binary_path: str
     functions_added: list[FunctionDiffEntryResponse] = []

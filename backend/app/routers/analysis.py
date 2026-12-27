@@ -7,12 +7,13 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.analysis_cache import AnalysisCache
-from app.models.finding import Finding
 from app.models.firmware import Firmware
+from app.utils.sandbox import PathTraversalError, validate_path
 from app.schemas.analysis import (
     BinaryHardeningRecord,
     CertificateFinding,
@@ -152,9 +153,8 @@ async def list_imports(
         raise HTTPException(403, "Invalid path")
 
     extracted_root = firmware.extracted_path
-    loop = asyncio.get_event_loop()
-    imports = await loop.run_in_executor(
-        None, _resolve_elf_imports, full_path, extracted_root
+    imports = await asyncio.to_thread(
+        _resolve_elf_imports, full_path, extracted_root
     )
 
     return {
@@ -251,14 +251,19 @@ def _resolve_elf_imports(binary_path: str, extracted_root: str) -> list[dict]:
 
 
 def _find_library(extracted_root: str, lib_name: str, search_paths: list[str]) -> str | None:
-    """Resolve a library name to an absolute path within the extracted firmware."""
-    import os
+    """Resolve a library name to an absolute path strictly within the extracted firmware."""
+    if not lib_name or "/" in lib_name or "\\" in lib_name or ".." in lib_name:
+        return None
 
     for search_dir in search_paths:
-        candidate = os.path.join(extracted_root, search_dir.lstrip("/"), lib_name)
-        # Follow symlinks
-        real = os.path.realpath(candidate)
-        if os.path.isfile(real) and real.startswith(os.path.realpath(extracted_root)):
+        if not search_dir:
+            continue
+        rel_candidate = os.path.join(search_dir.lstrip("/"), lib_name)
+        try:
+            real = validate_path(extracted_root, rel_candidate)
+        except PathTraversalError:
+            continue
+        if os.path.isfile(real):
             return real
 
     return None
@@ -315,7 +320,7 @@ async def get_binary_info(
     except Exception as e:
         raise HTTPException(400, f"Failed to analyze binary: {e}")
 
-    protections = check_binary_protections(full_path)
+    protections = await asyncio.to_thread(check_binary_protections, full_path)
 
     return {
         "binary_path": path,
@@ -337,8 +342,14 @@ async def get_cleaned_code(
     except Exception:
         raise HTTPException(403, "Invalid path")
 
+    if not os.path.isfile(full_path):
+        raise HTTPException(404, f"Binary not found: {path}")
+
     cache = get_analysis_cache()
-    binary_sha256 = await cache.get_binary_sha256(full_path)
+    try:
+        binary_sha256 = await cache.get_binary_sha256(full_path)
+    except OSError:
+        raise HTTPException(404, f"Binary not readable: {path}")
     operation = f"code_cleanup:{function}"
     cached = await cache.get_cached(firmware.id, binary_sha256, operation, db)
 
@@ -379,9 +390,6 @@ async def decompile_function(
 @router.get("/hardening", response_model=FirmwareHardeningResponse)
 async def get_firmware_hardening(
     project_id: uuid.UUID,
-    firmware_id: uuid.UUID | None = Query(
-        None, description="Specific firmware ID (defaults to latest unpacked)"
-    ),
     refresh: bool = Query(
         False, description="Bypass cache and force re-scan"
     ),
@@ -396,17 +404,19 @@ async def get_firmware_hardening(
     if not firmware.extracted_path or not os.path.isdir(firmware.extracted_path):
         raise HTTPException(
             status_code=404,
-            detail=f"Extracted firmware directory not found on disk: {firmware.extracted_path}",
+            detail="Extracted firmware directory not found on disk",
         )
 
-    cache_entry = None
     if not refresh:
-        stmt = select(AnalysisCache).where(
-            AnalysisCache.firmware_id == firmware.id,
-            AnalysisCache.operation == "binary_hardening",
+        stmt = (
+            select(AnalysisCache)
+            .where(
+                AnalysisCache.firmware_id == firmware.id,
+                AnalysisCache.operation == "binary_hardening",
+            )
+            .order_by(AnalysisCache.created_at.desc())
         )
-        res = await db.execute(stmt)
-        cache_entry = res.scalar_one_or_none()
+        cache_entry = (await db.execute(stmt)).scalars().first()
         if cache_entry and cache_entry.result:
             cached_data = cache_entry.result
             try:
@@ -427,22 +437,19 @@ async def get_firmware_hardening(
                     exc,
                 )
 
-    loop = asyncio.get_running_loop()
     try:
-        audit_data = await loop.run_in_executor(
-            None,
+        audit_data = await asyncio.to_thread(
             audit_firmware_hardening,
             firmware.extracted_path,
         )
-    except Exception as exc:
+    except Exception:
         logger.error(
-            "Binary hardening audit failed for firmware %s: %s",
+            "Binary hardening audit failed for firmware %s",
             firmware.id,
-            exc,
             exc_info=True,
         )
         raise HTTPException(
-            status_code=500, detail=f"Binary hardening audit failed: {exc}"
+            status_code=500, detail="Binary hardening audit failed"
         )
 
     cache_payload = {
@@ -450,27 +457,22 @@ async def get_firmware_hardening(
         "binaries": audit_data.get("binaries", []),
     }
 
-    if not cache_entry:
-        stmt = select(AnalysisCache).where(
-            AnalysisCache.firmware_id == firmware.id,
-            AnalysisCache.operation == "binary_hardening",
-        )
-        cache_entry = (await db.execute(stmt)).scalar_one_or_none()
-
-    if cache_entry:
-        cache_entry.result = cache_payload
-        cache_entry.binary_path = "ROOTFS"
-        cache_entry.binary_sha256 = firmware.sha256
-    else:
-        cache_entry = AnalysisCache(
+    cache_sha = firmware.sha256 or ""
+    upsert_stmt = (
+        pg_insert(AnalysisCache)
+        .values(
             firmware_id=firmware.id,
             binary_path="ROOTFS",
-            binary_sha256=firmware.sha256,
+            binary_sha256=cache_sha,
             operation="binary_hardening",
             result=cache_payload,
         )
-        db.add(cache_entry)
-
+        .on_conflict_do_update(
+            index_elements=["firmware_id", "binary_sha256", "operation"],
+            set_={"result": cache_payload, "binary_path": "ROOTFS"},
+        )
+    )
+    await db.execute(upsert_stmt)
     await db.commit()
 
     return FirmwareHardeningResponse(
@@ -496,139 +498,15 @@ async def get_firmware_secrets(
 ) -> SecretsHarvestResponse:
     """Harvest hardcoded secrets, private keys, certificates, password hashes, and router credentials.
 
-    Results are cached in analysis_cache under operation='secrets_harvest'.
-    Use refresh=true to re-scan the firmware filesystem.
+    Delegates to the canonical secrets router logic for consistent caching and output.
     """
-    if not firmware.extracted_path or not os.path.isdir(firmware.extracted_path):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Extracted firmware directory not found on disk: {firmware.extracted_path}",
-        )
+    from app.routers.secrets import get_firmware_secrets as canonical_get_secrets
 
-    cache_entry = None
-    if not refresh:
-        stmt = select(AnalysisCache).where(
-            AnalysisCache.firmware_id == firmware.id,
-            AnalysisCache.operation == "secrets_harvest",
-        )
-        res = await db.execute(stmt)
-        cache_entry = res.scalar_one_or_none()
-        if cache_entry and cache_entry.result:
-            cached_data = cache_entry.result
-            try:
-                return SecretsHarvestResponse(
-                    project_id=project_id,
-                    firmware_id=firmware.id,
-                    extracted_root=firmware.extracted_path,
-                    summary=SecretsHarvestSummary.model_validate(
-                        cached_data.get("summary", {})
-                    ),
-                    private_keys=[
-                        PrivateKeyFinding.model_validate(k)
-                        for k in cached_data.get("private_keys", [])
-                    ],
-                    certificates=[
-                        CertificateFinding.model_validate(c)
-                        for c in cached_data.get("certificates", [])
-                    ],
-                    accounts=[
-                        ShadowAccountFinding.model_validate(a)
-                        for a in cached_data.get("accounts", [])
-                    ],
-                    router_credentials=[
-                        RouterCredentialFinding.model_validate(r)
-                        for r in cached_data.get("router_credentials", [])
-                    ],
-                    generic_secrets=[
-                        GenericSecretFinding.model_validate(g)
-                        for g in cached_data.get("generic_secrets", [])
-                    ],
-                    cached=True,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to deserialize cached secrets result for firmware %s: %s; re-harvesting",
-                    firmware.id,
-                    exc,
-                )
-
-    loop = asyncio.get_running_loop()
-    try:
-        audit_data = await loop.run_in_executor(
-            None,
-            audit_firmware_secrets,
-            firmware.extracted_path,
-            str(project_id),
-            str(firmware.id),
-        )
-    except Exception as exc:
-        logger.error(
-            "Secrets harvest failed for firmware %s: %s",
-            firmware.id,
-            exc,
-            exc_info=True,
-        )
-        raise HTTPException(
-            status_code=500, detail=f"Secrets harvest failed: {exc}"
-        )
-
-    try:
-        if not cache_entry:
-            stmt = select(AnalysisCache).where(
-                AnalysisCache.firmware_id == firmware.id,
-                AnalysisCache.operation == "secrets_harvest",
-            )
-            cache_entry = (await db.execute(stmt)).scalar_one_or_none()
-
-        if cache_entry:
-            cache_entry.result = audit_data
-            cache_entry.binary_path = "ROOTFS"
-            cache_entry.binary_sha256 = firmware.sha256
-        else:
-            cache_entry = AnalysisCache(
-                firmware_id=firmware.id,
-                binary_path="ROOTFS",
-                binary_sha256=firmware.sha256,
-                operation="secrets_harvest",
-                result=audit_data,
-            )
-            db.add(cache_entry)
-
-        await db.commit()
-    except Exception as exc:
-        logger.warning(
-            "Failed to save secrets harvest cache for firmware %s: %s",
-            firmware.id,
-            exc,
-        )
-        await db.rollback()
-
-    return SecretsHarvestResponse(
+    return await canonical_get_secrets(
         project_id=project_id,
-        firmware_id=firmware.id,
-        extracted_root=firmware.extracted_path,
-        summary=SecretsHarvestSummary.model_validate(audit_data.get("summary", {})),
-        private_keys=[
-            PrivateKeyFinding.model_validate(k)
-            for k in audit_data.get("private_keys", [])
-        ],
-        certificates=[
-            CertificateFinding.model_validate(c)
-            for c in audit_data.get("certificates", [])
-        ],
-        accounts=[
-            ShadowAccountFinding.model_validate(a)
-            for a in audit_data.get("accounts", [])
-        ],
-        router_credentials=[
-            RouterCredentialFinding.model_validate(r)
-            for r in audit_data.get("router_credentials", [])
-        ],
-        generic_secrets=[
-            GenericSecretFinding.model_validate(g)
-            for g in audit_data.get("generic_secrets", [])
-        ],
-        cached=False,
+        firmware=firmware,
+        refresh=refresh,
+        db=db,
     )
 
 
@@ -636,101 +514,23 @@ async def get_firmware_secrets(
 async def export_secrets_to_findings(
     project_id: uuid.UUID,
     payload: ExportSecretsFindingsRequest | None = None,
-    firmware: Firmware = Depends(_resolve_firmware),
+    firmware_id: uuid.UUID | None = Query(
+        None, description="Specific firmware ID (defaults to latest unpacked)"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ExportSecretsFindingsResponse:
-    """Export discovered high and critical secrets directly to the project's Findings tracker."""
-    loop = asyncio.get_running_loop()
-    audit_data = await loop.run_in_executor(
-        None,
-        audit_firmware_secrets,
-        firmware.extracted_path,
-        str(project_id),
-        str(firmware.id),
+    """Export discovered secrets directly to the project's Findings tracker.
+
+    Delegates to the canonical /secrets/export-findings handler so min_severity,
+    firmware_id (query or body), generic_secrets, and cache reuse stay 100% consistent.
+    """
+    from app.routers.secrets import (
+        export_secrets_to_findings as canonical_export_secrets,
     )
 
-    created_count = 0
-    skipped_count = 0
-
-    # Query existing finding titles for project to prevent duplicates
-    existing_stmt = select(Finding.title).where(Finding.project_id == project_id)
-    existing_res = await db.execute(existing_stmt)
-    existing_titles = set(existing_res.scalars().all())
-
-    # Export private keys
-    for k in audit_data.get("private_keys", []):
-        sev = k.get("severity", "medium")
-        if sev in ("critical", "high"):
-            title = f"Unencrypted Private Key: {k.get('path')}"
-            if title in existing_titles:
-                skipped_count += 1
-                continue
-            f = Finding(
-                project_id=project_id,
-                title=title,
-                severity=sev,
-                description=f"Discovered unencrypted {k.get('key_type')} private key in firmware filesystem.",
-                evidence=k.get("preview"),
-                file_path=k.get("path"),
-                line_number=k.get("line_number", 1),
-                source="secrets_harvester",
-                status="open",
-            )
-            db.add(f)
-            existing_titles.add(title)
-            created_count += 1
-
-    # Export accounts with empty passwords or cracked passwords
-    for a in audit_data.get("accounts", []):
-        sev = a.get("severity", "info")
-        if sev in ("critical", "high"):
-            cracked = a.get("cracked_password")
-            status_text = f"Cracked password '{cracked}'" if cracked else "Empty password / UID 0 backdoor"
-            title = f"Vulnerable Account '{a.get('username')}': {status_text}"
-            if title in existing_titles:
-                skipped_count += 1
-                continue
-            f = Finding(
-                project_id=project_id,
-                title=title,
-                severity=sev,
-                description=f"Account '{a.get('username')}' in {a.get('source_file')} has {status_text}.",
-                evidence=f"Hash: {a.get('hash_value')}\nCracked: {cracked}",
-                file_path=a.get("source_file"),
-                line_number=a.get("line_number", 1),
-                source="secrets_harvester",
-                status="open",
-            )
-            db.add(f)
-            existing_titles.add(title)
-            created_count += 1
-
-    # Export router default credentials
-    for r in audit_data.get("router_credentials", []):
-        title = f"Default Credential ({r.get('service')}): {r.get('matched_rule')}"
-        if title in existing_titles:
-            skipped_count += 1
-            continue
-        f = Finding(
-            project_id=project_id,
-            title=title,
-            severity=r.get("severity", "critical"),
-            description=f"Hardcoded service credential found in {r.get('source_file')}.",
-            evidence=f"User: {r.get('username')}\nPass: {r.get('password')}",
-            file_path=r.get("source_file"),
-            line_number=r.get("line_number"),
-            source="secrets_harvester",
-            status="open",
-        )
-        db.add(f)
-        existing_titles.add(title)
-        created_count += 1
-
-    if created_count > 0:
-        await db.commit()
-
-    return ExportSecretsFindingsResponse(
-        created_count=created_count,
-        skipped_count=skipped_count,
-        message=f"Exported {created_count} findings to project tracker ({skipped_count} duplicates skipped).",
+    return await canonical_export_secrets(
+        project_id=project_id,
+        payload=payload,
+        firmware_id=firmware_id,
+        db=db,
     )

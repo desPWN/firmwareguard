@@ -55,9 +55,12 @@ function interpretValues(bytes: Uint8Array): string[] {
 }
 
 export default function HexViewer({ projectId, filePath, fileSize }: HexViewerProps) {
-  const [data, setData] = useState<Uint8Array | null>(null)
   const [currentPage, setCurrentPage] = useState(0)
-  const [loading, setLoading] = useState(false)
+  const [fetchState, setFetchState] = useState<{
+    key: string
+    data: Uint8Array | null
+    error: boolean
+  }>({ key: '', data: null, error: false })
   const [selStart, setSelStart] = useState<number | null>(null)
   const [selEnd, setSelEnd] = useState<number | null>(null)
   const [selecting, setSelecting] = useState(false)
@@ -65,34 +68,39 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
   const containerRef = useRef<HTMLDivElement>(null)
 
   const totalPages = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE))
+  const safePage = Math.min(currentPage, totalPages - 1)
+  const requestKey = `${projectId}:${filePath}:${safePage}:${fileSize}`
+
+  const changePage = useCallback((nextPage: number) => {
+    setCurrentPage(nextPage)
+    setSelStart(null)
+    setSelEnd(null)
+  }, [])
 
   // Load chunk when page or file changes
   useEffect(() => {
     let cancelled = false
-    setLoading(true)
-    setData(null)
-    setSelStart(null)
-    setSelEnd(null)
+    const offset = safePage * CHUNK_SIZE
 
-    const offset = currentPage * CHUNK_SIZE
     readFile(projectId, filePath, offset, CHUNK_SIZE, 'base64')
       .then((result) => {
-        if (!cancelled) {
-          setData(decodeBase64(result.content))
-          setLoading(false)
+        if (cancelled) return
+        try {
+          setFetchState({ key: requestKey, data: decodeBase64(result.content), error: false })
+        } catch {
+          setFetchState({ key: requestKey, data: null, error: true })
         }
       })
       .catch(() => {
         if (!cancelled) {
-          setData(null)
-          setLoading(false)
+          setFetchState({ key: requestKey, data: null, error: true })
         }
       })
 
     return () => {
       cancelled = true
     }
-  }, [projectId, filePath, currentPage, fileSize])
+  }, [projectId, filePath, safePage, fileSize, requestKey])
 
   // End selection on global mouseup
   useEffect(() => {
@@ -116,6 +124,9 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
     [selecting],
   )
 
+  const loading = fetchState.key !== requestKey
+  const data = fetchState.key === requestKey ? fetchState.data : null
+
   const selMin = selStart !== null && selEnd !== null ? Math.min(selStart, selEnd) : null
   const selMax = selStart !== null && selEnd !== null ? Math.max(selStart, selEnd) : null
 
@@ -124,7 +135,7 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
     [selMin, selMax],
   )
 
-  const pageOffset = currentPage * CHUNK_SIZE
+  const pageOffset = safePage * CHUNK_SIZE
 
   // Selection info
   const selectionInfo = useMemo(() => {
@@ -142,12 +153,12 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
     if (isNaN(offset) || offset < 0) return
     const page = Math.floor(offset / CHUNK_SIZE)
     if (page < totalPages) {
-      setCurrentPage(page)
+      changePage(page)
       setGoToValue('')
     }
-  }, [goToValue, totalPages])
+  }, [goToValue, totalPages, changePage])
 
-  if (!data && !loading) {
+  if (!data && !loading && fetchState.error) {
     return (
       <div className="flex items-center justify-center p-8 text-sm text-muted-foreground">
         Failed to load hex data.
@@ -174,8 +185,9 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
           variant="ghost"
           size="icon"
           className="h-7 w-7"
-          disabled={currentPage === 0 || loading}
-          onClick={() => setCurrentPage(0)}
+          disabled={safePage === 0 || loading}
+          aria-label="First page"
+          onClick={() => changePage(0)}
         >
           <ChevronFirst className="h-4 w-4" />
         </Button>
@@ -183,21 +195,23 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
           variant="ghost"
           size="icon"
           className="h-7 w-7"
-          disabled={currentPage === 0 || loading}
-          onClick={() => setCurrentPage((p) => Math.max(0, p - 1))}
+          disabled={safePage === 0 || loading}
+          aria-label="Previous page"
+          onClick={() => changePage(Math.max(0, safePage - 1))}
         >
           <ChevronLeft className="h-4 w-4" />
         </Button>
         <span className="text-xs text-muted-foreground">
-          Page {currentPage + 1} of {totalPages}{' '}
+          Page {safePage + 1} of {totalPages}{' '}
           <span className="font-mono">(0x{formatOffset(pageOffset)})</span>
         </span>
         <Button
           variant="ghost"
           size="icon"
           className="h-7 w-7"
-          disabled={currentPage >= totalPages - 1 || loading}
-          onClick={() => setCurrentPage((p) => Math.min(totalPages - 1, p + 1))}
+          disabled={safePage >= totalPages - 1 || loading}
+          aria-label="Next page"
+          onClick={() => changePage(Math.min(totalPages - 1, safePage + 1))}
         >
           <ChevronRight className="h-4 w-4" />
         </Button>
@@ -205,8 +219,9 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
           variant="ghost"
           size="icon"
           className="h-7 w-7"
-          disabled={currentPage >= totalPages - 1 || loading}
-          onClick={() => setCurrentPage(totalPages - 1)}
+          disabled={safePage >= totalPages - 1 || loading}
+          aria-label="Last page"
+          onClick={() => changePage(totalPages - 1)}
         >
           <ChevronLast className="h-4 w-4" />
         </Button>
@@ -215,6 +230,7 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
           <span className="text-xs text-muted-foreground">Go to:</span>
           <span className="text-xs text-muted-foreground font-mono">0x</span>
           <Input
+            aria-label="Go to hex offset"
             value={goToValue}
             onChange={(e) => setGoToValue(e.target.value.replace(/[^0-9a-fA-F]/g, ''))}
             onKeyDown={(e) => e.key === 'Enter' && handleGoTo()}
@@ -266,7 +282,6 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
                           {data[byteIdx].toString(16).padStart(2, '0')}
                         </span>
                       ))}
-                      {/* Pad if row has fewer than 8 bytes */}
                       {row.length < 8 &&
                         Array.from({ length: 8 - row.length }).map((_, i) => (
                           <span key={`pad1-${i}`} className="inline-block w-[1.75em]">
@@ -290,7 +305,6 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
                           {data[byteIdx].toString(16).padStart(2, '0')}
                         </span>
                       ))}
-                      {/* Pad second half */}
                       {row.length > 8 && row.length < 16 &&
                         Array.from({ length: 16 - row.length }).map((_, i) => (
                           <span key={`pad2-${i}`} className="inline-block w-[1.75em]">
@@ -321,7 +335,6 @@ export default function HexViewer({ projectId, filePath, fileSize }: HexViewerPr
                           {isPrintable(data[byteIdx]) ? String.fromCharCode(data[byteIdx]) : '.'}
                         </span>
                       ))}
-                      {/* Pad ASCII */}
                       {row.length < 16 &&
                         Array.from({ length: 16 - row.length }).map((_, i) => (
                           <span key={`apad-${i}`} className="inline-block w-[0.65em]">

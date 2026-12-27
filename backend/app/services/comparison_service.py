@@ -4,7 +4,7 @@ import hashlib
 import os
 from dataclasses import dataclass, field
 
-from app.utils.sandbox import safe_walk
+from app.utils.sandbox import is_within_root, safe_walk
 
 
 MAX_DIFF_ENTRIES = 500
@@ -85,7 +85,9 @@ def _scan_tree(root: str) -> dict[str, tuple[str | None, int, str]]:
     for dirpath, _dirs, files in safe_walk(root):
         for name in files:
             abs_path = os.path.join(dirpath, name)
-            rel_path = "/" + os.path.relpath(abs_path, real_root)
+            if not is_within_root(real_root, abs_path):
+                continue
+            rel_path = "/" + os.path.relpath(abs_path, real_root).replace("\\", "/")
 
             try:
                 stat = os.stat(abs_path)

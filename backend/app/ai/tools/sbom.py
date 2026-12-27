@@ -6,7 +6,9 @@ full vulnerability scans, and batch-assessing vulnerability relevance.
 """
 
 import asyncio
-from datetime import datetime
+import re
+import uuid as _uuid
+from datetime import datetime, timezone
 
 from sqlalchemy import func, select
 
@@ -14,6 +16,10 @@ from app.ai.tool_registry import ToolContext, ToolRegistry
 from app.models.sbom import SbomComponent, SbomVulnerability
 from app.services.sbom_service import SbomService
 from app.services.vulnerability_service import VulnerabilityService
+
+_SAFE_CPE_VERSION_RE = re.compile(r"^[A-Za-z0-9._+\-~]+$")
+_VALID_ADJUSTED_SEVERITIES = {"critical", "high", "medium", "low", "info"}
+_VALID_RESOLUTION_STATUSES = {"open", "resolved", "ignored", "false_positive"}
 
 
 def register_sbom_tools(registry: ToolRegistry) -> None:
@@ -44,8 +50,9 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
         description=(
             "List identified software components from the SBOM. "
             "Optionally filter by type (application, library, operating-system) "
-            "or by name pattern. Returns component names, versions, and "
-            "detection source. Requires generate_sbom to have been run first."
+            "or by name pattern, with pagination via offset and limit. Returns "
+            "component names, versions, and detection source. Requires generate_sbom "
+            "to have been run first."
         ),
         input_schema={
             "type": "object",
@@ -58,6 +65,19 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
                 "name_filter": {
                     "type": "string",
                     "description": "Filter by component name (partial match)",
+                },
+                "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
+                    "description": "Pagination offset (default: 0)",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 100,
+                    "description": "Maximum components per page (1-200, default: 100)",
                 },
             },
         },
@@ -116,9 +136,9 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
         description=(
             "List vulnerability scan results for triage/assessment. Returns "
             "unassessed (open, no adjusted_severity) vulnerabilities by "
-            "default, in batches of up to 50. Use this to review CVEs before "
-            "using assess_vulnerabilities to batch-adjust severity or resolve "
-            "them based on device context."
+            "default, in paginated batches (default 50, max 200). Use this to "
+            "review CVEs before using assess_vulnerabilities to batch-adjust "
+            "severity or resolve them based on device context."
         ),
         input_schema={
             "type": "object",
@@ -139,11 +159,16 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
                 },
                 "offset": {
                     "type": "integer",
+                    "minimum": 0,
+                    "default": 0,
                     "description": "Pagination offset (default: 0)",
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Max results per call (default: 50, max: 50)",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 50,
+                    "description": "Max results per call (1-200, default: 50)",
                 },
             },
         },
@@ -156,7 +181,7 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
             "Batch-assess vulnerabilities: adjust severity, set resolution "
             "status, and provide rationale. Use after reviewing CVEs with "
             "list_vulnerabilities_for_assessment. Max 50 per call. "
-            "Each assessment requires a rationale explaining the decision. "
+            "Each assessment requires a non-empty rationale explaining the decision. "
             "Sets resolved_by='ai' when resolving/ignoring."
         ),
         input_schema={
@@ -186,6 +211,8 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
                             },
                             "adjusted_cvss_score": {
                                 "type": "number",
+                                "minimum": 0.0,
+                                "maximum": 10.0,
                                 "description": "Context-adjusted CVSS score 0.0-10.0 (optional)",
                             },
                             "resolution_status": {
@@ -200,7 +227,8 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
                             },
                             "rationale": {
                                 "type": "string",
-                                "description": "Explanation for the assessment decision (required)",
+                                "minLength": 1,
+                                "description": "Explanation for the assessment decision (required, non-empty)",
                             },
                         },
                         "required": ["vulnerability_id", "rationale"],
@@ -220,7 +248,7 @@ def register_sbom_tools(registry: ToolRegistry) -> None:
 
 async def _handle_generate_sbom(input: dict, context: ToolContext) -> str:
     """Generate SBOM and return a text summary."""
-    force_rescan = input.get("force_rescan", False)
+    force_rescan = bool(input.get("force_rescan", False))
 
     # Check for cached SBOM
     if not force_rescan:
@@ -232,7 +260,18 @@ async def _handle_generate_sbom(input: dict, context: ToolContext) -> str:
         if count and count > 0:
             return await _format_sbom_summary(context, cached=True)
 
-    # Clear existing if rescan
+    # Compute the new SBOM BEFORE deleting existing rows so a generation failure
+    # never wipes existing SBOM components or cascading vulnerability triages.
+    service = SbomService(context.extracted_path)
+    loop = asyncio.get_running_loop()
+    try:
+        component_dicts = await loop.run_in_executor(
+            None, service.generate_sbom
+        )
+    except Exception as e:
+        return f"Error generating SBOM: {e}"
+
+    # Only clear existing rows once generation has succeeded
     if force_rescan:
         existing = await context.db.execute(
             select(SbomComponent).where(
@@ -242,16 +281,6 @@ async def _handle_generate_sbom(input: dict, context: ToolContext) -> str:
         for comp in existing.scalars().all():
             await context.db.delete(comp)
         await context.db.flush()
-
-    # Run generation in executor (CPU-bound filesystem walk)
-    service = SbomService(context.extracted_path)
-    loop = asyncio.get_event_loop()
-    try:
-        component_dicts = await loop.run_in_executor(
-            None, service.generate_sbom
-        )
-    except Exception as e:
-        return f"Error generating SBOM: {e}"
 
     # Persist to database
     for comp_dict in component_dicts:
@@ -335,22 +364,33 @@ async def _format_sbom_summary(context: ToolContext, cached: bool) -> str:
 async def _handle_get_sbom_components(
     input: dict, context: ToolContext
 ) -> str:
-    """List SBOM components with optional filtering."""
-    stmt = (
+    """List SBOM components with optional filtering and pagination."""
+    offset = int(input.get("offset", 0))
+    if offset < 0:
+        return "Error: offset must be >= 0."
+    limit = int(input.get("limit", 100))
+    if limit < 1:
+        return "Error: limit must be >= 1."
+    limit = min(limit, 200)
+
+    base_stmt = (
         select(SbomComponent)
         .where(SbomComponent.firmware_id == context.firmware_id)
-        .order_by(SbomComponent.name)
     )
 
     type_filter = input.get("type")
     name_filter = input.get("name_filter")
 
     if type_filter:
-        stmt = stmt.where(SbomComponent.type == type_filter)
+        base_stmt = base_stmt.where(SbomComponent.type == type_filter)
     if name_filter:
-        stmt = stmt.where(SbomComponent.name.ilike(f"%{name_filter}%"))
+        base_stmt = base_stmt.where(SbomComponent.name.ilike(f"%{name_filter}%"))
 
-    stmt = stmt.limit(100)
+    total = await context.db.scalar(
+        select(func.count()).select_from(base_stmt.subquery())
+    ) or 0
+
+    stmt = base_stmt.order_by(SbomComponent.name).offset(offset).limit(limit)
     result = await context.db.execute(stmt)
     components = result.scalars().all()
 
@@ -361,9 +401,13 @@ async def _handle_get_sbom_components(
         if name_filter:
             filters.append(f"name contains '{name_filter}'")
         filter_str = f" (filters: {', '.join(filters)})" if filters else ""
+        if total > 0:
+            return f"No SBOM components at offset {offset} (total: {total}){filter_str}."
         return f"No SBOM components found{filter_str}. Run generate_sbom first."
 
-    lines = [f"Found {len(components)} component(s):\n"]
+    lines = [
+        f"Showing SBOM components {offset + 1}-{offset + len(components)} of {total}:\n"
+    ]
     for comp in components:
         version_str = f" {comp.version}" if comp.version else " (unknown version)"
         cpe_str = f"\n    CPE: {comp.cpe}" if comp.cpe else ""
@@ -379,6 +423,12 @@ async def _handle_get_sbom_components(
             f"{cpe_str}{paths_str}"
         )
 
+    if offset + len(components) < total:
+        lines.append(
+            f"\n{total - offset - len(components)} more component(s). "
+            f"Use offset={offset + limit} to see the next batch."
+        )
+
     return "\n".join(lines)
 
 
@@ -389,7 +439,16 @@ async def _handle_check_component_cves(
     component_name = input["component_name"].strip()
     version = input["version"].strip()
 
-    # Try to find the component in the SBOM to get its CPE
+    if not component_name or not version:
+        return "Error: component_name and version are required."
+
+    if not _SAFE_CPE_VERSION_RE.match(version):
+        return (
+            f"Error: invalid version '{version}'. Only alphanumeric characters "
+            "and '._+-~' are permitted in CPE version strings."
+        )
+
+    # Try to find a matching component in the SBOM
     stmt = select(SbomComponent).where(
         SbomComponent.firmware_id == context.firmware_id,
         SbomComponent.name.ilike(f"%{component_name}%"),
@@ -397,16 +456,21 @@ async def _handle_check_component_cves(
     result = await context.db.execute(stmt)
     comp = result.scalars().first()
 
+    from app.services.sbom_service import CPE_VENDOR_MAP
+
     cpe = None
-    if comp and comp.cpe:
+    if comp and comp.cpe and comp.version and comp.version.strip().lower() == version.lower():
+        # Only reuse stored CPE when the requested version actually matches
         cpe = comp.cpe
     else:
-        # Build a CPE from the component name
-        from app.services.sbom_service import CPE_VENDOR_MAP
-
         vendor_product = CPE_VENDOR_MAP.get(component_name.lower())
         if vendor_product:
             cpe = f"cpe:2.3:a:{vendor_product[0]}:{vendor_product[1]}:{version}:*:*:*:*:*:*:*"
+        elif comp and comp.cpe:
+            parts = comp.cpe.split(":")
+            if len(parts) >= 6:
+                parts[5] = version
+                cpe = ":".join(parts)
 
     if not cpe:
         return (
@@ -418,17 +482,21 @@ async def _handle_check_component_cves(
 
     # Query NVD
     try:
-        from app.services.vulnerability_service import _search_nvd
         from app.config import get_settings
+        from app.services.vulnerability_service import (
+            _cpe_is_vulnerable_in_cve,
+            _search_nvd,
+        )
 
         settings = get_settings()
         api_key = settings.nvd_api_key or None
 
-        loop = asyncio.get_event_loop()
-        cves = await loop.run_in_executor(
+        loop = asyncio.get_running_loop()
+        raw_cves = await loop.run_in_executor(
             None,
             lambda: _search_nvd(cpe, api_key),
         )
+        cves = [c for c in raw_cves if _cpe_is_vulnerable_in_cve(c, cpe)]
     except Exception as e:
         return f"Error querying NVD for {component_name} {version}: {e}"
 
@@ -512,7 +580,7 @@ async def _handle_run_vulnerability_scan(
             force_rescan=force_rescan,
         )
     except Exception as e:
-        return f"Vulnerability scan error: {e}"
+        return f"Error: vulnerability scan failed — {e}"
 
     status = summary["status"]
     total_scanned = summary["total_components_scanned"]
@@ -561,8 +629,13 @@ async def _handle_list_vulnerabilities_for_assessment(
     status_filter = input.get("status_filter", "open")
     severity_filter = input.get("severity_filter")
     unassessed_only = input.get("unassessed_only", True)
-    offset = input.get("offset", 0)
-    limit = min(input.get("limit", 50), 50)
+    offset = int(input.get("offset", 0))
+    if offset < 0:
+        return "Error: offset must be >= 0."
+    limit = int(input.get("limit", 50))
+    if limit < 1:
+        return "Error: limit must be >= 1."
+    limit = min(limit, 200)
 
     stmt = (
         select(SbomVulnerability, SbomComponent.name, SbomComponent.version)
@@ -642,52 +715,73 @@ async def _handle_assess_vulnerabilities(
     if not assessments:
         return "No assessments provided."
     if len(assessments) > 50:
-        return "Maximum 50 assessments per call."
+        return "Error: maximum 50 assessments per call."
 
-    # Collect all vulnerability IDs
-    vuln_ids = []
-    for a in assessments:
-        vid = a.get("vulnerability_id")
-        if vid:
-            try:
-                vuln_ids.append(str(vid))
-            except (ValueError, TypeError):
-                pass
+    # Validate all entries upfront before modifying DB state
+    parsed_entries: list[tuple[_uuid.UUID | None, str, dict]] = []
+    parsed_ids: list[_uuid.UUID] = []
 
-    # Load all referenced vulnerabilities in one query
-    import uuid as _uuid
+    for idx, a in enumerate(assessments):
+        rationale = (a.get("rationale") or "").strip()
+        if not rationale:
+            return f"Error: assessment[{idx}] requires a non-empty rationale."
 
-    parsed_ids = []
-    for vid in vuln_ids:
+        new_sev = a.get("adjusted_severity")
+        if new_sev is not None and new_sev not in _VALID_ADJUSTED_SEVERITIES:
+            return (
+                f"Error: assessment[{idx}] has invalid adjusted_severity '{new_sev}'. "
+                f"Allowed: {', '.join(sorted(_VALID_ADJUSTED_SEVERITIES))}."
+            )
+
+        new_status = a.get("resolution_status")
+        if new_status is not None and new_status not in _VALID_RESOLUTION_STATUSES:
+            return (
+                f"Error: assessment[{idx}] has invalid resolution_status '{new_status}'. "
+                f"Allowed: {', '.join(sorted(_VALID_RESOLUTION_STATUSES))}."
+            )
+
+        new_score = a.get("adjusted_cvss_score")
+        if new_score is not None:
+            if isinstance(new_score, bool) or not isinstance(new_score, (int, float)):
+                return f"Error: assessment[{idx}] adjusted_cvss_score must be a number."
+            if not (0.0 <= float(new_score) <= 10.0):
+                return (
+                    f"Error: assessment[{idx}] adjusted_cvss_score ({new_score}) "
+                    "must be between 0.0 and 10.0."
+                )
+
+        raw_vid = str(a.get("vulnerability_id") or "").strip()
         try:
-            parsed_ids.append(_uuid.UUID(vid))
+            uid = _uuid.UUID(raw_vid)
+            parsed_ids.append(uid)
+            parsed_entries.append((uid, raw_vid, a))
         except ValueError:
-            pass
+            parsed_entries.append((None, raw_vid, a))
 
-    stmt = (
-        select(SbomVulnerability)
-        .where(
-            SbomVulnerability.id.in_(parsed_ids),
-            SbomVulnerability.firmware_id == context.firmware_id,
+    vuln_map: dict[str, SbomVulnerability] = {}
+    if parsed_ids:
+        stmt = (
+            select(SbomVulnerability)
+            .where(
+                SbomVulnerability.id.in_(parsed_ids),
+                SbomVulnerability.firmware_id == context.firmware_id,
+            )
         )
-    )
-    result = await context.db.execute(stmt)
-    vuln_map = {str(v.id): v for v in result.scalars().all()}
+        result = await context.db.execute(stmt)
+        vuln_map = {str(v.id): v for v in result.scalars().all()}
 
     lines = []
     updated = 0
     not_found = 0
 
-    for a in assessments:
-        vid = a.get("vulnerability_id", "")
-        rationale = a.get("rationale", "")
-        vuln = vuln_map.get(vid)
-
+    for uid, raw_vid, a in parsed_entries:
+        vuln = vuln_map.get(str(uid)) if uid is not None else None
         if not vuln:
-            lines.append(f"  {vid[:8]}...: NOT FOUND")
+            lines.append(f"  {raw_vid[:8]}...: NOT FOUND")
             not_found += 1
             continue
 
+        rationale = (a.get("rationale") or "").strip()
         old_sev = vuln.severity
         new_sev = a.get("adjusted_severity")
         new_score = a.get("adjusted_cvss_score")
@@ -697,30 +791,29 @@ async def _handle_assess_vulnerabilities(
         if new_sev:
             vuln.adjusted_severity = new_sev
         if new_score is not None:
-            vuln.adjusted_cvss_score = new_score
-        if rationale:
-            vuln.adjustment_rationale = rationale
-            vuln.resolution_justification = rationale
+            vuln.adjusted_cvss_score = float(new_score)
+        vuln.adjustment_rationale = rationale
+        vuln.resolution_justification = rationale
 
         # Apply resolution status
         if new_status:
             vuln.resolution_status = new_status
             if new_status in ("resolved", "ignored", "false_positive"):
                 vuln.resolved_by = "ai"
-                vuln.resolved_at = datetime.utcnow()
+                vuln.resolved_at = datetime.now(timezone.utc)
             elif new_status == "open":
                 vuln.resolved_by = None
                 vuln.resolved_at = None
 
-        # Build summary line
+        # Build summary line using actual current resolution_status
         sev_change = ""
         if new_sev and new_sev != old_sev:
             sev_change = f" {old_sev} -> {new_sev}"
         elif new_sev:
             sev_change = f" {old_sev} (unchanged)"
 
-        status_str = f" [{new_status}]" if new_status else " [open]"
-        lines.append(f"  {vuln.cve_id}:{sev_change}{status_str}")
+        current_status = vuln.resolution_status or "open"
+        lines.append(f"  {vuln.cve_id}:{sev_change} [{current_status}]")
         updated += 1
 
     await context.db.commit()

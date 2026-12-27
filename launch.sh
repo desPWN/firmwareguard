@@ -8,20 +8,21 @@ FRONTEND_DIR="$SCRIPT_DIR/frontend"
 cleanup() {
     echo ""
     echo "Shutting down..."
-    [ -n "${FRONTEND_PID:-}" ] && kill "$FRONTEND_PID" 2>/dev/null
+    if [ -n "${FRONTEND_PID:-}" ]; then
+        kill "$FRONTEND_PID" 2>/dev/null || true
+    fi
     exit 0
 }
 trap cleanup INT TERM
 
-# Create .env if missing
+# Create .env from .env.example if missing
 if [ ! -f "$SCRIPT_DIR/.env" ]; then
-    cat > "$SCRIPT_DIR/.env" <<EOF
-DATABASE_URL=postgresql+asyncpg://firmwareguard:firmwareguard@localhost:5432/firmwareguard
-REDIS_URL=redis://localhost:6379/0
-ANTHROPIC_API_KEY=
-STORAGE_ROOT=./data/firmware
-EOF
-    echo "Created .env — set ANTHROPIC_API_KEY for AI features"
+    if [ -f "$SCRIPT_DIR/.env.example" ]; then
+        cp "$SCRIPT_DIR/.env.example" "$SCRIPT_DIR/.env"
+        echo "Created .env from .env.example — set AUTH_PASSWORD before exposing beyond localhost."
+    else
+        echo "Warning: .env.example not found; please create .env manually."
+    fi
 fi
 
 # Start containers
@@ -30,7 +31,7 @@ docker compose -f "$SCRIPT_DIR/docker-compose.yml" up -d postgres redis
 
 # Wait for postgres
 echo "Waiting for PostgreSQL..."
-until docker compose -f "$SCRIPT_DIR/docker-compose.yml" exec -T postgres pg_isready -U firmwareguard &>/dev/null; do
+until docker compose -f "$SCRIPT_DIR/docker-compose.yml" exec -T postgres pg_isready -U "${POSTGRES_USER:-firmwareguard}" &>/dev/null; do
     sleep 1
 done
 
@@ -55,11 +56,11 @@ cd "$FRONTEND_DIR"
 npm run dev &
 FRONTEND_PID=$!
 
-# Start backend
+# Start backend on loopback for local development
 cd "$BACKEND_DIR"
 echo ""
-echo "Backend:  http://localhost:8000  (API docs: /docs)"
+echo "Backend:  http://127.0.0.1:8000  (API docs: /docs)"
 echo "Frontend: http://localhost:5173"
 echo "Press Ctrl+C to stop"
 echo ""
-uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+uv run uvicorn app.main:app --reload --host 127.0.0.1 --port 8000

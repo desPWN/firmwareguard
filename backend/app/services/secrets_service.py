@@ -353,6 +353,19 @@ def identify_hash_format(hash_str: str) -> tuple[str, str, str | None]:
     return "unknown", "UNKNOWN", None
 
 
+_CRYPT_B64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def _crypt_b64_from_24bit(b2: int, b1: int, b0: int, n: int) -> str:
+    w = (b2 << 16) | (b1 << 8) | b0
+    res = []
+    while n > 0:
+        res.append(_CRYPT_B64[w & 0x3F])
+        w >>= 6
+        n -= 1
+    return "".join(res)
+
+
 def _md5_crypt(password: str, salt: str) -> str:
     """Pure-Python implementation of FreeBSD/Linux MD5 crypt ($1$)."""
     pw_bytes = password.encode("utf-8")
@@ -385,26 +398,136 @@ def _md5_crypt(password: str, salt: str) -> str:
             c.update(pw_bytes)
         final = bytearray(c.digest())
 
-    b64 = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
-
-    def _b64_from_24bit(b2: int, b1: int, b0: int, n: int) -> str:
-        w = (b2 << 16) | (b1 << 8) | b0
-        res = []
-        while n > 0:
-            res.append(b64[w & 0x3F])
-            w >>= 6
-            n -= 1
-        return "".join(res)
-
     encoded = (
-        _b64_from_24bit(final[0], final[6], final[12], 4)
-        + _b64_from_24bit(final[1], final[7], final[13], 4)
-        + _b64_from_24bit(final[2], final[8], final[14], 4)
-        + _b64_from_24bit(final[3], final[9], final[15], 4)
-        + _b64_from_24bit(final[4], final[10], final[5], 4)
-        + _b64_from_24bit(0, 0, final[11], 2)
+        _crypt_b64_from_24bit(final[0], final[6], final[12], 4)
+        + _crypt_b64_from_24bit(final[1], final[7], final[13], 4)
+        + _crypt_b64_from_24bit(final[2], final[8], final[14], 4)
+        + _crypt_b64_from_24bit(final[3], final[9], final[15], 4)
+        + _crypt_b64_from_24bit(final[4], final[10], final[5], 4)
+        + _crypt_b64_from_24bit(0, 0, final[11], 2)
     )
     return f"$1${salt_bytes.decode('utf-8')}${encoded}"
+
+
+def _sha_crypt(password: str, full_hash: str, *, alg: str) -> str | None:
+    """Pure-Python glibc SHA-256 ($5$) / SHA-512 ($6$) crypt verification (Python 3.13+ & Windows safe)."""
+    prefix = "$5$" if alg == "sha256" else "$6$"
+    if not full_hash.startswith(prefix):
+        return None
+    parts = full_hash.split("$")
+    rounds = 5000
+    rounds_explicit = False
+    if len(parts) >= 4 and parts[2].startswith("rounds="):
+        try:
+            rounds = max(1000, min(999_999_999, int(parts[2].split("=", 1)[1])))
+        except ValueError:
+            return None
+        rounds_explicit = True
+        salt_str = parts[3][:16]
+    elif len(parts) >= 3:
+        salt_str = parts[2][:16]
+    else:
+        return None
+
+    # Cap rounds during offline embedded dictionary scan to prevent DoS on huge rounds=
+    if rounds > 100_000:
+        return None
+
+    hash_fn = hashlib.sha256 if alg == "sha256" else hashlib.sha512
+    block_size = 32 if alg == "sha256" else 64
+    pw = password.encode("utf-8")
+    salt = salt_str.encode("utf-8")
+
+    alt = hash_fn(pw + salt + pw).digest()
+    ctx = hash_fn(pw + salt)
+    for i in range(len(pw), 0, -block_size):
+        ctx.update(alt[: min(i, block_size)])
+    cnt = len(pw)
+    while cnt > 0:
+        ctx.update(alt if (cnt & 1) else pw)
+        cnt >>= 1
+    digest = ctx.digest()
+
+    dp_ctx = hash_fn()
+    for _ in range(len(pw)):
+        dp_ctx.update(pw)
+    dp = dp_ctx.digest()
+    p_seq = (dp * ((len(pw) // block_size) + 1))[: len(pw)]
+
+    ds_ctx = hash_fn()
+    for _ in range(16 + digest[0]):
+        ds_ctx.update(salt)
+    ds = ds_ctx.digest()
+    s_seq = (ds * ((len(salt) // block_size) + 1))[: len(salt)]
+
+    for r in range(rounds):
+        c = hash_fn()
+        c.update(p_seq if (r & 1) else digest)
+        if r % 3:
+            c.update(s_seq)
+        if r % 7:
+            c.update(p_seq)
+        c.update(digest if (r & 1) else p_seq)
+        digest = c.digest()
+
+    if alg == "sha256":
+        perm = [
+            (0, 10, 20, 4), (21, 1, 11, 4), (12, 22, 2, 4), (3, 13, 23, 4),
+            (24, 4, 14, 4), (15, 25, 5, 4), (6, 16, 26, 4), (27, 7, 17, 4),
+            (18, 28, 8, 4), (9, 19, 29, 4), (31, 30, None, 3),
+        ]
+    else:
+        perm = [
+            (0, 21, 42, 4), (22, 43, 1, 4), (44, 2, 23, 4), (3, 24, 45, 4),
+            (25, 46, 4, 4), (47, 5, 26, 4), (6, 27, 48, 4), (28, 49, 7, 4),
+            (50, 8, 29, 4), (9, 30, 51, 4), (31, 52, 10, 4), (53, 11, 32, 4),
+            (12, 33, 54, 4), (34, 55, 13, 4), (56, 14, 35, 4), (15, 36, 57, 4),
+            (37, 58, 16, 4), (59, 17, 38, 4), (18, 39, 60, 4), (40, 61, 19, 4),
+            (62, 20, 41, 4), (None, None, 63, 2),
+        ]
+
+    chunks = []
+    for i2, i1, i0, n in perm:
+        b2 = digest[i2] if i2 is not None else 0
+        b1 = digest[i1] if i1 is not None else 0
+        b0 = digest[i0] if i0 is not None else 0
+        chunks.append(_crypt_b64_from_24bit(b2, b1, b0, n))
+    encoded = "".join(chunks)
+    if rounds_explicit:
+        return f"{prefix}rounds={rounds}${salt_str}${encoded}"
+    return f"{prefix}{salt_str}${encoded}"
+
+
+_LIBCRYPT_FN = None
+_LIBCRYPT_CHECKED = False
+
+
+def _libcrypt_hash(password: str, salt_or_hash: str) -> str | None:
+    """Optional Linux libcrypt ctypes fallback for legacy DES/yescrypt without deprecated stdlib crypt."""
+    global _LIBCRYPT_FN, _LIBCRYPT_CHECKED
+    if not _LIBCRYPT_CHECKED:
+        _LIBCRYPT_CHECKED = True
+        try:
+            import ctypes
+            import ctypes.util
+
+            lib_name = ctypes.util.find_library("crypt")
+            if lib_name:
+                lib = ctypes.CDLL(lib_name)
+                fn = lib.crypt
+                fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+                fn.restype = ctypes.c_char_p
+                _LIBCRYPT_FN = fn
+        except Exception:
+            _LIBCRYPT_FN = None
+
+    if _LIBCRYPT_FN is None:
+        return None
+    try:
+        res = _LIBCRYPT_FN(password.encode("utf-8"), salt_or_hash.encode("utf-8"))
+        return res.decode("utf-8") if res else None
+    except Exception:
+        return None
 
 
 def crack_hash(hash_val: str | None, hash_type: str, salt: str | None) -> str | None:
@@ -437,14 +560,29 @@ def crack_hash(hash_val: str | None, hash_type: str, salt: str | None) -> str | 
                     return cand
             except Exception:
                 pass
+            continue
 
-        try:
-            import crypt
+        if hash_type == "SHA-256":
+            try:
+                if _sha_crypt(cand, effective_hash, alg="sha256") == effective_hash:
+                    return cand
+            except Exception:
+                pass
+            continue
 
-            if crypt.crypt(cand, effective_hash) == effective_hash:
+        if hash_type == "SHA-512":
+            try:
+                if _sha_crypt(cand, effective_hash, alg="sha512") == effective_hash:
+                    return cand
+            except Exception:
+                pass
+            continue
+
+        # Legacy DES / yescrypt fallback via system libcrypt if available
+        if hash_type in ("DES", "yescrypt"):
+            computed = _libcrypt_hash(cand, effective_hash)
+            if computed and computed == effective_hash:
                 return cand
-        except Exception:
-            pass
 
     return None
 
@@ -1076,13 +1214,17 @@ def scan_generic_secrets(
             if len(findings) >= max_findings:
                 break
             stripped = line.strip()
-            if not stripped or stripped.startswith("#") or len(stripped) > 500:
+            if not stripped or stripped.startswith("#"):
                 continue
+
+            # For minified single-line JSON/JS/configs (>500 chars), still scan bounded prefix
+            # with high-confidence TOKEN_PATTERNS instead of skipping the entire line.
+            scan_slice = stripped[:65536]
 
             # 1. High-confidence known API/token prefixes
             matched_token = False
             for cat, pat, sev in TOKEN_PATTERNS:
-                m = pat.search(stripped)
+                m = pat.search(scan_slice)
                 if m:
                     matched_token = True
                     val = m.group(1)
@@ -1099,7 +1241,7 @@ def scan_generic_secrets(
                         "severity": sev.value,
                     })
 
-            if matched_token:
+            if matched_token or len(stripped) > 500:
                 continue
 
             # 2. Hardcoded secret/passphrase assignments with entropy validation
@@ -1168,6 +1310,13 @@ def audit_firmware_secrets(
     )
     cracked_acc = sum(1 for a in accounts if a["cracked_password"])
 
+    actionable_items = (
+        private_keys
+        + [c for c in certs if c.get("issues")]
+        + [a for a in accounts if a.get("severity") != "info"]
+        + router_creds
+        + generic_secrets
+    )
     all_items = private_keys + certs + accounts + router_creds + generic_secrets
     critical_c = sum(
         1
@@ -1187,10 +1336,15 @@ def audit_firmware_secrets(
         if i.get("severity") == "medium"
         or any(iss.get("severity") == "medium" for iss in i.get("issues", []))
     )
-    low_c = sum(1 for i in all_items if i.get("severity") == "low")
+    low_c = sum(
+        1
+        for i in all_items
+        if i.get("severity") == "low"
+        or any(iss.get("severity") == "low" for iss in i.get("issues", []))
+    )
 
     summary = {
-        "total_findings": len(all_items),
+        "total_findings": len(actionable_items),
         "total_private_keys": len(private_keys),
         "unencrypted_private_keys": unenc_keys,
         "total_certificates": len(certs),

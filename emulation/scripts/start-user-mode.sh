@@ -6,7 +6,12 @@
 # Uses QEMU's -L flag to set the library search root (no chroot needed),
 # so the rootfs can be mounted read-only.
 
-set -e
+set -euo pipefail
+
+if [ $# -lt 3 ]; then
+    echo "Usage: start-user-mode.sh <arch> <rootfs_path> <binary_path> [args...]" >&2
+    exit 1
+fi
 
 ARCH="$1"
 ROOTFS="$2"
@@ -44,19 +49,32 @@ case "$ARCH" in
         ;;
 esac
 
-QEMU_PATH=$(which "$QEMU_BIN" 2>/dev/null)
+QEMU_PATH=$(command -v "$QEMU_BIN" 2>/dev/null || true)
 if [ -z "$QEMU_PATH" ]; then
     echo "QEMU binary not found: $QEMU_BIN" >&2
     exit 1
 fi
 
-# Use QEMU's -L flag to set library root prefix (works with read-only rootfs).
-# The binary path is relative to the rootfs, so prepend rootfs path.
-FULL_BINARY="${ROOTFS}/${BINARY#/}"
-
-if [ ! -f "$FULL_BINARY" ]; then
-    echo "Binary not found: $FULL_BINARY" >&2
+REAL_ROOT=$(realpath -m -- "$ROOTFS")
+if [ ! -d "$REAL_ROOT" ]; then
+    echo "Rootfs directory not found: $ROOTFS" >&2
     exit 1
 fi
 
-exec "$QEMU_PATH" -L "$ROOTFS" "$FULL_BINARY" "$@"
+# Prevent path traversal outside rootfs (lexical check allows firmware-internal symlinks)
+CANDIDATE="${REAL_ROOT}/${BINARY#/}"
+NORM_BINARY=$(realpath -m -s -- "$CANDIDATE")
+case "$NORM_BINARY" in
+    "${REAL_ROOT}"/*) ;;
+    *)
+        echo "Path traversal detected in binary path: $BINARY" >&2
+        exit 1
+        ;;
+esac
+
+if [ ! -f "$NORM_BINARY" ] && [ ! -L "$NORM_BINARY" ]; then
+    echo "Binary not found: $NORM_BINARY" >&2
+    exit 1
+fi
+
+exec "$QEMU_PATH" -L "$REAL_ROOT" "$NORM_BINARY" "$@"

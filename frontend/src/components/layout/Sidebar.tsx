@@ -5,11 +5,13 @@ import {
   ChevronsUpDown,
   FolderOpen,
   HelpCircle,
+  LogOut,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
 } from 'lucide-react'
 import firmwareguardIcon from '@/assets/firmwareguard_logo.png'
+import { useAuth } from '@/components/auth/authContext'
 import { useProjectStore } from '@/stores/projectStore'
 import { SignalLamp, type SignalTone } from '@/components/ui/split-flap'
 import { PixelLoader } from '@/components/ui/coderabbit-loader'
@@ -101,6 +103,7 @@ export default function Sidebar({ collapsed, onToggle, onOpenSearch }: SidebarPr
   const projects = useProjectStore((s) => s.projects)
   const currentProject = useProjectStore((s) => s.currentProject)
   const fetchProjects = useProjectStore((s) => s.fetchProjects)
+  const { authEnabled, logout } = useAuth()
 
   useEffect(() => {
     fetchProjects()
@@ -395,32 +398,59 @@ export default function Sidebar({ collapsed, onToggle, onOpenSearch }: SidebarPr
       {/* Compact Footer */}
       <div
         className={`border-t border-border ${
-          collapsed ? 'w-full py-3 flex justify-center' : 'px-3 py-2.5'
+          collapsed ? 'w-full py-3 flex flex-col items-center gap-1.5' : 'px-3 py-2.5'
         }`}
       >
         {collapsed ? (
-          <NavLink
-            to="/help"
-            title="Help & MCP Guide"
-            className={({ isActive }) =>
-              `flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-100 ${
-                isActive
-                  ? 'bg-[var(--cui-tint)] text-foreground'
-                  : 'text-muted-foreground hover:bg-[var(--cui-tint)]/70 hover:text-foreground'
-              }`
-            }
-          >
-            <HelpCircle className="h-4 w-4" />
-          </NavLink>
+          <>
+            <NavLink
+              to="/help"
+              title="Help & MCP Guide"
+              aria-label="Help & MCP Guide"
+              className={({ isActive }) =>
+                `flex h-8 w-8 items-center justify-center rounded-lg transition-colors duration-100 ${
+                  isActive
+                    ? 'bg-[var(--cui-tint)] text-foreground'
+                    : 'text-muted-foreground hover:bg-[var(--cui-tint)]/70 hover:text-foreground'
+                }`
+              }
+            >
+              <HelpCircle className="h-4 w-4" />
+            </NavLink>
+            {authEnabled && (
+              <button
+                type="button"
+                onClick={() => void logout()}
+                title="Sign out"
+                aria-label="Sign out"
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground transition-colors duration-100 hover:bg-[var(--cui-tint)]/70 hover:text-foreground cursor-pointer"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            )}
+          </>
         ) : (
-          <div className="flex items-center justify-between rounded-lg px-2 py-1">
+          <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1">
             <div className="min-w-0">
               <div className="truncate text-xs font-medium text-foreground">FirmwareGuard</div>
               <div className="truncate text-[11px] text-[var(--cui-text-tertiary)]">
                 Local Workbench
               </div>
             </div>
-            <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" title="Local session active" />
+            <div className="flex items-center gap-2 shrink-0">
+              {authEnabled && (
+                <button
+                  type="button"
+                  onClick={() => void logout()}
+                  title="Sign out"
+                  aria-label="Sign out"
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-100 hover:bg-[var(--cui-tint)] hover:text-foreground cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              )}
+              <span className="h-2 w-2 shrink-0 rounded-full bg-emerald-500" title="Local session active" />
+            </div>
           </div>
         )}
       </div>

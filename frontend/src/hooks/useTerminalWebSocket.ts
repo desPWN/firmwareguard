@@ -14,7 +14,6 @@ export function useTerminalWebSocket({
   isOpen,
 }: UseTerminalWebSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null)
-  const connectedRef = useRef(false)
 
   const sendResize = useCallback((cols: number, rows: number) => {
     const ws = wsRef.current
@@ -26,17 +25,17 @@ export function useTerminalWebSocket({
   useEffect(() => {
     if (!isOpen || !projectId || !terminal) return
 
+    let closedIntentionally = false
     const url = buildTerminalWebSocketURL(projectId)
     const ws = new WebSocket(url)
     wsRef.current = ws
 
     ws.onopen = () => {
-      connectedRef.current = true
-      // Send initial size
       sendResize(terminal.cols, terminal.rows)
     }
 
     ws.onmessage = (event) => {
+      if (closedIntentionally) return
       try {
         const msg = JSON.parse(event.data)
         if (msg.type === 'output' && msg.data) {
@@ -45,21 +44,21 @@ export function useTerminalWebSocket({
           terminal.write(`\r\n\x1b[31mError: ${msg.data}\x1b[0m\r\n`)
         }
       } catch {
-        // Non-JSON message, write raw
         terminal.write(event.data)
       }
     }
 
-    ws.onclose = () => {
-      connectedRef.current = false
+    ws.onclose = (event) => {
+      if (closedIntentionally) return
+      if (event.code === 4401) {
+        window.dispatchEvent(new Event('fg:unauthorized'))
+        return
+      }
       terminal.write('\r\n\x1b[90m[Session ended]\x1b[0m\r\n')
     }
 
-    ws.onerror = () => {
-      connectedRef.current = false
-    }
+    ws.onerror = () => {}
 
-    // Forward keystrokes to backend
     const onData = terminal.onData((data: string) => {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'input', data }))
@@ -67,8 +66,8 @@ export function useTerminalWebSocket({
     })
 
     return () => {
+      closedIntentionally = true
       onData.dispose()
-      connectedRef.current = false
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close()
       }

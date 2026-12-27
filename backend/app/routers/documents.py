@@ -1,3 +1,4 @@
+import asyncio
 import os
 import uuid
 
@@ -101,7 +102,10 @@ async def update_document_content(
             f"Cannot edit documents with extension '{ext}'. Editable types: {', '.join(sorted(EDITABLE_EXTENSIONS))}",
         )
 
-    document = await svc.update_content(document_id, body.content)
+    try:
+        document = await svc.update_content(document_id, body.content)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     return document
 
 
@@ -141,7 +145,7 @@ async def read_document_content(
     document = await svc.get(document_id)
     if not document or document.project_id != project_id:
         raise HTTPException(404, "Document not found")
-    content = DocumentService.read_text_content(document)
+    content = await asyncio.to_thread(DocumentService.read_text_content, document)
     return {
         "content": content,
         "content_type": document.content_type,

@@ -91,7 +91,7 @@ async def stop_emulation(
     """Stop an emulation session."""
     svc = EmulationService(db)
     try:
-        session = await svc.stop_session(session_id)
+        session = await svc.stop_session(session_id, project_id=project_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     return session
@@ -115,6 +115,7 @@ async def exec_in_emulation(
             command=request.command,
             timeout=request.timeout,
             environment=request.environment,
+            project_id=project_id,
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
@@ -137,7 +138,7 @@ async def list_sessions(
     for session in sessions:
         if session.status in ("running", "starting"):
             try:
-                await svc.get_status(session.id)
+                await svc.get_status(session.id, project_id=project_id)
             except Exception:
                 pass
     return sessions
@@ -152,7 +153,7 @@ async def get_session_status(
     """Get the current status of an emulation session."""
     svc = EmulationService(db)
     try:
-        session = await svc.get_status(session_id)
+        session = await svc.get_status(session_id, project_id=project_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     return session
@@ -167,7 +168,7 @@ async def get_session_logs(
     """Get QEMU startup/error logs for an emulation session."""
     svc = EmulationService(db)
     try:
-        logs = await svc.get_session_logs(session_id)
+        logs = await svc.get_session_logs(session_id, project_id=project_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
     return {"logs": logs}
@@ -224,7 +225,7 @@ async def get_preset(
     """Get a single emulation preset."""
     svc = EmulationService(db)
     try:
-        return await svc.get_preset(preset_id)
+        return await svc.get_preset(preset_id, project_id=project_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc))
 
@@ -240,7 +241,7 @@ async def update_preset(
     svc = EmulationService(db)
     try:
         updates = request.model_dump(exclude_unset=True)
-        preset = await svc.update_preset(preset_id, updates)
+        preset = await svc.update_preset(preset_id, updates, project_id=project_id)
         await db.commit()
     except ValueError as exc:
         raise HTTPException(404, str(exc))
@@ -256,7 +257,7 @@ async def delete_preset(
     """Delete an emulation preset."""
     svc = EmulationService(db)
     try:
-        await svc.delete_preset(preset_id)
+        await svc.delete_preset(preset_id, project_id=project_id)
         await db.commit()
     except ValueError as exc:
         raise HTTPException(404, str(exc))
@@ -306,17 +307,24 @@ async def websocket_emulation_terminal(
             await websocket.close(code=4004)
             return
 
-    # Connect to the container's exec instance
+    # Connect to the container's exec instance (offloaded from event loop)
     import docker
 
+    client = None
+    sock = None
+    raw_sock = None
     try:
-        client = docker.from_env()
-        container = client.containers.get(session.container_id)
+        client = await asyncio.to_thread(docker.from_env)
+        container = await asyncio.to_thread(client.containers.get, session.container_id)
     except docker.errors.NotFound:
+        if client is not None:
+            await asyncio.to_thread(client.close)
         await websocket.send_json({"type": "error", "data": "Container not found"})
         await websocket.close(code=4004)
         return
     except Exception as exc:
+        if client is not None:
+            await asyncio.to_thread(client.close)
         await websocket.send_json({"type": "error", "data": f"Docker error: {exc}"})
         await websocket.close(code=4004)
         return
@@ -362,84 +370,87 @@ async def websocket_emulation_terminal(
             "sleep 30",
         ]
 
-    # Create an interactive exec instance
-    exec_id = client.api.exec_create(
-        container.id,
-        shell_cmd,
-        stdin=True,
-        tty=True,
-        stdout=True,
-        stderr=True,
-    )
-
-    sock = client.api.exec_start(exec_id, socket=True, tty=True)
-    raw_sock = sock._sock  # Get underlying socket
-
-    await websocket.send_json({
-        "type": "output",
-        "data": f"\r\n  Emulation terminal ({session.mode} mode, {session.architecture})\r\n\r\n",
-    })
-
-    loop = asyncio.get_event_loop()
-
-    async def read_container():
-        """Read from container socket and send to WebSocket."""
-        try:
-            while True:
-                data = await loop.run_in_executor(None, raw_sock.recv, 4096)
-                if not data:
-                    break
-                await websocket.send_json({
-                    "type": "output",
-                    "data": data.decode("utf-8", errors="replace"),
-                })
-        except OSError:
-            pass
-        except Exception:
-            logger.debug("Container reader stopped", exc_info=True)
-
-    async def write_container():
-        """Read from WebSocket and write to container socket."""
-        try:
-            while True:
-                msg = await websocket.receive_json()
-                msg_type = msg.get("type")
-
-                if msg_type == "input":
-                    input_data = msg.get("data", "")
-                    if input_data:
-                        await loop.run_in_executor(
-                            None, raw_sock.sendall, input_data.encode("utf-8")
-                        )
-
-                elif msg_type == "resize":
-                    # Resize is best-effort — may not work for all exec types
-                    cols = msg.get("cols", 80)
-                    rows = msg.get("rows", 24)
-                    try:
-                        client.api.exec_resize(exec_id, height=rows, width=cols)
-                    except Exception:
-                        pass
-
-                elif msg_type == "ping":
-                    # Respond to client-side keepalive pings
-                    await websocket.send_json({"type": "pong"})
-
-        except WebSocketDisconnect:
-            pass
-        except Exception:
-            logger.debug("Container writer stopped", exc_info=True)
-
-    async def keepalive():
-        """Send periodic pings to keep the WebSocket alive."""
-        try:
-            while True:
-                await asyncio.sleep(15)
-                await websocket.send_json({"type": "ping"})
-        except Exception:
-            pass
-
     try:
+        # Create and start interactive exec instance in worker thread
+        exec_id = await asyncio.to_thread(
+            client.api.exec_create,
+            container.id,
+            shell_cmd,
+            stdin=True,
+            tty=True,
+            stdout=True,
+            stderr=True,
+        )
+
+        sock = await asyncio.to_thread(
+            client.api.exec_start, exec_id, socket=True, tty=True
+        )
+        raw_sock = sock._sock  # Get underlying socket
+
+        await websocket.send_json({
+            "type": "output",
+            "data": f"\r\n  Emulation terminal ({session.mode} mode, {session.architecture})\r\n\r\n",
+        })
+
+        loop = asyncio.get_running_loop()
+
+        async def read_container():
+            """Read from container socket and send to WebSocket."""
+            try:
+                while True:
+                    data = await loop.run_in_executor(None, raw_sock.recv, 4096)
+                    if not data:
+                        break
+                    await websocket.send_json({
+                        "type": "output",
+                        "data": data.decode("utf-8", errors="replace"),
+                    })
+            except OSError:
+                pass
+            except Exception:
+                logger.debug("Container reader stopped", exc_info=True)
+
+        async def write_container():
+            """Read from WebSocket and write to container socket."""
+            try:
+                while True:
+                    msg = await websocket.receive_json()
+                    msg_type = msg.get("type")
+
+                    if msg_type == "input":
+                        input_data = msg.get("data", "")
+                        if input_data:
+                            await loop.run_in_executor(
+                                None, raw_sock.sendall, input_data.encode("utf-8")
+                            )
+
+                    elif msg_type == "resize":
+                        cols = max(1, min(500, int(msg.get("cols", 80))))
+                        rows = max(1, min(200, int(msg.get("rows", 24))))
+                        try:
+                            await asyncio.to_thread(
+                                client.api.exec_resize, exec_id, height=rows, width=cols
+                            )
+                        except Exception:
+                            pass
+
+                    elif msg_type == "ping":
+                        await websocket.send_json({"type": "pong"})
+
+            except WebSocketDisconnect:
+                pass
+            except Exception:
+                logger.debug("Container writer stopped", exc_info=True)
+
+        async def keepalive():
+            """Send periodic pings to keep the WebSocket alive."""
+            try:
+                while True:
+                    await asyncio.sleep(15)
+                    await websocket.send_json({"type": "ping"})
+            except Exception:
+                pass
+
         reader_task = asyncio.create_task(read_container())
         writer_task = asyncio.create_task(write_container())
         keepalive_task = asyncio.create_task(keepalive())
@@ -450,14 +461,21 @@ async def websocket_emulation_terminal(
             task.cancel()
         keepalive_task.cancel()
     finally:
-        try:
-            raw_sock.close()
-        except Exception:
-            pass
-        try:
-            sock.close()
-        except Exception:
-            pass
+        if raw_sock is not None:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        if client is not None:
+            try:
+                await asyncio.to_thread(client.close)
+            except Exception:
+                pass
         logger.info(
             "Emulation terminal ended: project=%s session=%s",
             project_id,

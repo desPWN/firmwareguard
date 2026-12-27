@@ -1,4 +1,4 @@
-FROM eclipse-temurin:17-jdk-jammy
+FROM eclipse-temurin:21-jdk-jammy
 
 ARG GHIDRA_VERSION=11.3.1
 ARG GHIDRA_DATE=20250219

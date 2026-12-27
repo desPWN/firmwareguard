@@ -1,6 +1,6 @@
 """Binary analysis AI tools using Ghidra and pyelftools."""
 
-import difflib
+import asyncio
 import hashlib
 import json
 import logging
@@ -9,20 +9,79 @@ import re
 
 from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
+from sqlalchemy import select
 
 from app.ai.tool_registry import ToolContext, ToolRegistry
+from app.models.analysis_cache import AnalysisCache
 from app.services.analysis_service import check_binary_protections
 from app.services.ghidra_service import (
     decompile_function,
     get_analysis_cache,
     run_ghidra_subprocess,
 )
-from app.utils.sandbox import safe_walk, validate_path
+from app.utils.sandbox import is_within_root, safe_walk
 
 logger = logging.getLogger(__name__)
 
 # Standard library search paths in firmware filesystems
-_STANDARD_LIB_PATHS = ["/lib", "/usr/lib", "/lib32", "/usr/lib32"]
+_STANDARD_LIB_PATHS = [
+    "/lib", "/usr/lib", "/lib64", "/usr/lib64", "/lib32", "/usr/lib32",
+]
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_SAFE_GHIDRA_IDENT_RE = re.compile(
+    r"^[A-Za-z0-9_.][A-Za-z0-9_.$:@~<>()\[\]*+&]*$"
+)
+
+
+def _validate_ghidra_identifier(value: str, label: str) -> tuple[str | None, str | None]:
+    """Validate a function/symbol identifier passed to Ghidra headless scripts.
+
+    Rejects leading '-' (prevents analyzeHeadless CLI flag injection),
+    whitespace, control characters, commas, and shell metacharacters.
+    """
+    if not isinstance(value, str):
+        return None, f"Error: {label} must be a string."
+    cleaned = value.strip()
+    if not cleaned:
+        return None, f"Error: {label} cannot be empty."
+    if len(cleaned) > 512:
+        return None, f"Error: {label} exceeds maximum length of 512 characters."
+    if cleaned.startswith("-"):
+        return None, f"Error: {label} '{cleaned}' cannot start with '-'."
+    if _CONTROL_CHARS_RE.search(cleaned) or any(c.isspace() for c in cleaned):
+        return None, f"Error: {label} contains disallowed whitespace or control characters."
+    if not _SAFE_GHIDRA_IDENT_RE.match(cleaned):
+        return None, f"Error: {label} '{cleaned}' contains disallowed characters."
+    return cleaned, None
+
+
+def _validate_ghidra_pattern(pattern: str) -> tuple[str | None, str | None]:
+    """Validate a regex pattern passed to FindStringRefs.java."""
+    if not isinstance(pattern, str) or not pattern:
+        return None, "Error: pattern cannot be empty."
+    if len(pattern) > 512:
+        return None, "Error: pattern exceeds maximum length of 512 characters."
+    if _CONTROL_CHARS_RE.search(pattern):
+        return None, "Error: pattern contains disallowed control characters."
+    if pattern.startswith("-"):
+        return None, (
+            "Error: pattern cannot start with '-' (would be parsed as a Ghidra CLI flag). "
+            "Use '[-]' instead to match a leading hyphen."
+        )
+    try:
+        re.compile(pattern)
+    except re.error as exc:
+        return None, f"Error: invalid regex pattern '{pattern}': {exc}"
+    return pattern, None
+
+
+def _make_cache_key(prefix: str, key: str) -> str:
+    """Build an AnalysisCache operation key, hashing long names (>80 chars)."""
+    if len(key) <= 80:
+        return f"{prefix}:{key}"
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+    return f"{prefix}:{key[:50]}:{digest}"
 
 # Markers for FindStringRefs.java output
 _STRING_REFS_START = "===STRING_REFS_START==="
@@ -116,7 +175,10 @@ def _extract_ghidra_error(raw_output: str, script_name: str) -> str:
 async def _handle_list_functions(input: dict, context: ToolContext) -> str:
     """List functions found in a binary, sorted by size (largest first)."""
     path = context.resolve_path(input["binary_path"])
-    limit = min(input.get("limit", 100), 500)
+    raw_limit = int(input.get("limit", 100))
+    if raw_limit < 1:
+        return "Error: limit must be >= 1."
+    limit = min(raw_limit, 500)
 
     cache = get_analysis_cache()
     functions = await cache.get_functions(path, context.firmware_id, context.db)
@@ -148,7 +210,10 @@ async def _handle_disassemble_function(input: dict, context: ToolContext) -> str
     """Disassemble a function by name."""
     path = context.resolve_path(input["binary_path"])
     function_name = input["function_name"]
-    max_insn = input.get("num_instructions", 100)
+    raw_insn = int(input.get("num_instructions", 100))
+    if raw_insn < 1:
+        return "Error: num_instructions must be >= 1."
+    max_insn = min(raw_insn, 200)
 
     cache = get_analysis_cache()
     disasm = await cache.get_disassembly(
@@ -258,17 +323,19 @@ async def _handle_get_binary_info(input: dict, context: ToolContext) -> str:
     if not info:
         return "Could not retrieve binary info."
 
-    core = info.get("core", {})
     bin_info = info.get("bin", {})
+    display_path = context.to_virtual_path(path)
 
     lines = [
         "Binary Information:",
         "",
-        f"  File:         {bin_info.get('file', 'unknown')}",
+        f"  File:         {display_path}",
         f"  Format:       {bin_info.get('bintype', 'unknown')}",
         f"  Architecture: {bin_info.get('arch', 'unknown')}",
         f"  Bits:         {bin_info.get('bits', 'unknown')}",
         f"  Endianness:   {bin_info.get('endian', 'unknown')}",
+        f"  Entry Point:  {bin_info.get('entry_point', 'unknown')}",
+        f"  Image Base:   {bin_info.get('image_base', 'unknown')}",
         f"  OS:           {bin_info.get('os', 'unknown')}",
         f"  Machine:      {bin_info.get('machine', 'unknown')}",
         f"  Class:        {bin_info.get('class', 'unknown')}",
@@ -351,7 +418,10 @@ async def _handle_decompile_function(input: dict, context: ToolContext) -> str:
 async def _handle_find_string_refs(input: dict, context: ToolContext) -> str:
     """Find functions referencing strings matching a pattern."""
     path = context.resolve_path(input["binary_path"])
-    pattern = input["pattern"]
+    pattern, err = _validate_ghidra_pattern(input["pattern"])
+    if err:
+        return err
+    assert pattern is not None
 
     cache = get_analysis_cache()
     binary_sha256 = await cache.get_binary_sha256(path)
@@ -425,13 +495,10 @@ async def _handle_find_string_refs(input: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
-async def _handle_resolve_import(input: dict, context: ToolContext) -> str:
-    """Find the library implementing a function and decompile it."""
-    path = context.resolve_path(input["binary_path"])
-    function_name = input["function_name"]
-    real_root = context.real_root_for(input["binary_path"])
-
-    # Step 1: Parse DT_NEEDED from the target binary
+def _find_library_for_import(
+    path: str, real_root: str, function_name: str
+) -> tuple[list[str], str | None, str | None]:
+    """Parse DT_NEEDED and safely locate the library implementing function_name."""
     try:
         with open(path, "rb") as f:
             elf = ELFFile(f)
@@ -443,17 +510,28 @@ async def _handle_resolve_import(input: dict, context: ToolContext) -> str:
                             needed_libs.append(tag.needed)
                     break
     except Exception as exc:
-        return f"Error reading binary: {exc}"
+        return [], None, f"Error reading binary: {exc}"
 
     if not needed_libs:
-        return f"Binary has no DT_NEEDED entries (statically linked?)."
-
-    # Step 2: Search each library's exports for the function
-    found_lib_path: str | None = None
+        return [], None, "Binary has no DT_NEEDED entries (statically linked?)."
 
     for lib_name in needed_libs:
+        # Reject path traversal or directory components in untrusted DT_NEEDED entries
+        if (
+            not lib_name
+            or "/" in lib_name
+            or "\\" in lib_name
+            or ".." in lib_name
+            or "\x00" in lib_name
+        ):
+            logger.warning("Skipping unsafe DT_NEEDED library name: %r", lib_name)
+            continue
+
         for lib_dir in _STANDARD_LIB_PATHS:
             candidate = os.path.join(real_root, lib_dir.lstrip("/"), lib_name)
+            # Enforce realpath containment inside firmware root (blocks symlink escapes)
+            if not is_within_root(real_root, candidate):
+                continue
             if not os.path.isfile(candidate):
                 continue
             try:
@@ -462,18 +540,33 @@ async def _handle_resolve_import(input: dict, context: ToolContext) -> str:
                     dynsym = lib_elf.get_section_by_name(".dynsym")
                     if dynsym and isinstance(dynsym, SymbolTableSection):
                         for sym in dynsym.iter_symbols():
-                            if (sym.name == function_name
-                                    and sym.entry.st_shndx != "SHN_UNDEF"
-                                    and sym.entry.st_info.type in (
-                                        "STT_FUNC", "STT_GNU_IFUNC")):
-                                found_lib_path = candidate
-                                break
-                if found_lib_path:
-                    break
+                            if (
+                                sym.name == function_name
+                                and sym.entry.st_shndx != "SHN_UNDEF"
+                                and sym.entry.st_info.type in (
+                                    "STT_FUNC", "STT_GNU_IFUNC"
+                                )
+                            ):
+                                return needed_libs, os.path.realpath(candidate), None
             except Exception:
                 continue
-        if found_lib_path:
-            break
+
+    return needed_libs, None, None
+
+
+async def _handle_resolve_import(input: dict, context: ToolContext) -> str:
+    """Find the library implementing a function and decompile it."""
+    path = context.resolve_path(input["binary_path"])
+    function_name = (input.get("function_name") or "").strip()
+    if not function_name:
+        return "Error: function_name is required."
+    real_root = context.real_root_for(input["binary_path"])
+
+    needed_libs, found_lib_path, err = await asyncio.to_thread(
+        _find_library_for_import, path, real_root, function_name
+    )
+    if err:
+        return err
 
     if not found_lib_path:
         return (
@@ -482,8 +575,7 @@ async def _handle_resolve_import(input: dict, context: ToolContext) -> str:
             f"Search paths: {', '.join(_STANDARD_LIB_PATHS)}"
         )
 
-    # Compute firmware-relative path for display
-    rel_lib_path = "/" + os.path.relpath(found_lib_path, real_root)
+    rel_lib_path = context.to_virtual_path(found_lib_path)
 
     # Step 3: Decompile the function from the library
     try:
@@ -505,14 +597,10 @@ async def _handle_resolve_import(input: dict, context: ToolContext) -> str:
     )
 
 
-async def _handle_check_all_binary_protections(
-    input: dict, context: ToolContext,
-) -> str:
-    """Scan all ELF binaries and report their security protections."""
-    input_path = input.get("path", "/")
-    search_path = context.resolve_path(input_path)
-    real_root = context.real_root_for(input_path)
-
+def _scan_all_binary_protections(
+    search_path: str, context: ToolContext
+) -> list[dict]:
+    """Blocking filesystem walk and ELF protection audit."""
     ELF_MAGIC = b"\x7fELF"
     results: list[dict] = []
 
@@ -536,14 +624,13 @@ async def _handle_check_all_binary_protections(
             if name.endswith(".ko") or ".ko." in name:
                 continue
 
-            rel_path = "/" + os.path.relpath(abs_path, real_root)
+            rel_path = context.to_virtual_path(abs_path)
 
             try:
                 size = os.path.getsize(abs_path)
             except OSError:
                 size = 0
 
-            # Determine type (executable vs shared library)
             elf_type = "unknown"
             try:
                 with open(abs_path, "rb") as f:
@@ -551,7 +638,6 @@ async def _handle_check_all_binary_protections(
                     if elf.header.e_type == "ET_EXEC":
                         elf_type = "exe"
                     elif elf.header.e_type == "ET_DYN":
-                        # Could be shared library or PIE executable
                         elf_type = "lib" if ".so" in name else "exe"
             except Exception:
                 pass
@@ -560,7 +646,6 @@ async def _handle_check_all_binary_protections(
             if "error" in protections:
                 continue
 
-            # Compute protection score
             score = 0.0
             if protections.get("nx") is True:
                 score += 1
@@ -588,19 +673,37 @@ async def _handle_check_all_binary_protections(
                 "score": score,
             })
 
+    results.sort(key=lambda r: (r["score"], r["path"]))
+    return results
+
+
+async def _handle_check_all_binary_protections(
+    input: dict, context: ToolContext,
+) -> str:
+    """Scan all ELF binaries and report their security protections."""
+    input_path = input.get("path", "/")
+    search_path = context.resolve_path(input_path)
+
+    results = await asyncio.to_thread(
+        _scan_all_binary_protections, search_path, context
+    )
+
     if not results:
         return "No ELF binaries found."
 
-    # Sort by protection score ascending (least protected first)
-    results.sort(key=lambda r: (r["score"], r["path"]))
-
-    # Build output table
     def _yn(val: object) -> str:
         return "Y" if val is True else "N"
+
+    # Put summary at top so truncation never hides the totals
+    no_nx = sum(1 for r in results if not r["nx"])
+    no_canary = sum(1 for r in results if not r["canary"])
+    no_pie = sum(1 for r in results if not r["pie"])
 
     lines = [
         f"Found {len(results)} ELF binary(ies), sorted by protection score "
         f"(least protected first):",
+        f"Summary: {no_nx} without NX, {no_canary} without canary, "
+        f"{no_pie} without PIE",
         "",
         f"  {'Path':<45} {'Type':<5} {'Size':>8} {'NX':>3} {'RELRO':>8} "
         f"{'Can':>4} {'PIE':>4} {'Fort':>5} {'Score':>6}",
@@ -618,27 +721,39 @@ async def _handle_check_all_binary_protections(
             f"{_yn(r['pie']):>4} {_yn(r['fortify']):>5} {r['score']:>5.1f}/5"
         )
 
-    # Summary
-    no_nx = sum(1 for r in results if not r["nx"])
-    no_canary = sum(1 for r in results if not r["canary"])
-    no_pie = sum(1 for r in results if not r["pie"])
-    lines.append("")
-    lines.append(
-        f"Summary: {no_nx} without NX, {no_canary} without canary, "
-        f"{no_pie} without PIE"
-    )
-
     return "\n".join(lines)
 
 
 async def _handle_trace_dataflow(input: dict, context: ToolContext) -> str:
     """Trace source-to-sink dataflow paths in a binary."""
     path = context.resolve_path(input["binary_path"])
-    sources = input.get("sources", _DEFAULT_SOURCES)
-    sinks = input.get("sinks", _DEFAULT_SINKS)
+    raw_sources = input.get("sources")
+    raw_sinks = input.get("sinks")
 
-    sources_csv = ",".join(sources)
-    sinks_csv = ",".join(sinks)
+    sources_list = _DEFAULT_SOURCES if raw_sources is None else raw_sources
+    sinks_list = _DEFAULT_SINKS if raw_sinks is None else raw_sinks
+
+    validated_sources: list[str] = []
+    for item in sources_list:
+        cleaned, err = _validate_ghidra_identifier(item, "source function")
+        if err:
+            return err
+        assert cleaned is not None
+        validated_sources.append(cleaned)
+
+    validated_sinks: list[str] = []
+    for item in sinks_list:
+        cleaned, err = _validate_ghidra_identifier(item, "sink function")
+        if err:
+            return err
+        assert cleaned is not None
+        validated_sinks.append(cleaned)
+
+    if not validated_sources or not validated_sinks:
+        return "Error: sources and sinks lists must be non-empty."
+
+    sources_csv = ",".join(validated_sources)
+    sinks_csv = ",".join(validated_sinks)
 
     cache = get_analysis_cache()
     binary_sha256 = await cache.get_binary_sha256(path)
@@ -808,46 +923,149 @@ async def _handle_find_callers(input: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
+def _search_disasm_rows(
+    rows: list[tuple[str, dict | None]], pattern: str, max_results: int
+) -> list[dict]:
+    """Run regex search across batch-loaded disassembly cache rows (in worker thread)."""
+    regex = re.compile(pattern, re.IGNORECASE)
+    matches: list[dict] = []
+    for operation, result_data in rows:
+        if not result_data:
+            continue
+        fn_name = operation[len("disasm:"):] if operation.startswith("disasm:") else operation
+        disasm_text = result_data.get("disassembly", "")
+        if not disasm_text:
+            continue
+        for line in disasm_text.splitlines():
+            if regex.search(line):
+                matches.append({"function": fn_name, "line": line.strip()})
+                if len(matches) >= max_results:
+                    return matches
+    return matches
+
+
+def _scan_binary_bytes(
+    path: str,
+    search_bytes: bytes,
+    func_ranges: list[tuple[int, int, str]],
+    max_results: int,
+) -> list[dict]:
+    """Scan binary file bytes and map file offsets -> ELF PT_LOAD vaddrs -> functions."""
+    # Extract ELF PT_LOAD segments for accurate file offset -> virtual address translation
+    load_segments: list[tuple[int, int, int]] = []  # (p_offset, p_offset + p_filesz, p_vaddr)
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) == b"\x7fELF":
+                f.seek(0)
+                elf = ELFFile(f)
+                for seg in elf.iter_segments():
+                    if seg.header.p_type == "PT_LOAD" and seg.header.p_filesz > 0:
+                        p_off = int(seg.header.p_offset)
+                        p_fsz = int(seg.header.p_filesz)
+                        p_vaddr = int(seg.header.p_vaddr)
+                        load_segments.append((p_off, p_off + p_fsz, p_vaddr))
+    except Exception:
+        pass
+
+    def _file_offset_to_vaddr(file_off: int) -> int | None:
+        for seg_start, seg_end, seg_vaddr in load_segments:
+            if seg_start <= file_off < seg_end:
+                return seg_vaddr + (file_off - seg_start)
+        return None
+
+    def _find_function(addr: int) -> str:
+        lo, hi = 0, len(func_ranges) - 1
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            start, end, name = func_ranges[mid]
+            if addr < start:
+                hi = mid - 1
+            elif addr >= end:
+                lo = mid + 1
+            else:
+                return name
+        return ""
+
+    file_size = os.path.getsize(path)
+    chunk_size = 65536
+    overlap = len(search_bytes) - 1
+    matches: list[dict] = []
+
+    with open(path, "rb") as f:
+        pos = 0
+        prev_tail = b""
+        while pos < file_size and len(matches) < max_results:
+            f.seek(pos)
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            search_buf = prev_tail + chunk
+            offset_base = pos - len(prev_tail)
+
+            idx = 0
+            while idx < len(search_buf) and len(matches) < max_results:
+                found = search_buf.find(search_bytes, idx)
+                if found == -1:
+                    break
+                abs_offset = offset_base + found
+                ctx_start = max(0, found - 16)
+                ctx_end = min(len(search_buf), found + len(search_bytes) + 16)
+                ctx_hex = search_buf[ctx_start:ctx_end].hex()
+                vaddr = _file_offset_to_vaddr(abs_offset)
+                lookup_addr = vaddr if vaddr is not None else abs_offset
+                func_name = _find_function(lookup_addr)
+                matches.append({
+                    "offset": abs_offset,
+                    "vaddr": vaddr,
+                    "context": ctx_hex,
+                    "function": func_name,
+                })
+                idx = found + 1
+
+            prev_tail = chunk[-overlap:] if overlap > 0 else b""
+            pos += len(chunk)
+
+    return matches
+
+
 async def _handle_search_binary_content(input: dict, context: ToolContext) -> str:
     """Search for byte patterns, strings, or disassembly patterns in a binary."""
     path = context.resolve_path(input["binary_path"])
     mode = input.get("mode", "string")
     pattern = input["pattern"]
-    max_results = min(input.get("max_results", 50), 100)
+    raw_max = int(input.get("max_results", 50))
+    if raw_max < 1:
+        return "Error: max_results must be >= 1."
+    max_results = min(raw_max, 100)
 
     cache = get_analysis_cache()
 
     if mode == "disasm":
-        # Search cached disassembly text with a regex
+        try:
+            re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            return f"Error: invalid regex pattern: {exc}"
+
         binary_sha256 = await cache.ensure_analysis(
             path, context.firmware_id, context.db,
         )
-        functions = await cache.get_functions(path, context.firmware_id, context.db)
-        if not functions:
-            return "No functions found (binary not analyzed)."
+        # Batch-load all cached disasm:* rows in a single SQL query
+        stmt = select(AnalysisCache.operation, AnalysisCache.result).where(
+            AnalysisCache.firmware_id == context.firmware_id,
+            AnalysisCache.binary_sha256 == binary_sha256,
+            AnalysisCache.operation.like("disasm:%"),
+        )
+        rows = list((await context.db.execute(stmt)).all())
+        if not rows:
+            return "No disassembly data found (binary not analyzed or no cached disassembly)."
 
         try:
-            regex = re.compile(pattern, re.IGNORECASE)
-        except re.error as exc:
-            return f"Invalid regex pattern: {exc}"
-
-        matches: list[dict] = []
-        for fn in functions:
-            fn_name = fn.get("name", "unknown")
-            disasm_cached = await cache.get_cached(
-                context.firmware_id, binary_sha256,
-                f"disasm:{fn_name}", context.db,
+            matches = await asyncio.wait_for(
+                asyncio.to_thread(_search_disasm_rows, rows, pattern, max_results),
+                timeout=15,
             )
-            if not disasm_cached:
-                continue
-            disasm_text = disasm_cached.get("disassembly", "")
-            for line in disasm_text.splitlines():
-                if regex.search(line):
-                    matches.append({"function": fn_name, "line": line.strip()})
-                    if len(matches) >= max_results:
-                        break
-            if len(matches) >= max_results:
-                break
+        except asyncio.TimeoutError:
+            return "Error: regex search timed out after 15s. Try a simpler pattern."
 
         if not matches:
             return f"No disassembly lines matching '{pattern}' found."
@@ -859,31 +1077,24 @@ async def _handle_search_binary_content(input: dict, context: ToolContext) -> st
 
     # Hex or string mode — scan the binary file directly
     if mode == "hex":
-        # Parse hex pattern: "48 8b 45 f8" or "488b45f8"
         hex_clean = pattern.replace(" ", "").replace("\\x", "")
         try:
             search_bytes = bytes.fromhex(hex_clean)
         except ValueError:
-            return f"Invalid hex pattern: '{pattern}'. Use format like '48 8b 45 f8'."
+            return f"Error: invalid hex pattern: '{pattern}'. Use format like '48 8b 45 f8'."
     else:
-        # String mode
         search_bytes = pattern.encode("utf-8", errors="replace")
 
     if not search_bytes:
-        return "Empty search pattern."
+        return "Error: empty search pattern."
 
-    file_size = os.path.getsize(path)
-    chunk_size = 65536
-    overlap = len(search_bytes) - 1
-    matches: list[dict] = []
-
-    # Get function address ranges for mapping offsets to functions
+    # Get function virtual address ranges for mapping matched addresses to functions
     func_ranges: list[tuple[int, int, str]] = []
     try:
         functions = await cache.get_functions(path, context.firmware_id, context.db)
         for fn in functions:
-            addr_str = fn.get("address", "0")
-            size = fn.get("size", 0)
+            addr_str = str(fn.get("address", "0"))
+            size = int(fn.get("size", 0) or 0)
             try:
                 addr = int(addr_str, 16) if addr_str.startswith("0x") else int(addr_str)
                 func_ranges.append((addr, addr + size, fn.get("name", "unknown")))
@@ -893,52 +1104,15 @@ async def _handle_search_binary_content(input: dict, context: ToolContext) -> st
     except Exception:
         pass
 
-    def _find_function(offset: int) -> str:
-        """Binary search for containing function."""
-        lo, hi = 0, len(func_ranges) - 1
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            start, end, name = func_ranges[mid]
-            if offset < start:
-                hi = mid - 1
-            elif offset >= end:
-                lo = mid + 1
-            else:
-                return name
-        return ""
-
-    with open(path, "rb") as f:
-        pos = 0
-        prev_tail = b""
-        while pos < file_size and len(matches) < max_results:
-            f.seek(pos)
-            chunk = f.read(chunk_size)
-            if not chunk:
-                break
-            # Prepend overlap from previous chunk to catch cross-boundary matches
-            search_buf = prev_tail + chunk
-            offset_base = pos - len(prev_tail)
-
-            idx = 0
-            while idx < len(search_buf) and len(matches) < max_results:
-                found = search_buf.find(search_bytes, idx)
-                if found == -1:
-                    break
-                abs_offset = offset_base + found
-                # Get context bytes (16 bytes before and after)
-                ctx_start = max(0, found - 16)
-                ctx_end = min(len(search_buf), found + len(search_bytes) + 16)
-                ctx_hex = search_buf[ctx_start:ctx_end].hex()
-                func_name = _find_function(abs_offset)
-                matches.append({
-                    "offset": abs_offset,
-                    "context": ctx_hex,
-                    "function": func_name,
-                })
-                idx = found + 1
-
-            prev_tail = chunk[-overlap:] if overlap > 0 else b""
-            pos += len(chunk)
+    try:
+        matches = await asyncio.wait_for(
+            asyncio.to_thread(
+                _scan_binary_bytes, path, search_bytes, func_ranges, max_results
+            ),
+            timeout=30,
+        )
+    except asyncio.TimeoutError:
+        return "Error: binary content scan timed out after 30s."
 
     if not matches:
         mode_desc = "hex bytes" if mode == "hex" else "string"
@@ -946,8 +1120,9 @@ async def _handle_search_binary_content(input: dict, context: ToolContext) -> st
 
     lines = [f"Found {len(matches)} match(es):", ""]
     for m in matches:
+        vaddr_info = f" (vaddr 0x{m['vaddr']:08x})" if m.get("vaddr") is not None else ""
         func_info = f"  in {m['function']}" if m["function"] else ""
-        lines.append(f"  offset 0x{m['offset']:08x}{func_info}")
+        lines.append(f"  offset 0x{m['offset']:08x}{vaddr_info}{func_info}")
         lines.append(f"    hex: {m['context']}")
     if len(matches) >= max_results:
         lines.append(f"\n  (limited to {max_results} results)")
@@ -958,11 +1133,16 @@ async def _handle_search_binary_content(input: dict, context: ToolContext) -> st
 async def _handle_get_stack_layout(input: dict, context: ToolContext) -> str:
     """Get annotated stack frame layout for a function."""
     path = context.resolve_path(input["binary_path"])
-    function_name = input["function_name"]
+    function_name, err = _validate_ghidra_identifier(
+        input["function_name"], "function_name"
+    )
+    if err:
+        return err
+    assert function_name is not None
 
     cache = get_analysis_cache()
     binary_sha256 = await cache.get_binary_sha256(path)
-    cache_key = f"stack_layout:{function_name}"
+    cache_key = _make_cache_key("stack_layout", function_name)
 
     # Check cache
     cached = await cache.get_cached(
@@ -1049,11 +1229,16 @@ async def _handle_get_stack_layout(input: dict, context: ToolContext) -> str:
 async def _handle_get_global_layout(input: dict, context: ToolContext) -> str:
     """Get global variable layout around a target symbol."""
     path = context.resolve_path(input["binary_path"])
-    symbol_name = input["symbol_name"]
+    symbol_name, err = _validate_ghidra_identifier(
+        input["symbol_name"], "symbol_name"
+    )
+    if err:
+        return err
+    assert symbol_name is not None
 
     cache = get_analysis_cache()
     binary_sha256 = await cache.get_binary_sha256(path)
-    cache_key = f"global_layout:{symbol_name}"
+    cache_key = _make_cache_key("global_layout", symbol_name)
 
     # Check cache
     cached = await cache.get_cached(
@@ -1121,22 +1306,18 @@ async def _handle_get_global_layout(input: dict, context: ToolContext) -> str:
     return "\n".join(lines)
 
 
-async def _handle_cross_binary_dataflow(input: dict, context: ToolContext) -> str:
-    """Trace data flows across binaries via IPC mechanisms (nvram, config, files)."""
-    input_path = input.get("path", "/")
-    search_path = context.resolve_path(input_path)
-    real_root = context.real_root_for(input_path)
-    mechanisms = input.get("mechanisms")  # Optional filter
-
+def _discover_elf_binaries(
+    search_path: str, context: ToolContext
+) -> list[tuple[str, str]]:
+    """Walk search_path and collect (abs_path, virtual_path) for user-space ELFs."""
     ELF_MAGIC = b"\x7fELF"
-    cache = get_analysis_cache()
-
-    # Step 1: Find all analyzed ELF binaries
-    analyzed_binaries: list[tuple[str, str]] = []  # (abs_path, rel_path)
+    found: list[tuple[str, str]] = []
     for dirpath, _dirs, files in safe_walk(search_path):
         for name in files:
             abs_path = os.path.join(dirpath, name)
             if os.path.islink(abs_path):
+                continue
+            if name.endswith(".ko") or ".ko." in name:
                 continue
             try:
                 with open(abs_path, "rb") as f:
@@ -1144,23 +1325,33 @@ async def _handle_cross_binary_dataflow(input: dict, context: ToolContext) -> st
                         continue
             except (OSError, PermissionError):
                 continue
+            found.append((abs_path, context.to_virtual_path(abs_path)))
+    return found
 
-            # Skip kernel modules — not user-space binaries
-            if name.endswith(".ko") or ".ko." in name:
-                continue
 
-            rel_path = "/" + os.path.relpath(abs_path, real_root)
+async def _handle_cross_binary_dataflow(input: dict, context: ToolContext) -> str:
+    """Trace data flows across binaries via IPC mechanisms (nvram, config, files)."""
+    input_path = input.get("path", "/")
+    search_path = context.resolve_path(input_path)
+    mechanisms = input.get("mechanisms")  # Optional filter
 
-            # Check if this binary has been Ghidra-analyzed
-            try:
-                sha = await cache.get_binary_sha256(abs_path)
-                is_analyzed = await cache.get_cached(
-                    context.firmware_id, sha, "ghidra_full_analysis", context.db,
-                )
-                if is_analyzed:
-                    analyzed_binaries.append((abs_path, rel_path))
-            except Exception:
-                continue
+    cache = get_analysis_cache()
+
+    # Step 1: Discover ELF binaries in a worker thread, then filter to Ghidra-analyzed ones
+    elf_candidates = await asyncio.to_thread(
+        _discover_elf_binaries, search_path, context
+    )
+    analyzed_binaries: list[tuple[str, str]] = []  # (abs_path, rel_path)
+    for abs_path, rel_path in elf_candidates:
+        try:
+            sha = await cache.get_binary_sha256(abs_path)
+            is_analyzed = await cache.get_cached(
+                context.firmware_id, sha, "ghidra_full_analysis", context.db,
+            )
+            if is_analyzed:
+                analyzed_binaries.append((abs_path, rel_path))
+        except Exception:
+            continue
 
     if not analyzed_binaries:
         return (
@@ -1332,8 +1523,11 @@ def register_binary_tools(registry: ToolRegistry) -> None:
                 },
                 "limit": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 500,
+                    "default": 100,
                     "description": (
-                        "Maximum number of functions to return (default: 100, max: 500). "
+                        "Maximum number of functions to return (1-500, default: 100). "
                         "Functions are sorted by size descending, so the top 100 captures "
                         "the most interesting ones."
                     ),
@@ -1364,7 +1558,10 @@ def register_binary_tools(registry: ToolRegistry) -> None:
                 },
                 "num_instructions": {
                     "type": "integer",
-                    "description": "Maximum number of instructions to show (default: 100, max: 200)",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 100,
+                    "description": "Maximum number of instructions to show (1-200, default: 100)",
                 },
             },
             "required": ["binary_path", "function_name"],
@@ -1663,8 +1860,8 @@ def register_binary_tools(registry: ToolRegistry) -> None:
             "Find all call sites of a function across the binary. Scans cached "
             "cross-reference data to find every function that calls the target. "
             "Automatically checks common aliases (e.g., _doSystemCmd, __system, "
-            "PLT thunks). Requires the binary to have been analyzed first "
-            "(run list_functions if needed)."
+            "PLT thunks). Triggers Ghidra analysis automatically if not yet cached "
+            "(first call for a binary may take 1-3 minutes; subsequent calls are instant)."
         ),
         input_schema={
             "type": "object",
@@ -1701,7 +1898,7 @@ def register_binary_tools(registry: ToolRegistry) -> None:
             "- 'hex': Search for hex byte patterns (e.g., '48 8b 45 f8')\n"
             "- 'string': Search for string patterns (e.g., '%s%s%s', 'password')\n"
             "- 'disasm': Search cached disassembly with regex (e.g., 'sprintf.*%s')\n\n"
-            "For hex/string modes, returns file offsets and hex context. "
+            "For hex/string modes, returns file offsets, ELF virtual addresses, and hex context. "
             "For disasm mode, returns matching instruction lines with function names."
         ),
         input_schema={
@@ -1726,7 +1923,10 @@ def register_binary_tools(registry: ToolRegistry) -> None:
                 },
                 "max_results": {
                     "type": "integer",
-                    "description": "Maximum results to return (default: 50, max: 100)",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "default": 50,
+                    "description": "Maximum results to return (1-100, default: 50)",
                 },
             },
             "required": ["binary_path", "pattern"],
@@ -1818,7 +2018,10 @@ def register_binary_tools(registry: ToolRegistry) -> None:
                 },
                 "mechanisms": {
                     "type": "array",
-                    "items": {"type": "string"},
+                    "items": {
+                        "type": "string",
+                        "enum": ["nvram", "config", "file"],
+                    },
                     "description": (
                         "Optional filter: only check specific IPC mechanisms. "
                         "Available: 'nvram', 'config', 'file'. "
