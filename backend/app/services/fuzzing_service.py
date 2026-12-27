@@ -115,8 +115,15 @@ class FuzzingService:
         container: "docker.models.containers.Container",
         dest_path: str,
         data: bytes,
+        mode: int = 0o644,
+        uid: int = 1000,
+        gid: int = 1000,
     ) -> None:
-        """Write arbitrary bytes to a file inside a container using put_archive."""
+        """Write arbitrary bytes to a file inside a container using put_archive.
+
+        Explicitly sets uid/gid (default 1000:1000 for non-root `fuzzer`) and
+        permissions so scripts are executable without needing a privileged chown/chmod.
+        """
         dest_dir = os.path.dirname(dest_path)
         dest_name = os.path.basename(dest_path)
 
@@ -124,6 +131,9 @@ class FuzzingService:
         with tarfile.open(fileobj=tar_stream, mode="w") as tar:
             info = tarfile.TarInfo(name=dest_name)
             info.size = len(data)
+            info.mode = mode
+            info.uid = uid
+            info.gid = gid
             tar.addfile(info, io.BytesIO(data))
         tar_stream.seek(0)
 
@@ -133,6 +143,8 @@ class FuzzingService:
     def _write_seeds_to_container(
         container: "docker.models.containers.Container",
         seeds_b64: list[str],
+        uid: int = 1000,
+        gid: int = 1000,
     ) -> None:
         """Write base64-encoded seed files to /opt/fuzzing/input/ using put_archive."""
         tar_stream = io.BytesIO()
@@ -145,6 +157,9 @@ class FuzzingService:
                     continue
                 info = tarfile.TarInfo(name=f"seed_{i}")
                 info.size = len(seed_data)
+                info.mode = 0o644
+                info.uid = uid
+                info.gid = gid
                 tar.addfile(info, io.BytesIO(seed_data))
         tar_stream.seek(0)
 
@@ -710,9 +725,7 @@ class FuzzingService:
                     container,
                     "/opt/fuzzing/harness.sh",
                     harness_script.encode("utf-8"),
-                )
-                await asyncio.to_thread(
-                    container.exec_run, ["chmod", "+x", "/opt/fuzzing/harness.sh"]
+                    0o755,
                 )
                 harness_target = "/opt/fuzzing/harness.sh"
 
@@ -729,9 +742,7 @@ class FuzzingService:
                 container,
                 "/opt/fuzzing/run_afl.sh",
                 launcher_script.encode("utf-8"),
-            )
-            await asyncio.to_thread(
-                container.exec_run, ["chmod", "+x", "/opt/fuzzing/run_afl.sh"]
+                0o755,
             )
 
             await asyncio.to_thread(
@@ -1291,9 +1302,7 @@ class FuzzingService:
                     container,
                     "/opt/fuzzing/harness.sh",
                     harness_script.encode("utf-8"),
-                )
-                await asyncio.to_thread(
-                    container.exec_run, ["chmod", "+x", "/opt/fuzzing/harness.sh"]
+                    0o755,
                 )
                 reproduce_target = "/firmware/bin/sh /opt/fuzzing/harness.sh"
             else:

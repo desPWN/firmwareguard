@@ -183,3 +183,32 @@ class TestFuzzingSecurityAndLifecycleRegressions:
         stale_triage.remove.assert_called_once_with(force=True)
         orphan_camp.remove.assert_called_once_with(force=True)
         assert db_camp.container_id is None
+
+    def test_write_file_and_seeds_set_fuzzer_uid_and_mode(self):
+        import io
+        import tarfile
+        import base64
+
+        captured: list[tuple[str, bytes]] = []
+        fake_container = MagicMock()
+        fake_container.put_archive.side_effect = lambda d, s: captured.append((d, s.read()))
+
+        FuzzingService._write_file_to_container(
+            fake_container, "/opt/fuzzing/run_afl.sh", b"#!/bin/sh\necho hi\n", mode=0o755
+        )
+        assert captured[0][0] == "/opt/fuzzing"
+        with tarfile.open(fileobj=io.BytesIO(captured[0][1]), mode="r:") as tar:
+            m = tar.getmember("run_afl.sh")
+            assert m.mode == 0o755
+            assert m.uid == 1000
+            assert m.gid == 1000
+
+        FuzzingService._write_seeds_to_container(
+            fake_container, [base64.b64encode(b"AAAA").decode()]
+        )
+        assert captured[1][0] == "/opt/fuzzing/input"
+        with tarfile.open(fileobj=io.BytesIO(captured[1][1]), mode="r:") as tar:
+            m = tar.getmember("seed_0")
+            assert m.mode == 0o644
+            assert m.uid == 1000
+            assert m.gid == 1000
